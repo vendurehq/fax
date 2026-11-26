@@ -2,6 +2,7 @@ mod config;
 mod gmail;
 mod jev;
 mod mail_html;
+mod markdown;
 mod net;
 mod oauth;
 mod store;
