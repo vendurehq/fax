@@ -19,7 +19,7 @@ scripts/screenshot all --both
 
 The script builds the app, starts it once for each image and writes `<dir>/<scene>-<dark|light>.png`. The default directory is `screenshots/`. Git ignores it. Do not commit images. The exit status is 1 if an image is missing.
 
-The app runs from a real window, so the command must run outside the agent sandbox. The window shows on the screen for about 3 seconds for each image. Do not run it if the developer asked for no windows.
+A capture opens a real window on the developer's screen, above the other windows, for about 3 seconds for each image. So, while you work, render only the scenes that you need. Render the full set once, before your report. Do not run it if the developer asked for no windows. The command must run outside the agent sandbox, because the sandbox blocks the window server.
 
 To see a scene without a capture, start the app yourself and close it when you are done:
 
@@ -38,6 +38,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `thread-text` | A plain-text thread with three messages open |
 | `compose-empty` | A new, empty message |
 | `compose-filled` | Chips in To and Cc, a subject, a body with each Markdown format, the signature |
+| `compose-link` | The link field (`⌘K`) open below the body, with a URL typed |
 | `compose-suggestions` | `an` typed in To, with the suggestions open |
 | `compose-discard` | The prompt to discard the message |
 | `reply` | Text in the reply box of an open thread |
@@ -64,6 +65,7 @@ The test `plays_each_scene` plays each scene headless. Run `cargo test` after yo
 - The image is the window as macOS shows it, with the mail web view and the traffic lights. A process can capture its own window without the Screen Recording permission.
 - An image has 2560 × 1600 pixels on a Retina display. The window has 1280 × 800 points.
 - If another app has the focus, the window can be inactive. Then the traffic lights are grey. This is not a defect of the app.
+- GPUI stops drawing a window that other windows cover. So the capture puts its window above all other windows. Do not cover it on purpose.
 - The dates in the list are relative to today. The text of an older date changes each day.
 - When a scene opens an unread thread, the app tries to mark it as read in Gmail. Demo mode has no network, so the sidebar shows "Demo mode has no network". This is expected.
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".
