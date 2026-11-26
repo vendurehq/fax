@@ -27,6 +27,8 @@ pub mod scenes;
 const SIDEBAR_WIDTH: Pixels = px(244.);
 const LIST_WIDTH: Pixels = px(400.);
 const HEADER_HEIGHT: Pixels = px(44.);
+/// The border of the reply box and the side padding of its text area.
+const REPLY_INSET: Pixels = px(11.);
 /// Jev requests that run at the same time.
 const TRIAGE_WORKERS: usize = 4;
 const INBOX: &str = "INBOX";
@@ -922,6 +924,28 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .child(label)
 }
 
+/// The column of the mail in the web view: the same width and side padding
+/// as `main` in `mail_html.rs`.
+fn mail_column() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(mail_html::COLUMN_WIDTH))
+        .mx_auto()
+        .px(px(mail_html::COLUMN_PADDING))
+}
+
+/// A full-width row that centers `column` as the web view centers its
+/// column, so that the column starts on the left edge of the mail. The web
+/// view keeps room for its scrollbar at the right.
+fn mail_row(column: Div) -> Div {
+    div()
+        .flex_none()
+        .pr(px(mail_html::SCROLLBAR_WIDTH))
+        .child(column)
+}
+
 fn dot(color: Hsla) -> Div {
     div().flex_none().size_2().rounded_full().bg(color)
 }
@@ -1477,16 +1501,9 @@ impl Fax {
                         .on_click(cx.listener(|this, _, window, cx| this.archive(window, cx))),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .flex_col()
+        .child(mail_row(
+            mail_column()
                 .gap_3()
-                .w_full()
-                .max_w(px(760.))
-                .mx_auto()
-                .px_8()
                 .pt_6()
                 .pb_4()
                 .child(
@@ -1508,42 +1525,60 @@ impl Fax {
                                 .map(|label| pill(label.name.clone(), label_color(label, p), p)),
                         ),
                 ),
-        )
+        ))
         // The web view scrolls the mail itself. A native view cannot be
         // clipped, so it must not sit inside a GPUI scroll area.
         .child(div().flex_1().min_h_0().children(self.web.clone()))
+        // A rule ends the mail, and a gap keeps the reply box away from the
+        // last visible line of the web view.
         .child(
             div()
-                .flex()
                 .flex_none()
-                .flex_col()
-                .gap_2()
-                .w_full()
-                .max_w(px(696.))
-                .mx_auto()
-                .mb_6()
-                .p_2()
-                .rounded(theme::RADIUS_8)
-                .border_1()
+                .pt(px(12.))
+                .pb(px(24.))
+                .border_t_1()
                 .border_color(p.border)
-                .bg(p.elevated)
-                .child(Textarea::new(&self.reply).appearance(false))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_size(theme::TEXT_MINI)
-                                .text_color(p.text_quaternary)
-                                .child("⌘↵"),
-                        )
-                        .child(primary_button("send-reply", "Reply", p).on_click(
-                            cx.listener(|this, _, window, cx| this.send_reply(window, cx)),
-                        )),
-                ),
+                .child(mail_row(
+                    mail_column().child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            // The reply text starts on the left edge of the
+                            // mail text: the box moves out by its border and
+                            // the padding of the text area.
+                            .mx(-REPLY_INSET)
+                            .pb(px(10.))
+                            .rounded(theme::RADIUS_8)
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.elevated)
+                            .child(
+                                Textarea::new(&self.reply)
+                                    .appearance(false)
+                                    .text_size(theme::TEXT_REGULAR),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_3()
+                                    .px(px(10.))
+                                    .child(
+                                        div()
+                                            .text_size(theme::TEXT_MINI)
+                                            .text_color(p.text_tertiary)
+                                            .child("⌘↵"),
+                                    )
+                                    .child(primary_button("send-reply", "Reply", p).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.send_reply(window, cx)
+                                        }),
+                                    )),
+                            ),
+                    ),
+                )),
         )
     }
 }

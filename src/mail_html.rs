@@ -6,14 +6,26 @@
 
 use crate::gmail::{Message, Thread};
 
-/// Colors are the Linear tokens that `theme.rs` uses for the panel.
+/// The width of the mail column, in points.
+pub const COLUMN_WIDTH: f32 = 760.;
+/// The side padding of the mail column.
+pub const COLUMN_PADDING: f32 = 32.;
+/// The width of the scrollbar. The page sets it, so it does not change with
+/// the system setting "Show scroll bars".
+pub const SCROLLBAR_WIDTH: f32 = 10.;
+
+/// Colors are the Linear tokens that `theme.rs` uses for the panel. The
+/// sizes of `main` and of the scrollbar are the constants above.
 const STYLE: &str = r#"
 :root { color-scheme: light dark; --bg: #ffffff; --text: #282a30; --secondary: #3c4149;
-  --tertiary: #6f6e77; --border: #e9e8ea; }
+  --tertiary: #6f6e77; --border: #e9e8ea; --scrollbar: rgba(0, 0, 0, 0.1); }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #0f1011; --text: #f7f8f8; --secondary: #d0d6e0; --tertiary: #8a8f98;
-    --border: #23252a; }
+    --border: #23252a; --scrollbar: rgba(255, 255, 255, 0.1); }
 }
+::-webkit-scrollbar { width: 10px; background: transparent; }
+::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
+  background: var(--scrollbar) padding-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
   font: 13px/1.5 "Inter", -apple-system, sans-serif; }
 main { max-width: 760px; margin: 0 auto; padding: 0 32px 24px; }
@@ -132,6 +144,16 @@ mod tests {
              <p style=\"color:red\">Hi</p></div></template>"
         ));
         assert!(!page.contains("class=\"text\""));
+    }
+
+    #[test]
+    fn style_uses_the_column_sizes() {
+        assert!(STYLE.contains(&format!(
+            "max-width: {COLUMN_WIDTH}px; margin: 0 auto; padding: 0 {COLUMN_PADDING}px"
+        )));
+        assert!(STYLE.contains(&format!(
+            "::-webkit-scrollbar {{ width: {SCROLLBAR_WIDTH}px;"
+        )));
     }
 
     #[test]
