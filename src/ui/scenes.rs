@@ -100,8 +100,8 @@ pub const SCENES: &[Scene] = &[
                  procurement.and.vendor.relations.department.team.lead@subsidiary.northwind-outfitters.example.com, \
                  sam.ortiz@example.com,",
             ),
-            Type("not-an-address"),
-            Press("enter"),
+            // The comma ends the address, so the field marks it as invalid.
+            Type("not-an-address,"),
         ],
     },
     Scene {
