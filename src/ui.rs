@@ -1270,7 +1270,9 @@ impl Fax {
                     .items_center()
                     .gap_2()
                     .h_9()
-                    .px_4()
+                    .mx_2()
+                    .px_2()
+                    .rounded(theme::RADIUS_6)
                     .bg(p.hover)
                     .font_weight(theme::WEIGHT_MEDIUM)
                     .child(group_icon(*group, p))
@@ -1330,10 +1332,12 @@ impl Fax {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_weight(if unread {
-                                theme::WEIGHT_SEMIBOLD
-                            } else {
-                                theme::WEIGHT_MEDIUM
+                            .map(|sender| {
+                                if unread {
+                                    sender.font_weight(theme::WEIGHT_SEMIBOLD)
+                                } else {
+                                    sender.text_color(p.text_secondary)
+                                }
                             })
                             .child(sender),
                     )
