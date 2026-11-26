@@ -1,0 +1,471 @@
+//! Gmail REST API client. All calls block; run them on a background thread.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::net;
+use crate::oauth::Auth;
+
+const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+const INBOX_SIZE: &str = "50";
+const FETCH_THREADS: usize = 6;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: String,
+    pub from_name: String,
+    pub from_email: String,
+    pub to: String,
+    pub subject: String,
+    /// Milliseconds since the Unix epoch.
+    pub date: i64,
+    pub snippet: String,
+    pub body: String,
+    pub unread: bool,
+    pub label_ids: Vec<String>,
+    /// `Message-ID` header, used to thread replies.
+    pub rfc_id: String,
+    pub references: String,
+    pub reply_to: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thread {
+    pub id: String,
+    pub messages: Vec<Message>,
+}
+
+impl Thread {
+    pub fn last(&self) -> &Message {
+        self.messages.last().expect("a thread has a message")
+    }
+
+    pub fn unread(&self) -> bool {
+        self.messages.iter().any(|m| m.unread)
+    }
+
+    pub fn has_label(&self, id: &str) -> bool {
+        self.messages
+            .iter()
+            .any(|m| m.label_ids.iter().any(|l| l == id))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawThread {
+    id: String,
+    #[serde(default)]
+    messages: Vec<RawMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMessage {
+    id: String,
+    #[serde(default)]
+    label_ids: Vec<String>,
+    #[serde(default)]
+    snippet: String,
+    #[serde(default)]
+    internal_date: String,
+    payload: Part,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Part {
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    headers: Vec<Header>,
+    #[serde(default)]
+    body: PartBody,
+    #[serde(default)]
+    parts: Vec<Part>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize, Default)]
+struct PartBody {
+    data: Option<String>,
+}
+
+impl Part {
+    fn find(&self, mime_type: &str) -> Option<Vec<u8>> {
+        if self.mime_type == mime_type
+            && let Some(data) = &self.body.data
+        {
+            // Gmail uses URL-safe base64. Padding is not guaranteed.
+            return URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok();
+        }
+        self.parts.iter().find_map(|part| part.find(mime_type))
+    }
+
+    fn text(&self) -> String {
+        if let Some(plain) = self.find("text/plain") {
+            return String::from_utf8_lossy(&plain).trim().to_string();
+        }
+        let Some(html) = self.find("text/html") else {
+            return String::new();
+        };
+        // Raw mode drops table layout, which most HTML mail misuses for design.
+        html2text::config::plain_no_decorate()
+            .raw_mode(true)
+            .string_from_read(html.as_slice(), 10_000)
+            .map(|text| collapse_blank_lines(&text))
+            .unwrap_or_default()
+    }
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::new();
+    let mut blank = 0;
+    for line in text.lines().map(str::trim_end) {
+        blank = if line.trim().is_empty() { blank + 1 } else { 0 };
+        if blank < 2 {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Gmail escapes snippets as HTML.
+fn unescape(text: &str) -> String {
+    text.replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Split `Ann Lee <ann@example.com>` into name and address.
+pub fn parse_address(value: &str) -> (String, String) {
+    match value.rsplit_once('<') {
+        Some((name, email)) => (
+            name.trim().trim_matches('"').to_string(),
+            email.trim().trim_end_matches('>').to_string(),
+        ),
+        None => (String::new(), value.trim().to_string()),
+    }
+}
+
+fn parse_thread(raw: RawThread) -> Option<Thread> {
+    let messages: Vec<Message> = raw
+        .messages
+        .into_iter()
+        .map(|message| {
+            let header = |name: &str| {
+                message
+                    .payload
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(name))
+                    .map(|h| h.value.clone())
+                    .unwrap_or_default()
+            };
+            let (from_name, from_email) = parse_address(&header("From"));
+            Message {
+                from_name,
+                from_email,
+                to: header("To"),
+                subject: header("Subject"),
+                date: message.internal_date.parse().unwrap_or_default(),
+                snippet: unescape(&message.snippet),
+                body: message.payload.text(),
+                unread: message.label_ids.iter().any(|l| l == "UNREAD"),
+                rfc_id: header("Message-ID"),
+                references: header("References"),
+                reply_to: header("Reply-To"),
+                label_ids: message.label_ids,
+                id: message.id,
+            }
+        })
+        .collect();
+    (!messages.is_empty()).then_some(Thread {
+        id: raw.id,
+        messages,
+    })
+}
+
+pub struct Draft<'a> {
+    pub to: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+    /// The message that this draft answers.
+    pub reply_to: Option<&'a Message>,
+}
+
+impl Draft<'_> {
+    /// RFC 5322 text for `messages.send`.
+    fn rfc822(&self) -> String {
+        let one_line = |text: &str| text.replace(['\r', '\n'], " ");
+        let subject = one_line(self.subject);
+        let subject = if subject.is_ascii() {
+            subject
+        } else {
+            format!("=?UTF-8?B?{}?=", STANDARD.encode(subject))
+        };
+        let mut out = format!("To: {}\r\nSubject: {subject}\r\n", one_line(self.to));
+        if let Some(original) = self.reply_to.filter(|m| !m.rfc_id.is_empty()) {
+            let references = format!("{} {}", original.references, original.rfc_id);
+            out.push_str(&format!(
+                "In-Reply-To: {}\r\nReferences: {}\r\n",
+                original.rfc_id,
+                references.trim()
+            ));
+        }
+        out.push_str(
+            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n",
+        );
+        let body = STANDARD.encode(self.body);
+        for line in body.as_bytes().chunks(76) {
+            out.push_str(std::str::from_utf8(line).unwrap());
+            out.push_str("\r\n");
+        }
+        out
+    }
+}
+
+pub struct Gmail {
+    auth: Auth,
+}
+
+impl Gmail {
+    pub fn new(auth: Auth) -> Self {
+        Self { auth }
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let mut request = net::agent().get(format!("{API}{path}")).header(
+            "Authorization",
+            format!("Bearer {}", self.auth.access_token()?),
+        );
+        for (key, value) in query {
+            request = request.query(key, value);
+        }
+        net::json(request.call())
+    }
+
+    fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        let request = net::agent().post(format!("{API}{path}")).header(
+            "Authorization",
+            format!("Bearer {}", self.auth.access_token()?),
+        );
+        net::json(request.send_json(body))
+    }
+
+    pub fn profile_email(&self) -> Result<String> {
+        let profile: Value = self.get("/profile", &[])?;
+        Ok(profile["emailAddress"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// The newest inbox threads with full message content, newest first.
+    pub fn inbox(&self) -> Result<Vec<Thread>> {
+        let list: Value = self.get(
+            "/threads",
+            &[("labelIds", "INBOX"), ("maxResults", INBOX_SIZE)],
+        )?;
+        let ids: Vec<&str> = list["threads"]
+            .as_array()
+            .map(|threads| threads.iter().filter_map(|t| t["id"].as_str()).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let chunk_size = ids.len().div_ceil(FETCH_THREADS);
+        let fetched: Result<Vec<Vec<Option<Thread>>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = ids
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|id| {
+                                let path = format!("/threads/{id}");
+                                let raw: RawThread = self.get(&path, &[("format", "full")])?;
+                                Ok(parse_thread(raw))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("fetch worker panicked"))
+                .collect()
+        });
+        let mut threads: Vec<Thread> = fetched?.into_iter().flatten().flatten().collect();
+        threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().date));
+        Ok(threads)
+    }
+
+    /// Return the label id for each name. Create the labels that do not exist.
+    pub fn ensure_labels(&self, names: &[String]) -> Result<HashMap<String, String>> {
+        let list: Value = self.get("/labels", &[])?;
+        let mut ids: HashMap<String, String> = list["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                Some((
+                    l["name"].as_str()?.to_string(),
+                    l["id"].as_str()?.to_string(),
+                ))
+            })
+            .filter(|(name, _)| names.contains(name))
+            .collect();
+        for name in names {
+            if !ids.contains_key(name) {
+                let created: Value = self.post(
+                    "/labels",
+                    json!({
+                        "name": name,
+                        "labelListVisibility": "labelShow",
+                        "messageListVisibility": "show",
+                    }),
+                )?;
+                let id = created["id"].as_str().context("label without id")?;
+                ids.insert(name.clone(), id.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn modify_thread(&self, id: &str, add: &[String], remove: &[String]) -> Result<()> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let _: Value = self.post(
+            &format!("/threads/{id}/modify"),
+            json!({ "addLabelIds": add, "removeLabelIds": remove }),
+        )?;
+        Ok(())
+    }
+
+    pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
+        let mut body = json!({ "raw": URL_SAFE.encode(draft.rfc822()) });
+        if let Some(thread_id) = thread_id {
+            body["threadId"] = json!(thread_id);
+        }
+        let _: Value = self.post("/messages/send", body)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b64(text: &str) -> String {
+        URL_SAFE.encode(text)
+    }
+
+    fn thread_json() -> Value {
+        json!({
+            "id": "t1",
+            "messages": [{
+                "id": "m1",
+                "threadId": "t1",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "Can you sign &amp; return it? It&#39;s due Friday",
+                "internalDate": "1700000000000",
+                "payload": {
+                    "mimeType": "multipart/alternative",
+                    "headers": [
+                        {"name": "From", "value": "\"Lee, Ann\" <ann@example.com>"},
+                        {"name": "To", "value": "me@example.com"},
+                        {"name": "subject", "value": "Contract"},
+                        {"name": "Message-ID", "value": "<abc@example.com>"}
+                    ],
+                    "body": {"size": 0},
+                    "parts": [
+                        {"mimeType": "text/plain", "body": {"data": b64("Can you sign it?\n")}},
+                        {"mimeType": "text/html", "body": {"data": b64("<p>Can you sign it?</p>")}}
+                    ]
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn parses_a_thread() {
+        let thread = parse_thread(serde_json::from_value(thread_json()).unwrap()).unwrap();
+        let message = thread.last();
+        assert_eq!(message.from_name, "Lee, Ann");
+        assert_eq!(message.from_email, "ann@example.com");
+        assert_eq!(message.subject, "Contract");
+        assert_eq!(message.body, "Can you sign it?");
+        assert_eq!(message.snippet, "Can you sign & return it? It's due Friday");
+        assert_eq!(message.date, 1_700_000_000_000);
+        assert!(thread.unread());
+        assert!(thread.has_label("INBOX"));
+    }
+
+    #[test]
+    fn falls_back_to_html_body() {
+        let html = "<table><tr><td><h1>Weekly digest</h1></td></tr>\
+                    <tr><td><p>Three new posts.</p><br><br><br><p>Unsubscribe</p></td></tr></table>";
+        let part = Part {
+            mime_type: "text/html".into(),
+            body: PartBody {
+                data: Some(b64(html)),
+            },
+            ..Default::default()
+        };
+        let text = part.text();
+        assert!(text.contains("Weekly digest"), "{text}");
+        assert!(text.contains("Three new posts."), "{text}");
+        assert!(!text.contains("\n\n\n"), "{text}");
+        assert!(!text.contains('<'), "{text}");
+    }
+
+    #[test]
+    fn parses_addresses() {
+        assert_eq!(
+            parse_address("Ann Lee <ann@example.com>"),
+            ("Ann Lee".into(), "ann@example.com".into())
+        );
+        assert_eq!(
+            parse_address("ann@example.com"),
+            (String::new(), "ann@example.com".into())
+        );
+    }
+
+    #[test]
+    fn builds_a_threaded_reply() {
+        let thread = parse_thread(serde_json::from_value(thread_json()).unwrap()).unwrap();
+        let draft = Draft {
+            to: "ann@example.com\r\nBcc: evil@example.com",
+            subject: "Re: Contract ✓",
+            body: "Signed. Grüße",
+            reply_to: Some(thread.last()),
+        };
+        let raw = draft.rfc822();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("To: ann@example.com  Bcc: evil@example.com\r\n"));
+        assert!(headers.contains("In-Reply-To: <abc@example.com>\r\n"));
+        assert!(headers.contains("References: <abc@example.com>\r\n"));
+        assert!(headers.contains("Subject: =?UTF-8?B?"));
+        assert_eq!(
+            STANDARD.decode(body.trim()).unwrap(),
+            "Signed. Grüße".as_bytes()
+        );
+    }
+}

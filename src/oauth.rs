@@ -1,0 +1,192 @@
+//! Google OAuth for installed apps: loopback redirect with PKCE.
+//! The refresh token is kept in the system keychain.
+
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::TcpListener;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::Config;
+use crate::net;
+
+const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+/// Read, label, archive and send. It does not permit permanent deletion.
+const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn keychain() -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new("fax", "google-refresh-token")?)
+}
+
+pub fn stored_refresh_token() -> Option<String> {
+    keychain().ok()?.get_password().ok()
+}
+
+pub fn sign_out() {
+    if let Ok(entry) = keychain() {
+        let _ = entry.delete_credential();
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+}
+
+pub struct Login {
+    listener: TcpListener,
+    verifier: String,
+    state: String,
+    redirect_uri: String,
+    /// Open this URL in the browser.
+    pub url: String,
+}
+
+fn random_token() -> String {
+    URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
+pub fn begin_login(config: &Config) -> Result<Login> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let verifier = random_token();
+    let state = random_token();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let url = format!(
+        "{AUTH_URL}?response_type=code&access_type=offline&prompt=consent\
+         &code_challenge_method=S256&client_id={}&redirect_uri={}&scope={}\
+         &code_challenge={challenge}&state={state}",
+        net::encode(&config.google_client_id),
+        net::encode(&redirect_uri),
+        net::encode(SCOPE),
+    );
+    Ok(Login {
+        listener,
+        verifier,
+        state,
+        redirect_uri,
+        url,
+    })
+}
+
+impl Login {
+    /// Blocks until the browser returns to the loopback address, then
+    /// exchanges the code and stores the refresh token.
+    pub fn finish(self, config: &Config) -> Result<String> {
+        // Poll, so that an abandoned sign-in does not hold a thread forever.
+        self.listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + LOGIN_TIMEOUT;
+        let code = loop {
+            let mut stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() > deadline {
+                        bail!("Sign-in timed out");
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            stream.set_nonblocking(false)?;
+            let mut request_line = String::new();
+            BufReader::new(&stream).read_line(&mut request_line)?;
+            let target = request_line.split_whitespace().nth(1).unwrap_or_default();
+            let query = target.split_once('?').map(|(_, q)| q).unwrap_or_default();
+            let param = |name: &str| {
+                query
+                    .split('&')
+                    .filter_map(|pair| pair.split_once('='))
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| net::decode(value))
+            };
+            let outcome = match (param("code"), param("error")) {
+                (Some(code), _) if param("state").as_deref() == Some(&self.state) => Ok(code),
+                (Some(_), _) => Err(anyhow!("OAuth state mismatch")),
+                (None, Some(error)) => Err(anyhow!("Google refused the sign-in: {error}")),
+                // Browsers also ask for /favicon.ico.
+                (None, None) => {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    continue;
+                }
+            };
+            let page = if outcome.is_ok() {
+                "Fax is signed in. You can close this tab."
+            } else {
+                "Sign-in failed. Go back to Fax and try again."
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+            break outcome?;
+        };
+
+        let tokens: TokenResponse = net::json(net::agent().post(TOKEN_URL).send_form([
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("code_verifier", &self.verifier),
+            ("redirect_uri", &self.redirect_uri),
+            ("client_id", &config.google_client_id),
+            ("client_secret", &config.google_client_secret),
+        ]))?;
+        let refresh_token = tokens
+            .refresh_token
+            .context("Google returned no refresh token")?;
+        keychain()?.set_password(&refresh_token)?;
+        Ok(refresh_token)
+    }
+}
+
+pub struct Auth {
+    config: Config,
+    refresh_token: String,
+    access: Mutex<Option<(String, Instant)>>,
+}
+
+impl Auth {
+    pub fn new(config: Config, refresh_token: String) -> Self {
+        Self {
+            config,
+            refresh_token,
+            access: Mutex::new(None),
+        }
+    }
+
+    pub fn access_token(&self) -> Result<String> {
+        let mut access = self.access.lock().unwrap();
+        if let Some((token, expires)) = access.as_ref()
+            && Instant::now() < *expires
+        {
+            return Ok(token.clone());
+        }
+        let response = net::agent().post(TOKEN_URL).send_form([
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &self.refresh_token),
+            ("client_id", &self.config.google_client_id),
+            ("client_secret", &self.config.google_client_secret),
+        ]);
+        let tokens: TokenResponse = match net::json(response) {
+            Ok(tokens) => tokens,
+            Err(error) if error.to_string().contains("invalid_grant") => {
+                bail!("Google revoked the session. Sign in again.")
+            }
+            Err(error) => return Err(error),
+        };
+        // Refresh one minute early.
+        let expires = Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60));
+        *access = Some((tokens.access_token.clone(), expires));
+        Ok(tokens.access_token)
+    }
+}
