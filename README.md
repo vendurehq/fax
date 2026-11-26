@@ -55,6 +55,16 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - A click on a link opens the default browser.
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
 
+## New messages
+
+Press `c` or click the pen icon to write a new message.
+
+- **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
+- **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages, once per session after sign-in. That takes about 200 requests, so suggestions appear some time after the inbox. Arrow keys select a suggestion. Enter or Tab adds it.
+- **Markdown.** The body is a Markdown editor that shows the formatting as you type: `**bold**`, `*italic*`, `` `code` ``, links, `#` headings, `-` and `1.` lists, `>` quotes and fenced code blocks. Fax sends the body as HTML with a plain-text alternative. Raw HTML in the body is sent as text.
+- **Signature.** Fax reads your default Gmail signature and shows it below the body. Click the `×` next to it to leave it out of this message.
+- **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
+
 ## Keys
 
 | Key | Action |
@@ -63,9 +73,19 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 | `e` | Archive |
 | `r` | Reply |
 | `c` | New message |
-| `⌘↵` | Send |
+| `⌘↵` | Send the message or the reply |
 | `⌘R` | Sync |
-| `Esc` | Close the composer or leave the text field |
+| `Esc` | Leave the text field |
+
+In a new message:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `⇧Tab` | Next or previous field: To, Cc, Bcc, Subject, body. In the body, they indent list items |
+| `⌘⇧C` / `⌘⇧B` | Show Cc or Bcc |
+| `⌘B` / `⌘I` / `⌘E` | Bold, italic or inline code |
+| `⌘K` | Add, change or remove a link. Enter applies it |
+| `Esc` | Close the suggestions or the link field, then close the message |
 
 ## Limits
 
@@ -74,6 +94,8 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - Fax does not show inline images that are attachments of the mail (`cid:` images).
 - Fax does not show or send attachments.
 - Fax does not search.
+- Fax does not save drafts. A closed message is gone.
+- Replies are plain text, without Markdown and without the signature.
 
 ## Development
 
@@ -81,4 +103,4 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 cargo test
 ```
 
-The tests include a headless UI test of the inbox sections and the keyboard. The Inter font in `assets/fonts` has the SIL Open Font License (`assets/fonts/OFL.txt`).
+The tests include headless UI tests of the inbox sections, the keyboard and the composer. The Inter font in `assets/fonts` has the SIL Open Font License (`assets/fonts/OFL.txt`).
