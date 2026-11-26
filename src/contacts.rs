@@ -30,13 +30,18 @@ struct Entry {
 #[derive(Default)]
 pub struct Contacts {
     entries: RefCell<Vec<Entry>>,
-    /// Unix seconds when the last refresh started. Mail sent later is not in the book.
+    /// Unix seconds that the book reaches. Mail sent later is not in it.
     refreshed: Cell<Option<u64>>,
+    /// Unix seconds when the last refresh ran. A refresh that has more to read
+    /// leaves `refreshed` behind this, but it still waits for the next day.
+    checked: Cell<Option<u64>>,
 }
 
 #[derive(Deserialize)]
 struct Saved {
     refreshed: Option<u64>,
+    #[serde(default)]
+    checked: Option<u64>,
     entries: Vec<Entry>,
 }
 
@@ -100,6 +105,7 @@ impl Contacts {
         Contacts {
             entries: RefCell::new(by_email.into_values().collect()),
             refreshed: Cell::new(None),
+            checked: Cell::new(None),
         }
     }
 
@@ -107,13 +113,17 @@ impl Contacts {
         self.refreshed.get()
     }
 
-    pub fn set_refreshed(&self, seconds: u64) {
-        self.refreshed.set(Some(seconds));
+    /// The book reaches `refreshed` now, and a refresh ran at `checked`.
+    pub fn set_refreshed(&self, refreshed: u64, checked: u64) {
+        self.refreshed.set(Some(refreshed));
+        self.checked.set(Some(checked));
     }
 
     /// The first build, or a refresh, is due once a day.
     pub fn due(&self, now: u64) -> bool {
-        self.refreshed()
+        self.checked
+            .get()
+            .or(self.refreshed.get())
             .is_none_or(|at| now.saturating_sub(at) >= REFRESH_SECONDS)
     }
 
@@ -145,6 +155,7 @@ impl Contacts {
         Some(Contacts {
             entries: RefCell::new(saved.entries),
             refreshed: Cell::new(saved.refreshed),
+            checked: Cell::new(saved.checked),
         })
     }
 
@@ -158,6 +169,7 @@ impl Contacts {
         }
         let saved = serde_json::json!({
             "refreshed": self.refreshed.get(),
+            "checked": self.checked.get(),
             "entries": &*self.entries.borrow(),
         });
         if let Ok(bytes) = serde_json::to_vec(&saved) {
@@ -302,10 +314,11 @@ mod tests {
             &["Ann Lee <ann@example.com>, bob@example.com"],
             "me@example.com",
         );
-        book.set_refreshed(1_700_000_000);
+        book.set_refreshed(1_700_000_000, 1_700_000_500);
         book.save_to(&file);
         let loaded = Contacts::load_from(&file).expect("a saved book");
         assert_eq!(loaded.refreshed(), Some(1_700_000_000));
+        assert!(!loaded.due(1_700_000_500 + REFRESH_SECONDS - 1));
         assert_eq!(emails(loaded.search("ann", 10)), ["ann@example.com"]);
         assert_eq!(loaded.search("ann", 10)[0].name, "Ann Lee");
         assert_eq!(emails(loaded.search("bob", 10)), ["bob@example.com"]);
@@ -344,11 +357,21 @@ mod tests {
     fn refreshes_at_most_once_a_day() {
         let book = contacts(&["ann@example.com"], "me@example.com");
         assert!(book.due(5_000_000), "a book that never refreshed is due");
-        book.set_refreshed(1_000_000);
+        book.set_refreshed(1_000_000, 1_000_000);
         assert!(!book.due(1_000_000));
         assert!(!book.due(1_000_000 + REFRESH_SECONDS - 1));
         assert!(book.due(1_000_000 + REFRESH_SECONDS));
         // A clock that went back does not make it due.
         assert!(!book.due(10));
+    }
+
+    #[test]
+    fn a_refresh_that_is_behind_still_waits_for_the_next_day() {
+        let book = contacts(&["ann@example.com"], "me@example.com");
+        // The refresh ran now, but it read only the mail up to an older time.
+        book.set_refreshed(1_000_000, 5_000_000);
+        assert_eq!(book.refreshed(), Some(1_000_000));
+        assert!(!book.due(5_000_000 + REFRESH_SECONDS - 1));
+        assert!(book.due(5_000_000 + REFRESH_SECONDS));
     }
 }

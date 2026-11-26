@@ -18,6 +18,7 @@ use crate::contacts::{self, Contacts};
 use crate::gmail::{self, Draft, Fetched, Gmail, Label, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
+use crate::net;
 use crate::oauth::{self, Auth};
 use crate::store::TriageCache;
 use crate::theme::{self, Palette, palette};
@@ -91,7 +92,8 @@ struct Compose {
 
 struct ThreadMeta {
     /// The history id that Gmail listed with the thread data. A new one means
-    /// the thread changed.
+    /// the thread changed. It is empty after a label change, so that the next
+    /// sync loads the thread again.
     history_id: String,
     /// The bodies are loaded. A sync loads the headers only, which costs a
     /// third of the quota.
@@ -113,6 +115,9 @@ pub struct Fax {
     /// What `threads` holds of each thread that came from Gmail. A thread
     /// without an entry is complete.
     meta: HashMap<String, ThreadMeta>,
+    /// Counts each time that `threads` is replaced as a whole. A fetch that began
+    /// in an earlier epoch can hold older data, so its result is dropped.
+    epoch: u64,
     triage: HashMap<String, Triage>,
     cache: TriageCache,
     /// Threads that wait for Jev.
@@ -172,6 +177,7 @@ impl Fax {
             loaded: INBOX.into(),
             threads: Vec::new(),
             meta: HashMap::new(),
+            epoch: 0,
             triage: HashMap::new(),
             // `connect` loads it, so that demo mode does not read it.
             cache: TriageCache::default(),
@@ -269,26 +275,30 @@ impl Fax {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    gmail
-                        .sent_recipients(after)
-                        .map(|headers| Contacts::from_headers(headers, &me))
+                    let sent = gmail.sent_recipients(after)?;
+                    anyhow::Ok((Contacts::from_headers(sent.headers, &me), sent.until))
                 })
                 .await;
-            this.update(cx, |this, cx| match result {
+            this.update(cx, |this, cx| {
                 // After a sign-out, the book is not the one of the session.
-                Ok(newer) if Rc::ptr_eq(&this.contacts, &contacts) => {
-                    let book = match contacts.get() {
-                        Some(book) => {
-                            book.merge(newer);
-                            book
-                        }
-                        None => contacts.get_or_init(|| newer),
-                    };
-                    book.set_refreshed(now);
-                    book.save();
+                if !Rc::ptr_eq(&this.contacts, &contacts) {
+                    return;
                 }
-                Ok(_) => {}
-                Err(error) => this.set_status(format!("No contacts: {error}"), cx),
+                match result {
+                    Ok((newer, until)) => {
+                        let book = match contacts.get() {
+                            Some(book) => {
+                                book.merge(newer);
+                                book
+                            }
+                            None => contacts.get_or_init(|| newer),
+                        };
+                        // A refresh that had too much to read reaches only to `until`.
+                        book.set_refreshed(until.unwrap_or(now), now);
+                        book.save();
+                    }
+                    Err(error) => this.set_status(format!("No contacts: {error}"), cx),
+                }
             })
             .ok();
         })
@@ -307,6 +317,8 @@ impl Fax {
         self.view = View::Inbox;
         self.threads.clear();
         self.meta.clear();
+        self.epoch += 1;
+        self.queued.clear();
         self.triage.clear();
         self.selected = None;
         self.contacts = Rc::default();
@@ -341,6 +353,7 @@ impl Fax {
             .filter(|(id, meta)| meta.bodies || selected.as_ref() != Some(*id))
             .map(|(id, meta)| (id.clone(), meta.history_id.clone()))
             .collect();
+        let session = gmail.clone();
         cx.spawn(async move |this, cx| {
             let fetch_source = source.clone();
             let result = cx
@@ -360,6 +373,15 @@ impl Fax {
                 .await;
             this.update(cx, |this, cx| {
                 this.syncing = false;
+                // The user signed out while the request ran. Its answer belongs to the
+                // old account. A new session, if there is one, syncs now.
+                if !this
+                    .gmail
+                    .as_ref()
+                    .is_some_and(|g| Arc::ptr_eq(g, &session))
+                {
+                    return this.sync(cx);
+                }
                 match result {
                     Ok((me, labels, listed, fetched)) => {
                         if let Some(me) = me {
@@ -414,6 +436,7 @@ impl Fax {
         let threads = gmail::merge(&listed, std::mem::take(&mut self.threads), fetched);
         meta.retain(|id, _| threads.iter().any(|t| &t.id == id));
         self.meta = meta;
+        self.epoch += 1;
         self.set_threads(threads, cx);
     }
 
@@ -438,6 +461,7 @@ impl Fax {
         if self.view.source() != self.loaded {
             self.threads.clear();
             self.meta.clear();
+            self.epoch += 1;
             self.triage.clear();
             self.selected = None;
             self.sync(cx);
@@ -522,7 +546,7 @@ impl Fax {
 
         for chunk in jobs.chunks(jobs.len().div_ceil(TRIAGE_WORKERS)) {
             let chunk = chunk.to_vec();
-            let (gmail, api_key) = (gmail.clone(), api_key.clone());
+            let (session, gmail, api_key) = (gmail.clone(), gmail.clone(), api_key.clone());
             let (me, labels) = (self.me.clone(), self.labels.clone());
             cx.spawn(async move |this, cx| {
                 for (thread, partial) in chunk {
@@ -535,8 +559,10 @@ impl Fax {
                             triage_thread(&gmail, &api_key, &me, &labels, &job, partial)
                         })
                         .await;
-                    let alive = this.update(cx, |this, cx| this.triaged(&thread, result, cx));
-                    if alive.is_err() {
+                    let keep_going = this
+                        .update(cx, |this, cx| this.triaged(&session, &thread, result, cx))
+                        .unwrap_or(false);
+                    if !keep_going {
                         break;
                     }
                 }
@@ -545,26 +571,37 @@ impl Fax {
         }
     }
 
+    /// Take the answer of Jev. The result is `false` after a sign-out, and the
+    /// rest of the jobs stop.
     fn triaged(
         &mut self,
+        session: &Arc<Gmail>,
         thread: &Thread,
         result: Result<(Triage, Change)>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return false;
+        }
         self.queued.remove(&thread.id);
         match result {
             Ok((triage, change)) => {
                 self.changed(&thread.id, &change);
                 self.cache.insert(&thread.id, &thread.last().id, triage);
                 self.cache.save();
-                // The thread can leave the list while Jev works.
-                if self.threads.iter().any(|t| t.id == thread.id) {
+                // The answer is for the newest message of the job. The thread can leave
+                // the list, or get a newer message, while Jev works.
+                let current = self.threads.iter().find(|t| t.id == thread.id);
+                if current.is_some_and(|t| t.last().id == thread.last().id) {
                     self.triage.insert(thread.id.clone(), triage);
+                } else if current.is_some() {
+                    self.triage_unsorted(cx);
                 }
                 cx.notify();
             }
             Err(error) => self.set_status(format!("Jev: {error}"), cx),
         }
+        true
     }
 
     // ---- list ----
@@ -674,13 +711,14 @@ impl Fax {
             return;
         };
         let id = id.to_string();
+        let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { gmail.thread(&id, true) })
                 .await;
             this.update(cx, |this, cx| match result {
-                Ok(Some(fetched)) => this.thread_loaded(fetched, cx),
+                Ok(Some(fetched)) => this.thread_loaded(fetched, epoch, cx),
                 Ok(None) => {}
                 Err(error) => this.set_status(format!("Not loaded: {error}"), cx),
             })
@@ -689,7 +727,13 @@ impl Fax {
         .detach();
     }
 
-    fn thread_loaded(&mut self, fetched: Fetched, cx: &mut Context<Self>) {
+    /// Take the bodies of a thread. `epoch` is the one in which the fetch began. A sync
+    /// that finished since then can have newer messages and labels. It reloads the thread
+    /// when the thread still has no bodies.
+    fn thread_loaded(&mut self, fetched: Fetched, epoch: u64, cx: &mut Context<Self>) {
+        if epoch != self.epoch {
+            return;
+        }
         let Fetched {
             mut thread,
             history_id,
@@ -805,14 +849,7 @@ impl Fax {
                 .spawn(async move { gmail.modify_thread(&job.0, &job.1, &job.2) })
                 .await;
             this.update(cx, |this, cx| match result {
-                Ok(history_id) => this.changed(
-                    &id,
-                    &Change {
-                        add,
-                        remove,
-                        history_id,
-                    },
-                ),
+                Ok(()) => this.changed(&id, &Change { add, remove }),
                 Err(error) => this.set_status(error.to_string(), cx),
             })
             .ok();
@@ -820,8 +857,8 @@ impl Fax {
         .detach();
     }
 
-    /// Gmail changed the labels of a thread. Keep the thread as it is, so that the
-    /// next sync does not load it again.
+    /// Gmail changed the labels of a thread. Show the change at once. A message can
+    /// have arrived before it, so the next sync loads the thread again.
     fn changed(&mut self, id: &str, change: &Change) {
         let Some(thread) = self.threads.iter_mut().find(|t| t.id == id) else {
             return;
@@ -836,8 +873,8 @@ impl Fax {
                 }
             }
         }
-        if let (Some(history_id), Some(meta)) = (&change.history_id, self.meta.get_mut(id)) {
-            meta.history_id = history_id.clone();
+        if let Some(meta) = self.meta.get_mut(id) {
+            meta.history_id.clear();
         }
     }
 
@@ -957,7 +994,7 @@ impl Fax {
                         if let Some(compose) = open {
                             compose.sending = false;
                         }
-                        this.set_status(format!("Not sent: {error}"), cx);
+                        this.set_status(not_sent(&error), cx);
                     }
                 }
             })
@@ -999,7 +1036,7 @@ impl Fax {
                     this.set_status("Sent", cx);
                     this.sync(cx);
                 }
-                Err(error) => this.set_status(format!("Not sent: {error}"), cx),
+                Err(error) => this.set_status(not_sent(&error), cx),
             })
             .ok();
         })
@@ -1039,12 +1076,20 @@ impl Fax {
     }
 }
 
+/// The status for a failed send. When the connection broke or Gmail failed, Gmail may
+/// have taken the message, so the text must not say "not sent".
+fn not_sent(error: &anyhow::Error) -> String {
+    if error.is::<net::Unsure>() {
+        error.to_string()
+    } else {
+        format!("Not sent: {error}")
+    }
+}
+
 /// What a label change did to a thread.
 struct Change {
     add: Vec<String>,
     remove: Vec<String>,
-    /// The history id that Gmail gave the thread after the change.
-    history_id: Option<String>,
 }
 
 /// Ask Jev about the newest message, then make the Gmail labels match:
@@ -1076,15 +1121,8 @@ fn triage_thread(
         .filter(|id| Some(*id) != wanted && thread.has_label(id))
         .cloned()
         .collect();
-    let history_id = gmail.modify_thread(&thread.id, &add, &remove)?;
-    Ok((
-        triage,
-        Change {
-            add,
-            remove,
-            history_id,
-        },
-    ))
+    gmail.modify_thread(&thread.id, &add, &remove)?;
+    Ok((triage, Change { add, remove }))
 }
 
 /// A web view for untrusted mail: no JavaScript, and links open in the
@@ -1870,6 +1908,7 @@ mod tests {
     use crate::config::Config;
     use crate::gmail::{Fetched, Gmail, Label, Message, Thread, ThreadRef};
     use crate::jev::{Category, Triage};
+    use crate::net;
     use crate::oauth::Auth;
     use crate::theme;
 
@@ -2090,7 +2129,7 @@ mod tests {
                 assert!(["a", "b", "c"].iter().all(|id| fax.partial(id)));
 
                 // The bodies of "a" load when the user opens it.
-                fax.thread_loaded(fetched("a", "1", true), cx);
+                fax.thread_loaded(fetched("a", "1", true), fax.epoch, cx);
                 assert!(!fax.partial("a"));
                 assert_eq!(
                     fax.threads
@@ -2132,7 +2171,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_label_change_does_not_load_the_thread_again(cx: &mut TestAppContext) {
+    fn a_label_change_loads_the_thread_at_the_next_sync(cx: &mut TestAppContext) {
         let (window, fax) = cx.update(|cx| {
             gpui_kit::init(cx);
             compose::init(cx);
@@ -2146,26 +2185,139 @@ mod tests {
         cx.update_window(window, |_, _, cx| {
             fax.update(cx, |fax, cx| {
                 fax.set_listed(vec![listed("a", "1")], vec![fetched("a", "1", true)], cx);
+                // Gmail answers a label change with a history id. A message that
+                // arrived before the change has that id too, so the app cannot
+                // tell from it whether its messages are complete.
                 fax.changed(
                     "a",
                     &super::Change {
                         add: vec!["L1".into()],
                         remove: vec!["INBOX".into()],
-                        history_id: Some("2".into()),
                     },
                 );
                 let thread = &fax.threads[0];
                 assert!(thread.has_label("L1") && !thread.has_label("INBOX"));
-                // Gmail lists the thread with the history id of the change, so the
-                // next sync asks for nothing.
                 let have: std::collections::HashMap<String, String> = fax
                     .meta
                     .iter()
                     .map(|(id, meta)| (id.clone(), meta.history_id.clone()))
                     .collect();
-                assert!(crate::gmail::changed(&[listed("a", "2")], &have).is_empty());
+                for history_id in ["1", "2"] {
+                    let listed = [listed("a", history_id)];
+                    assert_eq!(
+                        crate::gmail::changed(&listed, &have).len(),
+                        1,
+                        "{history_id}"
+                    );
+                }
             });
         })
         .unwrap();
+    }
+
+    fn with_fax(
+        cx: &mut TestAppContext,
+        check: impl FnOnce(&mut Fax, &mut gpui_kit::Context<Fax>) + 'static,
+    ) {
+        let (window, fax) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            compose::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, _, cx| fax.update(cx, check))
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_late_body_fetch_does_not_replace_newer_data(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            fax.set_listed(vec![listed("a", "1")], vec![fetched("a", "1", false)], cx);
+            // The fetch of the bodies begins here.
+            let started = fax.epoch;
+            let old = fetched("a", "1", true);
+            // A sync finishes first. It brings a newer message and a label.
+            let mut newer = fetched("a", "2", false);
+            newer.thread.messages[0].id = "a-2".into();
+            newer.thread.messages[0].label_ids.push("L1".into());
+            fax.set_listed(vec![listed("a", "2")], vec![newer], cx);
+            fax.thread_loaded(old, started, cx);
+            let thread = &fax.threads[0];
+            assert_eq!(thread.last().id, "a-2");
+            assert!(thread.has_label("L1"));
+            assert!(fax.partial("a"));
+            assert_eq!(fax.meta["a"].history_id, "2");
+            // A fetch that began after the sync is taken.
+            fax.thread_loaded(fetched("a", "2", true), fax.epoch, cx);
+            assert!(!fax.partial("a"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_late_jev_answer_is_for_the_message_it_read(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            let job = thread("a");
+            let mut newer = thread("a");
+            newer.messages[0].id = "a-2".into();
+            fax.threads = vec![newer];
+            fax.queued.insert("a".into());
+            let triage = Triage {
+                action: 0.9,
+                category: Category::Update,
+            };
+            let change = super::Change {
+                add: Vec::new(),
+                remove: Vec::new(),
+            };
+            // The thread got a newer message while Jev read the older one.
+            assert!(fax.triaged(&session, &job, Ok((triage, change)), cx));
+            assert!(!fax.triage.contains_key("a"));
+            assert!(!fax.queued.contains("a"));
+            // The same message takes the answer.
+            fax.threads = vec![thread("a")];
+            let change = super::Change {
+                add: Vec::new(),
+                remove: Vec::new(),
+            };
+            assert!(fax.triaged(&session, &job, Ok((triage, change)), cx));
+            assert!(fax.triage.contains_key("a"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_jev_answer_after_a_sign_out_is_dropped(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let old = Arc::new(Gmail::offline());
+            fax.gmail = None;
+            fax.threads = vec![thread("a")];
+            let triage = Triage {
+                action: 0.9,
+                category: Category::Update,
+            };
+            let change = super::Change {
+                add: Vec::new(),
+                remove: Vec::new(),
+            };
+            let keep_going = fax.triaged(&old, &thread("a"), Ok((triage, change)), cx);
+            assert!(!keep_going, "the rest of the jobs stop");
+            assert!(fax.triage.is_empty());
+        });
+    }
+
+    #[test]
+    fn says_when_a_send_may_have_gone_out() {
+        let lost = anyhow::Error::new(net::Unsure("Gmail may have sent the message.".into()));
+        assert_eq!(super::not_sent(&lost), "Gmail may have sent the message.");
+        let refused = anyhow::anyhow!("HTTP 403 insufficientPermissions: Insufficient Permission");
+        assert_eq!(
+            super::not_sent(&refused),
+            "Not sent: HTTP 403 insufficientPermissions: Insufficient Permission"
+        );
     }
 }

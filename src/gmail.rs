@@ -17,7 +17,13 @@ use crate::oauth::Auth;
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const PAGE_SIZE: &str = "50";
 const FETCH_THREADS: usize = 6;
-const SENT_MESSAGES: &str = "200";
+/// The first build of the address book reads this many sent messages.
+const SENT_MESSAGES: usize = 200;
+/// A refresh reads at most this many, the oldest of the new ones first.
+const REFRESH_MESSAGES: usize = 500;
+const REFRESH_PAGE: &str = "500";
+/// Pages of ids that a refresh follows. A page costs 5 units.
+const REFRESH_PAGES: usize = 20;
 /// Gmail allows 6,000 quota units per minute for one user. A `messages.get`
 /// with `format=metadata` costs 20, so this is 3,000 units per minute.
 const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
@@ -269,11 +275,14 @@ pub struct Fetched {
 }
 
 /// The listed threads that the app must fetch again: the new ones, and
-/// those whose history id differs from `have`.
+/// those whose history id differs from `have`. A history id that is empty,
+/// on either side, never matches.
 pub fn changed<'a>(listed: &'a [ThreadRef], have: &HashMap<String, String>) -> Vec<&'a ThreadRef> {
     listed
         .iter()
-        .filter(|thread| have.get(&thread.id) != Some(&thread.history_id))
+        .filter(|thread| {
+            thread.history_id.is_empty() || have.get(&thread.id) != Some(&thread.history_id)
+        })
         .collect()
 }
 
@@ -424,6 +433,71 @@ impl Budget {
     }
 }
 
+/// Recipient headers of sent mail.
+pub struct Sent {
+    pub headers: Vec<String>,
+    /// Unix seconds that the headers reach. `None` means up to the start of the call.
+    pub until: Option<u64>,
+}
+
+/// The ids of a list that has pages, newest first. It follows `nextPageToken` for
+/// at most `max_pages` pages.
+fn list_pages(
+    mut page: impl FnMut(Option<&str>) -> Result<Value>,
+    max_pages: usize,
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..max_pages {
+        let list = page(token.as_deref())?;
+        ids.extend(
+            list["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str().map(str::to_string)),
+        );
+        token = list["nextPageToken"].as_str().map(str::to_string);
+        if token.is_none() {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+/// Read up to `limit` of the sent messages `ids` (newest first). `get` gives the
+/// recipient headers and the send time in milliseconds of one message. When there
+/// are more than `limit` and `catch_up` is set, it reads the oldest ones, and
+/// `until` is the time of the newest one it read, so that the next call can
+/// continue from there. Otherwise it reads the newest ones.
+fn read_sent(
+    ids: Vec<String>,
+    catch_up: bool,
+    limit: usize,
+    mut get: impl FnMut(&str) -> Result<(Vec<String>, i64)>,
+) -> Result<Sent> {
+    let partial = catch_up && ids.len() > limit;
+    let chosen: Vec<&String> = if partial {
+        ids.iter().rev().take(limit).collect()
+    } else {
+        ids.iter().take(limit).collect()
+    };
+    let mut headers = Vec::new();
+    let mut newest = 0;
+    for id in chosen {
+        let (found, sent) = get(id)?;
+        headers.extend(found);
+        newest = newest.max(sent);
+    }
+    // One second back, so that a message of the same second counts twice and is not lost.
+    let until = partial.then(|| {
+        u64::try_from(newest / 1000)
+            .unwrap_or_default()
+            .saturating_sub(1)
+    });
+    Ok(Sent { headers, until })
+}
+
 /// What a request costs, and whether it can wait for the quota.
 #[derive(Clone, Copy)]
 struct Call {
@@ -499,7 +573,12 @@ impl Gmail {
         query: &[(&str, &str)],
     ) -> Result<T> {
         let token = self.start(call)?;
-        let reply = net::call(true, || {
+        let wait = if call.background {
+            net::Wait::Long
+        } else {
+            net::Wait::Short
+        };
+        let reply = net::call(true, wait, || {
             let mut request = net::agent()
                 .get(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
@@ -523,13 +602,15 @@ impl Gmail {
     /// A post is not repeated after a server error, because Gmail may have done it.
     fn post<T: DeserializeOwned>(&self, units: u32, path: &str, body: Value) -> Result<T> {
         let token = self.start(Call::now(units))?;
-        let reply = net::call(false, || {
+        let reply = net::call(false, net::Wait::Short, || {
             let request = net::agent()
                 .post(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
             net::reply(request.send_json(&body))
         })?;
-        Ok(serde_json::from_str(&reply.body)?)
+        // Gmail accepted the request, so an answer that does not parse is not a failure to hide.
+        serde_json::from_str(&reply.body)
+            .map_err(|error| net::Unsure(format!("unreadable answer: {error}")).into())
     }
 
     pub fn profile_email(&self) -> Result<String> {
@@ -630,22 +711,16 @@ impl Gmail {
         Ok(labels)
     }
 
-    /// The new history id of the thread, if Gmail sends it.
-    pub fn modify_thread(
-        &self,
-        id: &str,
-        add: &[String],
-        remove: &[String],
-    ) -> Result<Option<String>> {
+    pub fn modify_thread(&self, id: &str, add: &[String], remove: &[String]) -> Result<()> {
         if add.is_empty() && remove.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
-        let thread: Value = self.post(
+        let _: Value = self.post(
             THREAD_MODIFY,
             &format!("/threads/{id}/modify"),
             json!({ "addLabelIds": add, "removeLabelIds": remove }),
         )?;
-        Ok(thread["historyId"].as_str().map(str::to_string))
+        Ok(())
     }
 
     pub fn signature(&self) -> Result<Option<String>> {
@@ -653,21 +728,26 @@ impl Gmail {
         Ok(parse_signature(&send_as))
     }
 
-    /// Raw To, Cc and Bcc header values of the newest sent messages, or only of those
-    /// sent after `after` (Unix seconds). It reads them slowly and can wait for the quota.
-    pub fn sent_recipients(&self, after: Option<u64>) -> Result<Vec<String>> {
-        let after = after.map(|seconds| format!("after:{seconds}"));
-        let mut query = vec![("labelIds", "SENT"), ("maxResults", SENT_MESSAGES)];
-        query.extend(after.as_deref().map(|after| ("q", after)));
-        let list: Value = self.get_with(Call::later(MESSAGES_LIST), "/messages", &query)?;
-        let ids: Vec<&str> = list["messages"]
-            .as_array()
-            .map(|messages| messages.iter().filter_map(|m| m["id"].as_str()).collect())
-            .unwrap_or_default();
-
+    /// The To, Cc and Bcc headers of sent mail. Without `after`, they are those of the
+    /// newest messages. With `after` (Unix seconds), they are those of the mail sent
+    /// since then. It reads them slowly and can wait for the quota.
+    pub fn sent_recipients(&self, after: Option<u64>) -> Result<Sent> {
+        let query = after.map(|seconds| format!("after:{seconds}"));
+        let (size, pages, limit) = match query {
+            Some(_) => (REFRESH_PAGE, REFRESH_PAGES, REFRESH_MESSAGES),
+            None => ("200", 1, SENT_MESSAGES),
+        };
+        let ids = list_pages(
+            |token| {
+                let mut params = vec![("labelIds", "SENT"), ("maxResults", size)];
+                params.extend(query.as_deref().map(|q| ("q", q)));
+                params.extend(token.map(|token| ("pageToken", token)));
+                self.get_with(Call::later(MESSAGES_LIST), "/messages", &params)
+            },
+            pages,
+        )?;
         // One request at a time, so that the inbox load keeps its quota.
-        let mut recipients = Vec::new();
-        for id in ids {
+        read_sent(ids, query.is_some(), limit, |id| {
             let started = Instant::now();
             let raw: RawMessage = self.get_with(
                 Call::later(MESSAGE_METADATA),
@@ -679,20 +759,21 @@ impl Gmail {
                     ("metadataHeaders", "Bcc"),
                 ],
             )?;
-            recipients.extend(
-                raw.payload
-                    .headers
-                    .into_iter()
-                    .filter(|h| {
-                        ["To", "Cc", "Bcc"]
-                            .iter()
-                            .any(|name| h.name.eq_ignore_ascii_case(name))
-                    })
-                    .map(|h| h.value),
-            );
+            let sent = raw.internal_date.parse().unwrap_or_default();
+            let headers = raw
+                .payload
+                .headers
+                .into_iter()
+                .filter(|h| {
+                    ["To", "Cc", "Bcc"]
+                        .iter()
+                        .any(|name| h.name.eq_ignore_ascii_case(name))
+                })
+                .map(|h| h.value)
+                .collect();
             std::thread::sleep(SENT_GET_INTERVAL.saturating_sub(started.elapsed()));
-        }
-        Ok(recipients)
+            Ok((headers, sent))
+        })
     }
 
     pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
@@ -700,8 +781,14 @@ impl Gmail {
         if let Some(thread_id) = thread_id {
             body["threadId"] = json!(thread_id);
         }
-        let _: Value = self.post(SEND, "/messages/send", body)?;
-        Ok(())
+        let sent: Result<Value> = self.post(SEND, "/messages/send", body);
+        sent.map(|_| ()).map_err(|error| match error.downcast::<net::Unsure>() {
+            Ok(net::Unsure(cause)) => net::Unsure(format!(
+                "Gmail may have sent the message. Check the Sent folder before you send it again ({cause})"
+            ))
+            .into(),
+            Err(error) => error,
+        })
     }
 }
 
@@ -1134,5 +1221,94 @@ mod tests {
         // A call that alone is above the limit runs when the window is empty.
         let mut empty = Budget::default();
         assert_eq!(empty.reserve(start, BACKGROUND_UNITS + 1, true), None);
+    }
+
+    #[test]
+    fn an_entry_without_a_history_id_always_counts_as_changed() {
+        let have = HashMap::from([("a".to_string(), String::new())]);
+        assert_eq!(changed(&[reference("a", "")], &have).len(), 1);
+        // A thread that the app marked as stale (empty id) loads again.
+        assert_eq!(changed(&[reference("a", "5")], &have).len(), 1);
+    }
+
+    #[test]
+    fn follows_the_pages_of_a_list() {
+        let pages = [
+            json!({"messages": [{"id": "m1"}, {"id": "m2"}], "nextPageToken": "p1"}),
+            json!({"messages": [{"id": "m3"}], "nextPageToken": "p2"}),
+            json!({"messages": [{"id": "m4"}]}),
+        ];
+        let mut tokens = Vec::new();
+        let ids = list_pages(
+            |token| {
+                tokens.push(token.map(str::to_string));
+                Ok(pages[tokens.len() - 1].clone())
+            },
+            10,
+        )
+        .unwrap();
+        assert_eq!(ids, ["m1", "m2", "m3", "m4"]);
+        assert_eq!(tokens, [None, Some("p1".into()), Some("p2".into())]);
+        // A bound ends it early.
+        let mut calls = 0;
+        let ids = list_pages(
+            |_| {
+                calls += 1;
+                Ok(json!({"messages": [{"id": "m"}], "nextPageToken": "more"}))
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!((ids.len(), calls), (2, 2));
+        assert!(
+            list_pages(|_| Ok(json!({"resultSizeEstimate": 0})), 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Sent messages "m1" (oldest) to "m5" (newest), one hour apart.
+    fn sent_ids() -> Vec<String> {
+        ["m5", "m4", "m3", "m2", "m1"].map(String::from).to_vec()
+    }
+
+    fn read(order: &mut Vec<String>) -> impl FnMut(&str) -> Result<(Vec<String>, i64)> + '_ {
+        move |id| {
+            order.push(id.to_string());
+            let hour: i64 = id[1..].parse().unwrap();
+            Ok((
+                vec![format!("{id}@example.com")],
+                1_700_000_000_000 + hour * 3_600_000,
+            ))
+        }
+    }
+
+    #[test]
+    fn a_refresh_reads_the_oldest_mail_first_and_says_how_far_it_got() {
+        let mut order = Vec::new();
+        let sent = read_sent(sent_ids(), true, 3, read(&mut order)).unwrap();
+        assert_eq!(order, ["m1", "m2", "m3"]);
+        assert_eq!(
+            sent.headers,
+            ["m1@example.com", "m2@example.com", "m3@example.com"]
+        );
+        // The time of m3, less one second. The next refresh starts after it.
+        assert_eq!(sent.until, Some(1_700_000_000 + 3 * 3_600 - 1));
+    }
+
+    #[test]
+    fn a_refresh_that_reads_everything_reaches_the_present() {
+        let mut order = Vec::new();
+        let sent = read_sent(sent_ids(), true, 5, read(&mut order)).unwrap();
+        assert_eq!(order.len(), 5);
+        assert_eq!(sent.until, None);
+    }
+
+    #[test]
+    fn the_first_build_reads_the_newest_mail() {
+        let mut order = Vec::new();
+        let sent = read_sent(sent_ids(), false, 3, read(&mut order)).unwrap();
+        assert_eq!(order, ["m5", "m4", "m3"]);
+        assert_eq!(sent.until, None);
     }
 }

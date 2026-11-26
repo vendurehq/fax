@@ -54,7 +54,9 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
 - **Open thread.** The header shows at once from the list data. The bodies load when you open the thread (120 units) and stay in memory until the thread changes or leaves the list.
 - **Jev.** For a thread that Jev must triage, Fax loads the newest message only (60 units).
 - **Pace.** Loads that nobody waits for (Jev and contacts) stay under 3,600 units per minute. They wait when the last minute is above that, the calls of the inbox included.
-- **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. A send is tried again only when Gmail did not accept it. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
+- **Label changes.** After Jev, an archive under a label or a read mark changes the labels of a thread, the next sync loads that thread again. A message can arrive before the change, and Fax cannot tell that from the answer of Gmail.
+- **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. When Gmail sends `Retry-After`, a request that you wait for fails at once if the wait is longer than 10 seconds (`Gmail asks to wait 120 s`). Background work waits for up to 5 minutes. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
+- **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
 
 ## Mail rendering
 
@@ -70,7 +72,7 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 Press `c` or click the pen icon to write a new message.
 
 - **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
-- **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file.
+- **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh, up to 500 messages, the oldest first. A refresh that has more to read continues the next day. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file.
 - **Markdown.** The body is a Markdown editor that shows the formatting as you type: `**bold**`, `*italic*`, `` `code` ``, links, `#` headings, `-` and `1.` lists, `>` quotes and fenced code blocks. Fax sends the body as HTML with a plain-text alternative. Raw HTML in the body is sent as text.
 - **Signature.** Fax reads your default Gmail signature and shows it below the body. Click the `×` next to it to leave it out of this message.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.

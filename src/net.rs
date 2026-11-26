@@ -54,7 +54,37 @@ pub fn reply(response: Result<Response<Body>, ureq::Error>) -> Result<Reply> {
 
 /// Total tries for one request, the first one included.
 const TRIES: u32 = 4;
-const MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// How long a request waits for Gmail. The longest wait that `Retry-After` can ask for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wait {
+    /// The user waits for the answer. It fails when Gmail asks for more than 10 s.
+    Short,
+    /// Background work. It waits for up to 5 min.
+    Long,
+}
+
+impl Wait {
+    fn limit(self) -> Duration {
+        match self {
+            Wait::Short => Duration::from_secs(10),
+            Wait::Long => Duration::from_secs(300),
+        }
+    }
+}
+
+/// A request that must not repeat ended in a way that does not tell if Gmail did it:
+/// the connection broke, or Gmail answered with a server error.
+#[derive(Debug)]
+pub struct Unsure(pub String);
+
+impl std::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsure {}
 
 #[derive(Debug, PartialEq)]
 pub enum Retry {
@@ -103,7 +133,7 @@ pub fn classify(status: u16, body: &str) -> Retry {
 /// The wait before retry number `retry` (0 for the first). `jitter` is in `0..1`.
 pub fn backoff(retry: u32, retry_after: Option<Duration>, jitter: f64) -> Duration {
     let delay = Duration::from_secs(1 << retry).mul_f64(1.0 + jitter / 2.0);
-    delay.max(retry_after.unwrap_or_default()).min(MAX_DELAY)
+    delay.max(retry_after.unwrap_or_default())
 }
 
 /// `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`. Other bodies go in as text.
@@ -130,16 +160,22 @@ pub fn error_text(reply: &Reply) -> String {
 }
 
 /// Send a request again after backoff when Gmail asks for it. `repeatable` is true
-/// when a request that may have run already is safe to send again.
+/// when a request that may have run already is safe to send again. A wait that is
+/// longer than `wait` allows ends the request with an error at once.
 fn retry(
     repeatable: bool,
+    wait: Wait,
     mut attempt: impl FnMut() -> Result<Reply>,
     mut sleep: impl FnMut(Duration),
     mut jitter: impl FnMut() -> f64,
 ) -> Result<Reply> {
     let mut retries = 0;
     loop {
-        let reply = attempt()?;
+        let reply = match attempt() {
+            Ok(reply) => reply,
+            Err(error) if !repeatable => return Err(Unsure(error.to_string()).into()),
+            Err(error) => return Err(error),
+        };
         if (200..300).contains(&reply.status) {
             return Ok(reply);
         }
@@ -150,14 +186,32 @@ fn retry(
         };
         retries += 1;
         if !again || retries >= TRIES {
-            bail!("{}", error_text(&reply));
+            let text = error_text(&reply);
+            if !repeatable && (500..600).contains(&reply.status) {
+                return Err(Unsure(text).into());
+            }
+            bail!("{text}");
         }
-        sleep(backoff(retries - 1, reply.retry_after, jitter()));
+        let delay = backoff(retries - 1, reply.retry_after, jitter());
+        if delay > wait.limit() {
+            bail!(
+                "{}. Gmail asks to wait {} s",
+                error_text(&reply),
+                delay.as_secs()
+            );
+        }
+        sleep(delay);
     }
 }
 
-pub fn call(repeatable: bool, attempt: impl FnMut() -> Result<Reply>) -> Result<Reply> {
-    retry(repeatable, attempt, std::thread::sleep, rand::random::<f64>)
+pub fn call(repeatable: bool, wait: Wait, attempt: impl FnMut() -> Result<Reply>) -> Result<Reply> {
+    retry(
+        repeatable,
+        wait,
+        attempt,
+        std::thread::sleep,
+        rand::random::<f64>,
+    )
 }
 
 /// Percent-encode everything except RFC 3986 unreserved characters.
@@ -277,21 +331,113 @@ mod tests {
     }
 
     #[test]
-    fn honors_retry_after_up_to_a_limit() {
+    fn honors_retry_after() {
         let seconds = |n| Duration::from_secs(n);
         assert_eq!(backoff(0, Some(seconds(7)), 0.0), seconds(7));
         // A shorter value than the backoff changes nothing.
         assert_eq!(backoff(2, Some(seconds(1)), 0.0), seconds(4));
-        assert_eq!(backoff(0, Some(seconds(600)), 0.0), MAX_DELAY);
+        assert_eq!(backoff(0, Some(seconds(120)), 0.0), seconds(120));
+    }
+
+    fn asking_to_wait(seconds: u64) -> Reply {
+        Reply {
+            retry_after: Some(Duration::from_secs(seconds)),
+            ..reply_with(429, "")
+        }
+    }
+
+    #[test]
+    fn a_user_does_not_wait_for_a_long_retry_after() {
+        let (result, waits, tries) = run_waiting(
+            vec![asking_to_wait(120), reply_with(200, "{}")],
+            true,
+            Wait::Short,
+        );
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "HTTP 429. Gmail asks to wait 120 s"
+        );
+        assert_eq!((tries, waits.len()), (1, 0));
+        // A short wait is fine.
+        let (result, waits, _) = run_waiting(
+            vec![asking_to_wait(9), reply_with(200, "{}")],
+            true,
+            Wait::Short,
+        );
+        assert!(result.is_ok());
+        assert_eq!(waits, [Duration::from_secs(9)]);
+    }
+
+    #[test]
+    fn background_work_waits_for_the_full_retry_after() {
+        let (result, waits, _) = run_waiting(
+            vec![
+                asking_to_wait(120),
+                asking_to_wait(120),
+                reply_with(200, "{}"),
+            ],
+            true,
+            Wait::Long,
+        );
+        assert!(result.is_ok());
+        assert_eq!(waits, [Duration::from_secs(120); 2]);
+        // It stops, and starts again later, when the wait is very long.
+        let (result, waits, _) = run_waiting(vec![asking_to_wait(3_600)], true, Wait::Long);
+        assert!(result.is_err());
+        assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn a_post_that_may_have_run_says_so() {
+        let unsure = |result: Result<Reply>| result.err().unwrap().downcast::<Unsure>().ok();
+        // A server error, also a 504 that no retry covers.
+        for status in [500, 503, 504] {
+            let (result, _, tries) = run(vec![reply_with(status, "")], false);
+            assert_eq!(unsure(result).unwrap().0, format!("HTTP {status}"));
+            assert_eq!(tries, 1);
+        }
+        // The connection broke.
+        let result = retry(
+            false,
+            Wait::Long,
+            || bail!("connection reset"),
+            |_| {},
+            || 0.0,
+        );
+        assert_eq!(unsure(result).unwrap().0, "connection reset");
+        // A request that is safe to repeat shows the plain error.
+        let result = retry(true, Wait::Long, || bail!("timeout"), |_| {}, || 0.0);
+        assert!(unsure(result).is_none());
+        // Gmail did not take a rejected post, so the dialog can say "not sent".
+        let (result, _, _) = run(
+            vec![reply_with(
+                403,
+                &google(403, "insufficientPermissions", "Denied"),
+            )],
+            false,
+        );
+        assert!(unsure(result).is_none());
+        let limited = (0..4).map(|_| reply_with(429, "")).collect();
+        let (result, _, _) = run(limited, false);
+        assert!(unsure(result).is_none());
     }
 
     /// Runs `retry` on a list of replies. Returns the result, the waits and the tries.
     fn run(replies: Vec<Reply>, repeatable: bool) -> (Result<Reply>, Vec<Duration>, usize) {
+        run_waiting(replies, repeatable, Wait::Long)
+    }
+
+    fn run_waiting(
+        replies: Vec<Reply>,
+        repeatable: bool,
+        wait: Wait,
+    ) -> (Result<Reply>, Vec<Duration>, usize) {
         let mut replies = replies.into_iter();
         let mut waits = Vec::new();
         let mut tries = 0;
         let result = retry(
             repeatable,
+            wait,
             || {
                 tries += 1;
                 Ok(replies.next().expect("more tries than replies"))
