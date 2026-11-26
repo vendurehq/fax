@@ -224,6 +224,14 @@ fn parse_label(raw: &Value) -> Option<Label> {
     })
 }
 
+/// The HTML signature of the default send-as address, or of the primary one.
+fn parse_signature(send_as: &Value) -> Option<String> {
+    let entries = send_as["sendAs"].as_array()?;
+    let flagged = |flag: &str| entries.iter().find(|entry| entry[flag] == true);
+    let signature = flagged("isDefault").or_else(|| flagged("isPrimary"))?["signature"].as_str()?;
+    (!signature.trim().is_empty()).then(|| signature.to_string())
+}
+
 pub struct Draft<'a> {
     pub to: &'a str,
     pub subject: &'a str,
@@ -377,6 +385,11 @@ impl Gmail {
         Ok(())
     }
 
+    pub fn signature(&self) -> Result<Option<String>> {
+        let send_as: Value = self.get("/settings/sendAs", &[])?;
+        Ok(parse_signature(&send_as))
+    }
+
     pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
         let mut body = json!({ "raw": URL_SAFE.encode(draft.rfc822()) });
         if let Some(thread_id) = thread_id {
@@ -511,5 +524,34 @@ mod tests {
             STANDARD.decode(body.trim()).unwrap(),
             "Signed. Grüße".as_bytes()
         );
+    }
+
+    #[test]
+    fn picks_the_default_signature() {
+        let send_as = json!({"sendAs": [
+            {"sendAsEmail": "a@example.com", "isPrimary": true, "signature": "<b>Primary</b>"},
+            {"sendAsEmail": "b@example.com", "isDefault": true, "signature": "<i>Default</i>"},
+        ]});
+        assert_eq!(parse_signature(&send_as).as_deref(), Some("<i>Default</i>"));
+    }
+
+    #[test]
+    fn falls_back_to_the_primary_signature() {
+        let send_as = json!({"sendAs": [
+            {"sendAsEmail": "b@example.com", "signature": "<i>Alias</i>"},
+            {"sendAsEmail": "a@example.com", "isPrimary": true, "signature": "<b>Primary</b>"},
+        ]});
+        assert_eq!(parse_signature(&send_as).as_deref(), Some("<b>Primary</b>"));
+    }
+
+    #[test]
+    fn treats_an_empty_signature_as_none() {
+        let empty = json!({"sendAs": [
+            {"sendAsEmail": "a@example.com", "isDefault": true, "isPrimary": true, "signature": ""},
+        ]});
+        assert_eq!(parse_signature(&empty), None);
+        let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isDefault": true}]});
+        assert_eq!(parse_signature(&missing), None);
+        assert_eq!(parse_signature(&json!({})), None);
     }
 }
