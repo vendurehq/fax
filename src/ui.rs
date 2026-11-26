@@ -659,6 +659,11 @@ impl Fax {
     }
 
     fn modify(&mut self, id: &str, add: Vec<String>, remove: Vec<String>, cx: &mut Context<Self>) {
+        // Demo mode has no configuration. It keeps the change in the
+        // fixture data and shows no network error.
+        if self.config.is_err() {
+            return;
+        }
         let Some(gmail) = self.gmail.clone() else {
             return;
         };

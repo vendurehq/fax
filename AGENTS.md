@@ -73,6 +73,5 @@ The test `plays_each_scene` plays each scene headless. Run `cargo test` after yo
 - GPUI does not draw a window outside the displays on its own. The capture draws a frame after each step and while it settles (`draw` in `src/ui/scenes.rs`).
 - The dates in the list are relative to today. The text of an older date changes each day.
 - Before the first step, a scene waits until the snapshot of the signature is ready, so that the compose scenes show the signature as an image.
-- When a scene opens an unread thread, the app tries to mark it as read in Gmail. Demo mode has no network, so the sidebar shows "Demo mode has no network". This is expected.
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".
 - If a scene does not finish in 20 seconds, the app prints the step where it stopped and exits with status 1.
