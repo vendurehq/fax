@@ -1484,6 +1484,17 @@ mod tests {
                 "see <a href=\"https://example.com\">https://example.com</a> now",
             ),
             (
+                "cmd-k with a URL without a scheme",
+                vec![
+                    Type("see "),
+                    Press("cmd-k"),
+                    Type("example.com"),
+                    Press("enter"),
+                ],
+                "see [example.com](example.com)",
+                "see <a href=\"https://example.com\">example.com</a>",
+            ),
+            (
                 "typed URL",
                 vec![Type("see https://example.com now")],
                 "see https://example.com now",

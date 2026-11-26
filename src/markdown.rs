@@ -26,6 +26,25 @@ pub fn to_text(markdown: &str) -> String {
     text_blocks(parse(markdown).children().map_or(&[], Vec::as_slice)).join("\n\n")
 }
 
+/// A mail has no base URL, so a link without a scheme, such as
+/// `example.com`, goes nowhere. Give it `https:`, or `mailto:` for an
+/// address.
+fn href(url: &str) -> String {
+    let scheme = url.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    if scheme || url.is_empty() || url.starts_with(['#', '/']) {
+        url.to_string()
+    } else if url.contains('@') {
+        format!("mailto:{url}")
+    } else {
+        format!("https://{url}")
+    }
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -98,7 +117,11 @@ fn html_node(node: &Node, tight: bool, out: &mut String) {
             out.push_str(&escape(&code.value));
             out.push_str("</code>");
         }
-        Node::Link(link) => wrap(out, &format!("<a href=\"{}\">", escape(&link.url)), "</a>"),
+        Node::Link(link) => wrap(
+            out,
+            &format!("<a href=\"{}\">", escape(&href(&link.url))),
+            "</a>",
+        ),
         Node::Image(image) => out.push_str(&format!(
             "<img src=\"{}\" alt=\"{}\" style=\"max-width:100%\">",
             escape(&image.url),
@@ -218,11 +241,12 @@ fn inline_text(node: &Node) -> String {
         Node::Image(image) => image.alt.clone(),
         Node::Link(link) => {
             let text: String = link.children.iter().map(inline_text).collect();
-            let bare = link.url.strip_prefix("mailto:").unwrap_or(&link.url);
-            if text == bare {
+            let url = href(&link.url);
+            let bare = url.strip_prefix("mailto:").unwrap_or(&url);
+            if text == bare || text == link.url {
                 text
             } else {
-                format!("{text} ({})", link.url)
+                format!("{text} ({url})")
             }
         }
         node => node
@@ -250,6 +274,19 @@ mod tests {
         assert_eq!(
             to_text(markdown),
             "Hi bold, italic, a < b and docs (https://x.io/?a=1&b=\"2\")."
+        );
+    }
+
+    #[test]
+    fn a_link_without_a_scheme_gets_one() {
+        assert_eq!(
+            to_html("[docs](example.com/a) and [Ann](ann@x.io)"),
+            "<p style=\"margin:0 0 12px\"><a href=\"https://example.com/a\">docs</a> \
+             and <a href=\"mailto:ann@x.io\">Ann</a></p>"
+        );
+        assert_eq!(
+            to_text("[docs](example.com/a)"),
+            "docs (https://example.com/a)"
         );
     }
 
