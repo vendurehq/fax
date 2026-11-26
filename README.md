@@ -55,6 +55,18 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - A click on a link opens the default browser.
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
 
+## Signature rendering
+
+A native web view draws above all other content of the window, so the compose dialog cannot show one between its fixed header and footer. When the signature loads, a web view outside the window renders it once, and the dialog shows a snapshot of that page as an image. The page has these rules:
+
+- JavaScript is off.
+- A Content-Security-Policy blocks all network loads except images. Remote `https:` images in the signature load without a prompt, because the signature is your own content.
+- Nothing in the page can navigate it. A click on a link in the dialog does nothing.
+- Fax waits up to 3 seconds for remote images. After that, the snapshot shows what has loaded.
+- The layout is at most 600 points wide. A wider signature is cut at the right edge.
+
+If the snapshot fails, or if you open a message before it is ready, the dialog shows the signature as text.
+
 ## New messages
 
 Press `c` or click the pen icon to write a new message.
@@ -62,7 +74,7 @@ Press `c` or click the pen icon to write a new message.
 - **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
 - **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages, once per session after sign-in. That takes about 200 requests, so suggestions appear some time after the inbox. Arrow keys select a suggestion. Enter or Tab adds it.
 - **Markdown.** The body is a Markdown editor that shows the formatting as you type: `**bold**`, `*italic*`, `` `code` ``, links, `#` headings, `-` and `1.` lists, `>` quotes and fenced code blocks. Fax sends the body as HTML with a plain-text alternative. Raw HTML in the body is sent as text.
-- **Signature.** Fax reads your default Gmail signature and shows it below the body. Click the `×` next to it to leave it out of this message.
+- **Signature.** Fax reads your default Gmail signature and shows it below the body, as Gmail shows it, on a white card. Click the `×` next to it to leave it out of this message. The sent mail has the signature HTML unchanged. The plain-text part has the signature as lines of text, with each link as `text (url)`.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
 
 ## Keys

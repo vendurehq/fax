@@ -1981,6 +1981,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "block2 0.6.2",
  "chrono",
  "dirs 7.0.0",
  "gpui-kit",

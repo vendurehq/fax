@@ -12,6 +12,7 @@ use gpui_kit::*;
 use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, SubmitPolicy};
 
 use crate::markdown;
+use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
 const SUGGESTIONS: usize = 6;
@@ -88,13 +89,6 @@ struct Popup {
     selected: usize,
 }
 
-struct Signature {
-    html: String,
-    text: String,
-    /// The text without link marks, for the dialog.
-    preview: String,
-}
-
 struct Confirm {
     focus: FocusHandle,
     /// Gets the focus back when the user keeps editing.
@@ -125,7 +119,7 @@ impl EventEmitter<ComposerEvent> for Composer {}
 impl Composer {
     pub fn new(
         suggest: Suggest,
-        signature: Option<String>,
+        signature: Option<Signature>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -189,16 +183,7 @@ impl Composer {
             subject,
             body,
             body_scroll,
-            signature: signature.map(|html| Signature {
-                text: html_to_text(&html),
-                preview: html2text::config::with_decorator(
-                    html2text::render::TrivialDecorator::new(),
-                )
-                .string_from_read(html.as_bytes(), 10_000)
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default(),
-                html,
-            }),
+            signature,
             popup: None,
             link: None,
             confirm: None,
@@ -208,6 +193,13 @@ impl Composer {
 
     fn field(&mut self, field: Field) -> &mut AddressField {
         &mut self.fields[field as usize]
+    }
+
+    /// Scroll the body to `fraction` of its range. The demo scenes use it.
+    pub fn scroll_body(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let max = self.body_scroll.max_offset().y;
+        self.body_scroll.set_offset(point(px(0.), -max * fraction));
+        cx.notify();
     }
 
     fn address_event(
@@ -504,13 +496,6 @@ impl Composer {
         }
         cx.stop_propagation();
     }
-}
-
-fn html_to_text(html: &str) -> String {
-    html2text::config::plain_no_decorate()
-        .string_from_read(html.as_bytes(), 10_000)
-        .map(|text| text.trim().to_string())
-        .unwrap_or_default()
 }
 
 /// Split at commas, semicolons and line breaks outside quotes and `<…>`.
@@ -903,8 +888,22 @@ impl Render for Composer {
                 ),
             );
         // The signature follows the text, as in the sent mail, and scrolls
-        // with it.
+        // with it. Without a snapshot, it shows as text.
         let signature = self.signature.as_ref().map(|signature| {
+            let content = match &signature.snapshot {
+                Some(snapshot) => div()
+                    .flex_none()
+                    .rounded(theme::RADIUS_8)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        img(snapshot.image.clone())
+                            .w(snapshot.size.width)
+                            .h(snapshot.size.height)
+                            .rounded(theme::RADIUS_8),
+                    ),
+                None => div().text_color(p.text_tertiary).child(signature.text.clone()),
+            };
             div()
                 .flex()
                 .flex_none()
@@ -912,8 +911,7 @@ impl Render for Composer {
                 .gap_2()
                 .px(PADDING_X)
                 .pt(px(16.))
-                .text_color(p.text_tertiary)
-                .child(div().flex_1().child(signature.preview.clone()))
+                .child(div().flex().flex_1().min_w_0().child(content))
                 .child(
                     div()
                         .id("compose-remove-signature")
@@ -1071,7 +1069,7 @@ mod tests {
         cx: &mut TestAppContext,
         signature: Option<&str>,
     ) -> (AnyWindowHandle, Entity<Composer>, Events) {
-        let signature = signature.map(str::to_string);
+        let signature = signature.map(|html| super::Signature::new(html.into()));
         let (window, composer) = cx.update(|cx| {
             gpui_kit::init(cx);
             init(cx);

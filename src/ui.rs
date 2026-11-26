@@ -13,6 +13,7 @@ use gpui_webview::WebView;
 use wry::{NewWindowResponse, WebViewBuilder};
 
 use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
+use crate::signature::{self, Signature};
 use crate::config::Config;
 use crate::contacts::Contacts;
 use crate::gmail::{Draft, Gmail, Label, Thread};
@@ -115,8 +116,13 @@ pub struct Fax {
     /// Address book for the composer. Set once per session, when the
     /// sent mail has loaded.
     contacts: Rc<OnceCell<Contacts>>,
-    /// The default Gmail signature as HTML.
-    signature: Option<String>,
+    /// The default Gmail signature.
+    signature: Option<Signature>,
+    /// Set while the snapshot of the signature renders.
+    signature_rendering: bool,
+    _signature_task: Task<()>,
+    /// The window of the app. The signature renders in it.
+    window: AnyWindowHandle,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -172,6 +178,9 @@ impl Fax {
             compose: None,
             contacts: Rc::default(),
             signature: None,
+            signature_rendering: false,
+            _signature_task: Task::ready(()),
+            window: window.window_handle(),
             web: None,
             images: false,
             _subscriptions: subscriptions,
@@ -222,14 +231,17 @@ impl Fax {
     /// help the composer, so they load apart from the sync.
     fn load_composer_data(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
         let signature_gmail = gmail.clone();
+        let window = self.window;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { signature_gmail.signature() })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(signature) => this.signature = signature,
-                Err(error) => this.set_status(format!("No signature: {error}"), cx),
+            cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| match result {
+                    Ok(signature) => this.set_signature(signature, window, cx),
+                    Err(error) => this.set_status(format!("No signature: {error}"), cx),
+                })
             })
             .ok();
         })
@@ -253,6 +265,33 @@ impl Fax {
             .ok();
         })
         .detach();
+    }
+
+    /// Set the signature and render its snapshot. A composer that opens
+    /// before the snapshot is ready shows the signature as text.
+    fn set_signature(&mut self, html: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.signature = html.map(Signature::new);
+        self.signature_rendering = self.signature.is_some();
+        let Some(signature) = &self.signature else {
+            self._signature_task = Task::ready(());
+            return;
+        };
+        let render = signature::render(&signature.html, window, cx);
+        self._signature_task = cx.spawn(async move |this, cx| {
+            let result = render.await;
+            this.update(cx, |this, _| {
+                this.signature_rendering = false;
+                match result {
+                    Ok(snapshot) => {
+                        if let Some(signature) = &mut this.signature {
+                            signature.snapshot = Some(snapshot);
+                        }
+                    }
+                    Err(error) => eprintln!("signature: {error:#}"),
+                }
+            })
+            .ok();
+        });
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {

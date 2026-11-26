@@ -12,8 +12,32 @@ use crate::jev::{Category, Triage};
 
 pub const ME: &str = "alex.morgan@example.com";
 
-pub const SIGNATURE: &str = "<div><b>Alex Morgan</b><br>Product lead, Fernhill Studio<br>\
-<a href=\"https://example.com\">example.com</a> · +1 555 0100</div>";
+/// A signature as signature generators write it: nested tables, inline
+/// styles and a logo. The logo is a `data:` image, so a capture needs no
+/// network.
+pub const SIGNATURE: &str = r#"<div dir="ltr"><table cellpadding="0" cellspacing="0" border="0" style="font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#33373d;border-collapse:collapse">
+<tbody>
+<tr><td colspan="2" style="padding:0 0 12px 0;color:#33373d">Best regards,</td></tr>
+<tr><td colspan="2" style="padding:0 0 2px 0"><span style="font-size:16px;font-weight:bold;color:#14532d">Alex Morgan</span></td></tr>
+<tr><td colspan="2" style="padding:0 0 10px 0;color:#6b7280">Product Lead · Fernhill Studio</td></tr>
+<tr><td colspan="2" style="padding:0 0 14px 0"><a href="https://example.com/book" style="display:inline-block;padding:6px 12px;border-radius:4px;background:#14532d;color:#ffffff;text-decoration:none;font-weight:bold">Book a call &rarr;</a></td></tr>
+<tr>
+<td valign="top" style="padding:0 14px 0 0;border-right:2px solid #86efac"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgdmlld0JveD0iMCAwIDY0IDY0Ij48cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxMiIgZmlsbD0iIzE0NTMyZCIvPjxwYXRoIGQ9Ik0zMiAxMiBMNTAgNDYgSDE0IFoiIGZpbGw9IiM4NmVmYWMiLz48cGF0aCBkPSJNMzIgMjYgTDQyIDQ2IEgyMiBaIiBmaWxsPSIjMjJjNTVlIi8+PHJlY3QgeD0iMzAiIHk9IjQ0IiB3aWR0aD0iNCIgaGVpZ2h0PSI4IiBmaWxsPSIjODZlZmFjIi8+PC9zdmc+" width="64" height="64" alt="Fernhill Studio" style="display:block;border:0"></td>
+<td valign="top" style="padding:0 0 0 14px">
+<table cellpadding="0" cellspacing="0" border="0" style="font-size:12px;line-height:18px;color:#4b5563">
+<tbody>
+<tr><td style="font-style:italic;color:#15803d;padding:0 0 4px 0">Design that ships.</td></tr>
+<tr><td>Fernhill Studio Ltd.</td></tr>
+<tr><td>12 Harbour Lane</td></tr>
+<tr><td>Example City 10115</td></tr>
+<tr><td>+1 555 0100</td></tr>
+<tr><td style="padding:4px 0 0 0"><a href="https://example.com" style="color:#15803d;text-decoration:none;font-weight:bold">www.example.com</a></td></tr>
+</tbody>
+</table>
+</td>
+</tr>
+</tbody>
+</table></div>"#;
 
 pub struct Fixture {
     pub threads: Vec<Thread>,
