@@ -663,9 +663,12 @@ impl Fax {
                 .background_executor()
                 .spawn(async move {
                     let draft = Draft {
-                        to: &to,
+                        to: std::slice::from_ref(&to),
+                        cc: &[],
+                        bcc: &[],
                         subject: &subject,
                         body: &body,
+                        html: None,
                         reply_to: reply_to.as_ref().map(|thread| thread.last()),
                     };
                     gmail.send(&draft, reply_to.as_ref().map(|thread| thread.id.as_str()))
