@@ -1,16 +1,20 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::Datelike;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Escape, InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_webview::WebView;
 use wry::{NewWindowResponse, WebViewBuilder};
 
+use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
+use crate::contacts::Contacts;
 use crate::gmail::{Draft, Gmail, Label, Thread};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
@@ -75,10 +79,10 @@ enum Row {
 }
 
 struct Compose {
-    to: Entity<InputState>,
-    subject: Entity<InputState>,
-    body: Entity<TextareaState>,
-    _send_on_enter: Subscription,
+    view: Entity<Composer>,
+    /// A send of this message runs.
+    sending: bool,
+    _events: Subscription,
 }
 
 pub struct Fax {
@@ -104,6 +108,11 @@ pub struct Fax {
     list_scroll: ScrollHandle,
     reply: Entity<TextareaState>,
     compose: Option<Compose>,
+    /// Address book for the composer. Set once per session, when the
+    /// sent mail has loaded.
+    contacts: Rc<OnceCell<Contacts>>,
+    /// The default Gmail signature as HTML.
+    signature: Option<String>,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -156,6 +165,8 @@ impl Fax {
             list_scroll: ScrollHandle::new(),
             reply,
             compose: None,
+            contacts: Rc::default(),
+            signature: None,
             web: None,
             images: false,
             _subscriptions: subscriptions,
@@ -195,8 +206,47 @@ impl Fax {
     }
 
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
-        self.gmail = Some(Arc::new(Gmail::new(Auth::new(config, refresh_token))));
+        let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
+        self.gmail = Some(gmail.clone());
         self.sync(cx);
+        self.load_composer_data(gmail, cx);
+    }
+
+    /// Load the signature and the address book. They are slow and only
+    /// help the composer, so they load apart from the sync.
+    fn load_composer_data(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
+        let signature_gmail = gmail.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { signature_gmail.signature() })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(signature) => this.signature = signature,
+                Err(error) => this.set_status(format!("No signature: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+
+        let contacts = self.contacts.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let me = gmail.profile_email()?;
+                    anyhow::Ok(Contacts::from_headers(gmail.sent_recipients()?, &me))
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(loaded) => {
+                    contacts.set(loaded).ok();
+                }
+                Err(error) => this.set_status(format!("No contacts: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
@@ -208,6 +258,8 @@ impl Fax {
         self.threads.clear();
         self.triage.clear();
         self.selected = None;
+        self.contacts = Rc::default();
+        self.signature = None;
         self.set_status("", cx);
     }
 
@@ -604,24 +656,35 @@ impl Fax {
     }
 
     fn open_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let to = cx.new(|cx| InputState::new(window, cx).placeholder("Recipient"));
-        let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Subject"));
-        let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write your message…"));
-        let send_on_enter =
-            cx.subscribe_in(&body, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter {
-                    secondary: true, ..
-                } = event
-                {
-                    this.send_compose(window, cx);
-                }
-            });
-        to.update(cx, |to, cx| to.focus(window, cx));
+        if self.compose.is_some() {
+            return;
+        }
+        let contacts = self.contacts.clone();
+        let suggest: Suggest = Rc::new(move |query| {
+            let Some(contacts) = contacts.get() else {
+                return Vec::new();
+            };
+            contacts
+                .search(query, 6)
+                .into_iter()
+                .map(|contact| Recipient {
+                    name: contact.name,
+                    email: contact.email,
+                })
+                .collect()
+        });
+        let signature = self.signature.clone();
+        let view = cx.new(|cx| Composer::new(suggest, signature, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
+            ComposerEvent::Send(message) => {
+                this.send_composed(view.clone(), message.clone(), window, cx)
+            }
+            ComposerEvent::Close => this.close_compose(window, cx),
+        });
         self.compose = Some(Compose {
-            to,
-            subject,
-            body,
-            _send_on_enter: send_on_enter,
+            view,
+            sending: false,
+            _events: events,
         });
         cx.notify();
     }
@@ -632,18 +695,62 @@ impl Fax {
         cx.notify();
     }
 
-    fn send_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(compose) = &self.compose else {
+    /// Send the message of the composer. The composer stays open until the
+    /// send succeeds, so a failed send loses nothing.
+    fn send_composed(
+        &mut self,
+        view: Entity<Composer>,
+        message: Outgoing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(gmail), Some(compose)) = (self.gmail.clone(), self.compose.as_mut()) else {
             return;
         };
-        let to = compose.to.read(cx).value().to_string();
-        let subject = compose.subject.read(cx).value().to_string();
-        let body = compose.body.read(cx).value().to_string();
-        if to.trim().is_empty() {
-            return self.set_status("Add a recipient", cx);
+        if compose.sending {
+            return;
         }
-        self.close_compose(window, cx);
-        self.send(to, subject, body, None, cx);
+        compose.sending = true;
+        self.set_status("Sending…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let draft = Draft {
+                        to: &message.to,
+                        cc: &message.cc,
+                        bcc: &message.bcc,
+                        subject: &message.subject,
+                        body: &message.text,
+                        html: Some(&message.html),
+                        reply_to: None,
+                    };
+                    gmail.send(&draft, None)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                // The user can close the dialog, and open a new one, while
+                // the send runs.
+                let open = this.compose.as_mut().filter(|compose| compose.view == view);
+                match result {
+                    Ok(()) => {
+                        if open.is_some() {
+                            this.close_compose(window, cx);
+                        }
+                        this.set_status("Sent", cx);
+                        this.sync(cx);
+                    }
+                    Err(error) => {
+                        if let Some(compose) = open {
+                            compose.sending = false;
+                        }
+                        this.set_status(format!("Not sent: {error}"), cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn send(
@@ -715,11 +822,7 @@ impl Fax {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.compose.is_some() {
-            self.close_compose(window, cx);
-        } else {
-            self.focus.focus(window, cx);
-        }
+        self.focus.focus(window, cx);
     }
 }
 
@@ -1432,85 +1535,6 @@ impl Fax {
                 ),
         )
     }
-
-    fn render_compose(&self, compose: &Compose, p: Palette, cx: &mut Context<Self>) -> Div {
-        let field = |label: &'static str, state: &Entity<InputState>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .border_b_1()
-                .border_color(p.border)
-                .child(div().w_12().text_color(p.text_tertiary).child(label))
-                .child(Input::new(state).appearance(false))
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .pt(px(120.))
-            .bg(p.overlay)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(640.))
-                    .h(px(420.))
-                    .rounded(theme::RADIUS_12)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.elevated)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(HEADER_HEIGHT)
-                            .pl_4()
-                            .pr_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_weight(theme::WEIGHT_MEDIUM)
-                                    .child("New message"),
-                            )
-                            .child(icon_button("close-compose", "x", p).on_click(
-                                cx.listener(|this, _, window, cx| this.close_compose(window, cx)),
-                            )),
-                    )
-                    .child(field("To", &compose.to))
-                    .child(field("Subject", &compose.subject))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .p_2()
-                            .child(Textarea::new(&compose.body).appearance(false).h_full()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_3()
-                            .p_3()
-                            .border_t_1()
-                            .border_color(p.border)
-                            .child(
-                                div()
-                                    .text_size(theme::TEXT_MINI)
-                                    .text_color(p.text_quaternary)
-                                    .child("⌘↵"),
-                            )
-                            .child(primary_button("send-compose", "Send", p).on_click(
-                                cx.listener(|this, _, window, cx| this.send_compose(window, cx)),
-                            )),
-                    ),
-            )
-    }
 }
 
 impl Render for Fax {
@@ -1555,11 +1579,7 @@ impl Render for Fax {
                     .child(self.render_list(p, cx))
                     .child(self.render_detail(p, cx)),
             )
-            .children(
-                self.compose
-                    .as_ref()
-                    .map(|compose| self.render_compose(compose, p, cx)),
-            )
+            .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
 
@@ -1575,6 +1595,7 @@ mod tests {
     };
 
     use super::{Fax, Row, View};
+    use crate::compose;
     use crate::config::Config;
     use crate::gmail::{Gmail, Label, Message, Thread};
     use crate::jev::{Category, Triage};
@@ -1620,10 +1641,21 @@ mod tests {
         }
     }
 
+    fn order(fax: &Fax) -> Vec<String> {
+        fax.rows()
+            .iter()
+            .map(|row| match row {
+                Row::Header(group, count) => format!("{} {count}", fax.group_title(*group)),
+                Row::Thread(index) => fax.threads[*index].id.clone(),
+            })
+            .collect()
+    }
+
     #[gpui_kit::test]
     fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
         let (window, fax) = cx.update(|cx| {
             gpui_kit::init(cx);
+            compose::init(cx);
             theme::load_fonts(cx);
             theme::apply(WindowAppearance::Dark, cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -1654,15 +1686,6 @@ mod tests {
             });
             window.render_frame(cx);
 
-            let order = |fax: &Fax| -> Vec<String> {
-                fax.rows()
-                    .iter()
-                    .map(|row| match row {
-                        Row::Header(group, count) => format!("{} {count}", fax.group_title(*group)),
-                        Row::Thread(index) => fax.threads[*index].id.clone(),
-                    })
-                    .collect()
-            };
             assert_eq!(
                 order(fax.read(cx)),
                 [
@@ -1688,18 +1711,32 @@ mod tests {
             // A click on a row opens the thread.
             window.click(SharedString::from("thread-new"), cx);
             assert_eq!(fax.read(cx).selected.as_deref(), Some("new"));
+        })
+        .unwrap();
 
-            // c opens the composer. While a text field has the focus,
-            // letters are text and not shortcuts.
-            window.press("c", cx);
-            assert!(fax.read(cx).compose.is_some());
-            window.press("k", cx);
-            assert_eq!(fax.read(cx).selected.as_deref(), Some("new"));
-            let to = fax.read(cx).compose.as_ref().unwrap().to.clone();
-            assert_eq!(to.read(cx).value(), "k");
-            window.press("escape", cx);
-            assert!(fax.read(cx).compose.is_none());
+        // Each key in its own update, so the events of the composer reach
+        // Fax before the test looks.
+        let press = |cx: &mut TestAppContext, key: &str| {
+            cx.update_window(window, |_, window, cx| window.press(key, cx))
+                .unwrap()
+        };
+        let selected = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).selected.clone());
 
+        // c opens the composer. While a text field has the focus,
+        // letters are text and not shortcuts.
+        press(cx, "c");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_some()));
+        press(cx, "k");
+        assert_eq!(selected(cx).as_deref(), Some("new"));
+        press(cx, "backspace");
+
+        // Escape closes the empty composer, and letters are shortcuts again.
+        press(cx, "escape");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        press(cx, "k");
+        assert_eq!(selected(cx).as_deref(), Some("news"));
+
+        cx.update_window(window, |_, window, cx| {
             fax.update(cx, |fax, cx| {
                 fax.view = View::Rest;
                 cx.notify();

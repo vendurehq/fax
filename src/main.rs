@@ -18,6 +18,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            compose::init(cx);
             theme::load_fonts(cx);
             theme::apply(cx.window_appearance(), cx);
 
