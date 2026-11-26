@@ -215,17 +215,16 @@ impl Fax {
         self.gmail = Some(gmail.clone());
         self.cache = TriageCache::load();
         self.sync(cx);
-        self.load_composer_data(gmail, cx);
+        self.load_signature(gmail, cx);
     }
 
-    /// Load the signature and the address book. They are slow and only
-    /// help the composer, so they load apart from the sync.
-    fn load_composer_data(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
-        let signature_gmail = gmail.clone();
+    /// Load the signature. It is cheap and only helps the composer, so it
+    /// loads apart from the sync.
+    fn load_signature(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { signature_gmail.signature() })
+                .spawn(async move { gmail.signature() })
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(signature) => this.signature = signature,
@@ -234,14 +233,22 @@ impl Fax {
             .ok();
         })
         .detach();
+    }
 
+    /// Load the address book. It reads 200 messages, so it starts after the
+    /// first inbox load and runs slowly to stay under the Gmail quota.
+    fn load_contacts(&mut self, me: String, cx: &mut Context<Self>) {
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
         let contacts = self.contacts.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let me = gmail.profile_email()?;
-                    anyhow::Ok(Contacts::from_headers(gmail.sent_recipients()?, &me))
+                    gmail
+                        .sent_recipients()
+                        .map(|h| Contacts::from_headers(h, &me))
                 })
                 .await;
             this.update(cx, |this, cx| match result {
@@ -306,6 +313,7 @@ impl Fax {
                 match result {
                     Ok((me, labels, threads)) => {
                         if let Some(me) = me {
+                            this.load_contacts(me.clone(), cx);
                             this.me = me;
                         }
                         this.set_labels(labels);

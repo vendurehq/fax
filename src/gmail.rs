@@ -1,5 +1,7 @@
 //! Gmail REST API client. All calls block; run them on a background thread.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -14,6 +16,9 @@ const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const PAGE_SIZE: &str = "50";
 const FETCH_THREADS: usize = 6;
 const SENT_MESSAGES: &str = "200";
+/// Gmail allows 6,000 quota units per minute for one user. A `messages.get`
+/// with `format=metadata` costs 20, so this is 3,000 units per minute.
+const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -327,20 +332,29 @@ impl Gmail {
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        let mut request = net::agent()
-            .get(format!("{API}{path}"))
-            .header("Authorization", format!("Bearer {}", self.access_token()?));
-        for (key, value) in query {
-            request = request.query(key, value);
-        }
-        net::json(request.call())
+        let token = self.access_token()?;
+        let reply = net::call(true, || {
+            let mut request = net::agent()
+                .get(format!("{API}{path}"))
+                .header("Authorization", format!("Bearer {token}"));
+            for (key, value) in query {
+                request = request.query(key, value);
+            }
+            net::reply(request.call())
+        })?;
+        Ok(serde_json::from_str(&reply.body)?)
     }
 
+    /// A post is not repeated after a server error, because Gmail may have done it.
     fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
-        let request = net::agent()
-            .post(format!("{API}{path}"))
-            .header("Authorization", format!("Bearer {}", self.access_token()?));
-        net::json(request.send_json(body))
+        let token = self.access_token()?;
+        let reply = net::call(false, || {
+            let request = net::agent()
+                .post(format!("{API}{path}"))
+                .header("Authorization", format!("Bearer {token}"));
+            net::reply(request.send_json(&body))
+        })?;
+        Ok(serde_json::from_str(&reply.body)?)
     }
 
     pub fn profile_email(&self) -> Result<String> {
@@ -447,47 +461,33 @@ impl Gmail {
             return Ok(Vec::new());
         }
 
-        let chunk_size = ids.len().div_ceil(FETCH_THREADS);
-        let fetched: Result<Vec<Vec<Vec<String>>>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = ids
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
+        // One request at a time, so that the inbox load keeps its quota.
+        let mut recipients = Vec::new();
+        for id in ids {
+            let started = Instant::now();
+            let raw: RawMessage = self.get(
+                &format!("/messages/{id}"),
+                &[
+                    ("format", "metadata"),
+                    ("metadataHeaders", "To"),
+                    ("metadataHeaders", "Cc"),
+                    ("metadataHeaders", "Bcc"),
+                ],
+            )?;
+            recipients.extend(
+                raw.payload
+                    .headers
+                    .into_iter()
+                    .filter(|h| {
+                        ["To", "Cc", "Bcc"]
                             .iter()
-                            .map(|id| {
-                                let path = format!("/messages/{id}");
-                                let raw: RawMessage = self.get(
-                                    &path,
-                                    &[
-                                        ("format", "metadata"),
-                                        ("metadataHeaders", "To"),
-                                        ("metadataHeaders", "Cc"),
-                                        ("metadataHeaders", "Bcc"),
-                                    ],
-                                )?;
-                                Ok(raw
-                                    .payload
-                                    .headers
-                                    .into_iter()
-                                    .filter(|h| {
-                                        ["To", "Cc", "Bcc"]
-                                            .iter()
-                                            .any(|name| h.name.eq_ignore_ascii_case(name))
-                                    })
-                                    .map(|h| h.value)
-                                    .collect())
-                            })
-                            .collect::<Result<Vec<_>>>()
+                            .any(|name| h.name.eq_ignore_ascii_case(name))
                     })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("fetch worker panicked"))
-                .collect()
-        });
-        Ok(fetched?.into_iter().flatten().flatten().collect())
+                    .map(|h| h.value),
+            );
+            std::thread::sleep(SENT_GET_INTERVAL.saturating_sub(started.elapsed()));
+        }
+        Ok(recipients)
     }
 
     pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
