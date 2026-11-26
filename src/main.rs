@@ -1,6 +1,7 @@
 mod config;
 mod gmail;
 mod jev;
+mod mail_html;
 mod net;
 mod oauth;
 mod store;

@@ -46,6 +46,15 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 
 The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync.
 
+## Mail rendering
+
+A WKWebView shows the mail of the open thread. Mail is untrusted, so the view has these rules:
+
+- JavaScript is off.
+- A Content-Security-Policy blocks all network loads. Remote images stay blocked until you click the image button in the thread header. That choice applies to the open thread only.
+- A click on a link opens the default browser.
+- HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
+
 ## Keys
 
 | Key | Action |
@@ -62,7 +71,7 @@ The sidebar lists your own Gmail labels under "Labels", with the colors from Gma
 
 - Fax loads the 50 newest threads of the inbox or of a label.
 - Fax does not add or remove your own labels.
-- Fax shows mail as plain text. It converts HTML mail to text and drops links and images.
+- Fax does not show inline images that are attachments of the mail (`cid:` images).
 - Fax does not show or send attachments.
 - Fax does not search.
 

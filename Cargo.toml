@@ -9,6 +9,9 @@ base64 = "0.23.1"
 chrono = "0.4.45"
 dirs = "7.0.0"
 gpui-kit = "0.11.0"
+gpui-webview = "0.11.0"
+# The wry fork that gpui-webview builds on. gpui-webview does not re-export it.
+wry = { package = "lb-wry", version = "0.53.3" }
 html2text = "0.17.4"
 keyring = "4.2.0"
 rand = "0.10.4"

@@ -24,7 +24,9 @@ pub struct Message {
     /// Milliseconds since the Unix epoch.
     pub date: i64,
     pub snippet: String,
+    /// Plain text, for Jev and for mail without an HTML part.
     pub body: String,
+    pub html: Option<String>,
     pub unread: bool,
     pub label_ids: Vec<String>,
     /// `Message-ID` header, used to thread replies.
@@ -182,6 +184,10 @@ fn parse_thread(raw: RawThread) -> Option<Thread> {
                 date: message.internal_date.parse().unwrap_or_default(),
                 snippet: unescape(&message.snippet),
                 body: message.payload.text(),
+                html: message
+                    .payload
+                    .find("text/html")
+                    .map(|html| String::from_utf8_lossy(&html).into_owned()),
                 unread: message.label_ids.iter().any(|l| l == "UNREAD"),
                 rfc_id: header("Message-ID"),
                 references: header("References"),
@@ -424,6 +430,7 @@ mod tests {
         assert_eq!(message.from_email, "ann@example.com");
         assert_eq!(message.subject, "Contract");
         assert_eq!(message.body, "Can you sign it?");
+        assert_eq!(message.html.as_deref(), Some("<p>Can you sign it?</p>"));
         assert_eq!(message.snippet, "Can you sign & return it? It's due Friday");
         assert_eq!(message.date, 1_700_000_000_000);
         assert!(thread.unread());

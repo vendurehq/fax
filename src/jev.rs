@@ -180,6 +180,7 @@ mod tests {
             date: 0,
             snippet: String::new(),
             body: "x".repeat(BODY_CHARS + 100),
+            html: None,
             unread: true,
             label_ids: Vec::new(),
             rfc_id: String::new(),

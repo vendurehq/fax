@@ -12,7 +12,6 @@ pub const FONT: &str = "Inter";
 pub const TEXT_MICRO: Pixels = px(11.);
 pub const TEXT_MINI: Pixels = px(12.);
 pub const TEXT_SMALL: Pixels = px(13.);
-pub const TEXT_REGULAR: Pixels = px(15.);
 pub const TEXT_TITLE: Pixels = px(20.);
 
 // --radius-*

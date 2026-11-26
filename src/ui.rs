@@ -7,10 +7,13 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use gpui_webview::WebView;
+use wry::{NewWindowResponse, WebViewBuilder};
 
 use crate::config::Config;
 use crate::gmail::{Draft, Gmail, Label, Thread};
 use crate::jev::{self, Category, Triage};
+use crate::mail_html;
 use crate::oauth::{self, Auth};
 use crate::store::TriageCache;
 use crate::theme::{self, Palette, palette};
@@ -101,6 +104,11 @@ pub struct Fax {
     list_scroll: ScrollHandle,
     reply: Entity<TextareaState>,
     compose: Option<Compose>,
+    /// Shows the mail of the selected thread. `None` until a thread opens,
+    /// and where no native web view exists, such as in tests.
+    web: Option<Entity<WebView>>,
+    /// Remote images of the selected thread load.
+    images: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -148,6 +156,8 @@ impl Fax {
             list_scroll: ScrollHandle::new(),
             reply,
             compose: None,
+            web: None,
+            images: false,
             _subscriptions: subscriptions,
         };
         this.focus.focus(window, cx);
@@ -325,6 +335,7 @@ impl Fax {
         {
             self.selected = None;
         }
+        self.load_mail(cx);
         let now = chrono::Local::now().format("%H:%M");
         self.set_status(format!("Synced {now}"), cx);
         // Jev sorts the inbox only. Mail under a label is often archived.
@@ -463,8 +474,15 @@ impl Fax {
             return;
         }
         self.selected = Some(id.to_string());
+        self.images = false;
         self.reply
             .update(cx, |reply, cx| reply.set_value("", window, cx));
+        if self.web.is_none() {
+            self.web = WebView::build(mail_web_view(), window, cx)
+                .ok()
+                .map(|web| cx.new(|_| web));
+        }
+        self.load_mail(cx);
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == id)
             && thread.unread()
         {
@@ -474,6 +492,16 @@ impl Fax {
             self.modify(id, Vec::new(), vec!["UNREAD".into()], cx);
         }
         cx.notify();
+    }
+
+    /// Put the selected thread into the web view.
+    fn load_mail(&self, cx: &App) {
+        if let (Some(web), Some(thread)) = (&self.web, self.selected_thread()) {
+            let page = mail_html::document(thread, self.images, short_date);
+            if let Err(error) = web.read(cx).raw().load_html(&page) {
+                eprintln!("web view: {error}");
+            }
+        }
     }
 
     /// Move the selection up or down the visible list.
@@ -717,6 +745,27 @@ fn triage_thread(
         .collect();
     gmail.modify_thread(&thread.id, &add, &remove)?;
     Ok(triage)
+}
+
+/// A web view for untrusted mail: no JavaScript, and links open in the
+/// default browser instead of in the view.
+fn mail_web_view() -> WebViewBuilder<'static> {
+    fn open_outside(url: &str) -> bool {
+        let external = ["http://", "https://", "mailto:"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme));
+        if external {
+            let _ = std::process::Command::new("open").arg(url).spawn();
+        }
+        external
+    }
+    WebViewBuilder::new()
+        .with_javascript_disabled()
+        .with_navigation_handler(|url| !open_outside(&url))
+        .with_new_window_req_handler(|url, _| {
+            open_outside(&url);
+            NewWindowResponse::Deny
+        })
 }
 
 // ---- rendering ----
@@ -1268,56 +1317,6 @@ impl Fax {
         };
         let last = thread.last();
 
-        let messages = thread.messages.iter().map(|message| {
-            let name = if message.from_name.is_empty() {
-                message.from_email.clone()
-            } else {
-                message.from_name.clone()
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .pt_5()
-                .border_t_1()
-                .border_color(p.border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(avatar(&name, px(20.), p))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_weight(theme::WEIGHT_MEDIUM)
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.text_tertiary)
-                                .child(message.from_email.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(theme::TEXT_MINI)
-                                .text_color(p.text_tertiary)
-                                .child(short_date(message.date)),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(theme::TEXT_REGULAR)
-                        .line_height(px(24.))
-                        .text_color(p.text_secondary)
-                        .child(message.body.clone()),
-                )
-        });
-
         pane.child(
             div()
                 .flex()
@@ -1342,6 +1341,14 @@ impl Fax {
                         )),
                 )
                 .child(
+                    icon_button("images", if self.images { "image-off" } else { "image" }, p)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.images = !this.images;
+                            this.load_mail(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
                     icon_button("reply", "corner-up-left", p).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.reply.update(cx, |reply, cx| reply.focus(window, cx));
@@ -1355,72 +1362,70 @@ impl Fax {
         )
         .child(
             div()
-                // A new id per thread starts each thread at the top.
-                .id(SharedString::from(format!("detail-{}", thread.id)))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .max_w(px(760.))
+                .mx_auto()
+                .px_8()
+                .pt_6()
+                .pb_4()
+                .child(
+                    div()
+                        .text_size(theme::TEXT_TITLE)
+                        .font_weight(theme::WEIGHT_SEMIBOLD)
+                        .child(last.subject.clone()),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_5()
-                        .max_w(px(760.))
-                        .mx_auto()
-                        .px_8()
-                        .py_8()
-                        .child(
-                            div()
-                                .text_size(theme::TEXT_TITLE)
-                                .font_weight(theme::WEIGHT_SEMIBOLD)
-                                .child(last.subject.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(triage_pill(self.triage.get(&thread.id), p))
-                                .children(
-                                    self.user_labels
-                                        .iter()
-                                        .filter(|label| thread.has_label(&label.id))
-                                        .map(|label| {
-                                            pill(label.name.clone(), label_color(label, p), p)
-                                        }),
-                                ),
-                        )
-                        .children(messages)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_2()
-                                .rounded(theme::RADIUS_8)
-                                .border_1()
-                                .border_color(p.border)
-                                .bg(p.elevated)
-                                .child(Textarea::new(&self.reply).appearance(false))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .text_size(theme::TEXT_MINI)
-                                                .text_color(p.text_quaternary)
-                                                .child("⌘↵"),
-                                        )
-                                        .child(primary_button("send-reply", "Reply", p).on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.send_reply(window, cx)
-                                            }),
-                                        )),
-                                ),
+                        .flex_wrap()
+                        .gap_1()
+                        .children(triage_pill(self.triage.get(&thread.id), p))
+                        .children(
+                            self.user_labels
+                                .iter()
+                                .filter(|label| thread.has_label(&label.id))
+                                .map(|label| pill(label.name.clone(), label_color(label, p), p)),
                         ),
+                ),
+        )
+        // The web view scrolls the mail itself. A native view cannot be
+        // clipped, so it must not sit inside a GPUI scroll area.
+        .child(div().flex_1().min_h_0().children(self.web.clone()))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .max_w(px(696.))
+                .mx_auto()
+                .mb_6()
+                .p_2()
+                .rounded(theme::RADIUS_8)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.elevated)
+                .child(Textarea::new(&self.reply).appearance(false))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_MINI)
+                                .text_color(p.text_quaternary)
+                                .child("⌘↵"),
+                        )
+                        .child(primary_button("send-reply", "Reply", p).on_click(
+                            cx.listener(|this, _, window, cx| this.send_reply(window, cx)),
+                        )),
                 ),
         )
     }
@@ -1508,6 +1513,12 @@ impl Fax {
 impl Render for Fax {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        // The native web view draws above all GPUI content, so hide it
+        // when no thread is open and while the composer covers the window.
+        if let Some(web) = &self.web {
+            let visible = self.selected_thread().is_some() && self.compose.is_none();
+            web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
+        }
         let root = div()
             .id("fax")
             .track_focus(&self.focus)
@@ -1579,6 +1590,7 @@ mod tests {
                 date: 1_700_000_000_000,
                 snippet: String::new(),
                 body: "First line\nSecond line".into(),
+                html: None,
                 unread: false,
                 label_ids: vec!["INBOX".into()],
                 rfc_id: String::new(),
