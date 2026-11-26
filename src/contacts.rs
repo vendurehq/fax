@@ -1,8 +1,15 @@
 //! Address book built from the recipients of sent mail, for autocomplete.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::gmail::parse_address;
+
+/// A contact is not asked for again sooner than this.
+pub const REFRESH_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contact {
@@ -10,14 +17,39 @@ pub struct Contact {
     pub email: String,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Entry {
-    contact: Contact,
+    name: String,
+    email: String,
     /// How often the address occurs in the headers.
     count: usize,
 }
 
+/// The entries are behind a `RefCell`, so that a refresh can add to the book that
+/// the composer already holds.
+#[derive(Default)]
 pub struct Contacts {
+    entries: RefCell<Vec<Entry>>,
+    /// Unix seconds when the last refresh started. Mail sent later is not in the book.
+    refreshed: Cell<Option<u64>>,
+}
+
+#[derive(Deserialize)]
+struct Saved {
+    refreshed: Option<u64>,
     entries: Vec<Entry>,
+}
+
+fn path() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_default()
+        .join("fax/contacts.json")
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Split an address list at the commas that are outside quotes and angle brackets.
@@ -55,21 +87,86 @@ impl Contacts {
                     continue;
                 }
                 let entry = by_email.entry(key).or_insert_with(|| Entry {
-                    contact: Contact {
-                        name: String::new(),
-                        email,
-                    },
+                    name: String::new(),
+                    email,
                     count: 0,
                 });
-                if entry.contact.name.is_empty() {
-                    entry.contact.name = name;
+                if entry.name.is_empty() {
+                    entry.name = name;
                 }
                 entry.count += 1;
             }
         }
         Contacts {
-            entries: by_email.into_values().collect(),
+            entries: RefCell::new(by_email.into_values().collect()),
+            refreshed: Cell::new(None),
         }
+    }
+
+    pub fn refreshed(&self) -> Option<u64> {
+        self.refreshed.get()
+    }
+
+    pub fn set_refreshed(&self, seconds: u64) {
+        self.refreshed.set(Some(seconds));
+    }
+
+    /// The first build, or a refresh, is due once a day.
+    pub fn due(&self, now: u64) -> bool {
+        self.refreshed()
+            .is_none_or(|at| now.saturating_sub(at) >= REFRESH_SECONDS)
+    }
+
+    /// Add the contacts of newer mail. Counts add up, and a name fills a gap.
+    pub fn merge(&self, newer: Contacts) {
+        let mut entries = self.entries.borrow_mut();
+        for new in newer.entries.into_inner() {
+            match entries
+                .iter_mut()
+                .find(|entry| entry.email.eq_ignore_ascii_case(&new.email))
+            {
+                Some(entry) => {
+                    entry.count += new.count;
+                    if entry.name.is_empty() {
+                        entry.name = new.name;
+                    }
+                }
+                None => entries.push(new),
+            }
+        }
+    }
+
+    pub fn load() -> Option<Contacts> {
+        Self::load_from(&path())
+    }
+
+    fn load_from(path: &Path) -> Option<Contacts> {
+        let saved: Saved = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        Some(Contacts {
+            entries: RefCell::new(saved.entries),
+            refreshed: Cell::new(saved.refreshed),
+        })
+    }
+
+    pub fn save(&self) {
+        self.save_to(&path());
+    }
+
+    fn save_to(&self, path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let saved = serde_json::json!({
+            "refreshed": self.refreshed.get(),
+            "entries": &*self.entries.borrow(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&saved) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+
+    pub fn delete() {
+        let _ = std::fs::remove_file(path());
     }
 
     /// Contacts whose email, email domain or a word of the name starts with `query`.
@@ -80,10 +177,11 @@ impl Contacts {
         if query.is_empty() {
             return Vec::new();
         }
+        let entries = self.entries.borrow();
         let mut hits: Vec<(bool, &Entry, String)> = Vec::new();
-        for entry in &self.entries {
-            let email = entry.contact.email.to_lowercase();
-            let name = entry.contact.name.to_lowercase();
+        for entry in entries.iter() {
+            let email = entry.email.to_lowercase();
+            let name = entry.name.to_lowercase();
             let domain = email.split_once('@').map_or("", |(_, domain)| domain);
             let best = email.starts_with(&query) || name.starts_with(&query);
             let other = domain.starts_with(&query)
@@ -103,7 +201,10 @@ impl Contacts {
         });
         hits.into_iter()
             .take(limit)
-            .map(|(_, entry, _)| entry.contact.clone())
+            .map(|(_, entry, _)| Contact {
+                name: entry.name.clone(),
+                email: entry.email.clone(),
+            })
             .collect()
     }
 }
@@ -135,7 +236,7 @@ mod tests {
         );
         assert_eq!(book.search("bob", 10)[0].name, "");
         assert_eq!(emails(book.search("c", 10)), ["cy@example.com"]);
-        assert_eq!(book.entries.len(), 3);
+        assert_eq!(book.entries.borrow().len(), 3);
     }
 
     #[test]
@@ -148,10 +249,10 @@ mod tests {
             ],
             "me@example.com",
         );
-        assert_eq!(book.entries.len(), 1);
-        assert_eq!(book.entries[0].count, 3);
-        assert_eq!(book.entries[0].contact.name, "Ann Lee");
-        assert_eq!(book.entries[0].contact.email, "ann@example.com");
+        assert_eq!(book.entries.borrow().len(), 1);
+        assert_eq!(book.entries.borrow()[0].count, 3);
+        assert_eq!(book.entries.borrow()[0].name, "Ann Lee");
+        assert_eq!(book.entries.borrow()[0].email, "ann@example.com");
     }
 
     #[test]
@@ -191,5 +292,63 @@ mod tests {
         assert!(book.search("", 10).is_empty());
         // Domain prefix.
         assert_eq!(emails(book.search("smark", 10)), ["al@smark.com"]);
+    }
+
+    #[test]
+    fn saves_and_loads_the_book() {
+        let dir = std::env::temp_dir().join(format!("fax-contacts-{}", now()));
+        let file = dir.join("contacts.json");
+        let book = contacts(
+            &["Ann Lee <ann@example.com>, bob@example.com"],
+            "me@example.com",
+        );
+        book.set_refreshed(1_700_000_000);
+        book.save_to(&file);
+        let loaded = Contacts::load_from(&file).expect("a saved book");
+        assert_eq!(loaded.refreshed(), Some(1_700_000_000));
+        assert_eq!(emails(loaded.search("ann", 10)), ["ann@example.com"]);
+        assert_eq!(loaded.search("ann", 10)[0].name, "Ann Lee");
+        assert_eq!(emails(loaded.search("bob", 10)), ["bob@example.com"]);
+        // A file that is not a book is no book.
+        std::fs::write(&file, "{").unwrap();
+        assert!(Contacts::load_from(&file).is_none());
+        assert!(Contacts::load_from(&dir.join("missing.json")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn merges_newer_mail_into_the_book() {
+        let book = contacts(&["bob@example.com", "ann@example.com"], "me@example.com");
+        book.merge(contacts(
+            &[
+                "Bob Ray <BOB@example.com>",
+                "cy@example.com",
+                "me@example.com",
+            ],
+            "me@example.com",
+        ));
+        let entries = book.entries.borrow();
+        let bob = entries
+            .iter()
+            .find(|e| e.email == "bob@example.com")
+            .unwrap();
+        assert_eq!((bob.count, bob.name.as_str()), (2, "Bob Ray"));
+        assert_eq!(entries.len(), 3);
+        drop(entries);
+        assert_eq!(emails(book.search("cy", 10)), ["cy@example.com"]);
+        // The new mail ranks the address higher.
+        assert_eq!(emails(book.search("b", 10)), ["bob@example.com"]);
+    }
+
+    #[test]
+    fn refreshes_at_most_once_a_day() {
+        let book = contacts(&["ann@example.com"], "me@example.com");
+        assert!(book.due(5_000_000), "a book that never refreshed is due");
+        book.set_refreshed(1_000_000);
+        assert!(!book.due(1_000_000));
+        assert!(!book.due(1_000_000 + REFRESH_SECONDS - 1));
+        assert!(book.due(1_000_000 + REFRESH_SECONDS));
+        // A clock that went back does not make it due.
+        assert!(!book.due(10));
     }
 }

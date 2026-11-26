@@ -46,6 +46,16 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 
 The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync.
 
+## Sync and Gmail quota
+
+Gmail allows 6,000 quota units per minute for one user. A thread with bodies costs 120 units, a thread with headers only costs 40, and a thread list costs 10.
+
+- **Sync.** A sync lists the 50 threads with their history ids. It loads the headers only of the threads that are new or that changed, so a sync that finds no change costs about 11 units. The first start costs about 2,010.
+- **Open thread.** The header shows at once from the list data. The bodies load when you open the thread (120 units) and stay in memory until the thread changes or leaves the list.
+- **Jev.** For a thread that Jev must triage, Fax loads the newest message only (60 units).
+- **Pace.** Loads that nobody waits for (Jev and contacts) stay under 3,600 units per minute. They wait when the last minute is above that, the calls of the inbox included.
+- **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. A send is tried again only when Gmail did not accept it. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
+
 ## Mail rendering
 
 A WKWebView shows the mail of the open thread. Mail is untrusted, so the view has these rules:
@@ -60,7 +70,7 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 Press `c` or click the pen icon to write a new message.
 
 - **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
-- **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages, once per session after sign-in. That takes about 200 requests, so suggestions appear some time after the inbox. Arrow keys select a suggestion. Enter or Tab adds it.
+- **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file.
 - **Markdown.** The body is a Markdown editor that shows the formatting as you type: `**bold**`, `*italic*`, `` `code` ``, links, `#` headings, `-` and `1.` lists, `>` quotes and fenced code blocks. Fax sends the body as HTML with a plain-text alternative. Raw HTML in the body is sent as text.
 - **Signature.** Fax reads your default Gmail signature and shows it below the body. Click the `×` next to it to leave it out of this message.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
@@ -89,7 +99,7 @@ In a new message:
 
 ## Limits
 
-- Fax loads the 50 newest threads of the inbox or of a label.
+- Fax loads the 50 newest threads of the inbox or of a label. Their bodies load when you open them.
 - Fax does not add or remove your own labels.
 - Fax does not show inline images that are attachments of the mail (`cid:` images).
 - Fax does not show or send attachments.

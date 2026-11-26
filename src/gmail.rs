@@ -1,5 +1,7 @@
 //! Gmail REST API client. All calls block; run them on a background thread.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -19,6 +21,31 @@ const SENT_MESSAGES: &str = "200";
 /// Gmail allows 6,000 quota units per minute for one user. A `messages.get`
 /// with `format=metadata` costs 20, so this is 3,000 units per minute.
 const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
+/// The headers that the list and the thread header show.
+const LIST_HEADERS: [&str; 6] = [
+    "From",
+    "To",
+    "Subject",
+    "Message-ID",
+    "References",
+    "Reply-To",
+];
+
+/// Quota units per call, from the Gmail API quota page. Gmail allows 6,000
+/// per minute for one user. The format of a get changes its cost.
+const THREADS_LIST: u32 = 10;
+const THREAD_METADATA: u32 = 40;
+const THREAD_FULL: u32 = 120;
+const MESSAGES_LIST: u32 = 5;
+const MESSAGE_METADATA: u32 = 20;
+const MESSAGE_FULL: u32 = 60;
+const LABELS_CREATE: u32 = 5;
+const THREAD_MODIFY: u32 = 10;
+const SEND: u32 = 100;
+/// Background work stays under this many units per minute, the calls of the
+/// inbox and of an open thread included. That leaves 40% for them to burst.
+const BACKGROUND_UNITS: u32 = 3_600;
+const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -64,8 +91,11 @@ impl Thread {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawThread {
     id: String,
+    #[serde(default)]
+    history_id: String,
     #[serde(default)]
     messages: Vec<RawMessage>,
 }
@@ -167,46 +197,97 @@ pub fn parse_address(value: &str) -> (String, String) {
     }
 }
 
+fn parse_message(message: RawMessage) -> Message {
+    let header = |name: &str| {
+        message
+            .payload
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.clone())
+            .unwrap_or_default()
+    };
+    let (from_name, from_email) = parse_address(&header("From"));
+    Message {
+        from_name,
+        from_email,
+        to: header("To"),
+        subject: header("Subject"),
+        date: message.internal_date.parse().unwrap_or_default(),
+        snippet: unescape(&message.snippet),
+        body: message.payload.text(),
+        html: message
+            .payload
+            .find("text/html")
+            .map(|html| String::from_utf8_lossy(&html).into_owned()),
+        unread: message.label_ids.iter().any(|l| l == "UNREAD"),
+        rfc_id: header("Message-ID"),
+        references: header("References"),
+        reply_to: header("Reply-To"),
+        label_ids: message.label_ids,
+        id: message.id,
+    }
+}
+
+/// A thread from a `format=metadata` response has no body and no HTML.
 fn parse_thread(raw: RawThread) -> Option<Thread> {
-    let messages: Vec<Message> = raw
-        .messages
-        .into_iter()
-        .map(|message| {
-            let header = |name: &str| {
-                message
-                    .payload
-                    .headers
-                    .iter()
-                    .find(|h| h.name.eq_ignore_ascii_case(name))
-                    .map(|h| h.value.clone())
-                    .unwrap_or_default()
-            };
-            let (from_name, from_email) = parse_address(&header("From"));
-            Message {
-                from_name,
-                from_email,
-                to: header("To"),
-                subject: header("Subject"),
-                date: message.internal_date.parse().unwrap_or_default(),
-                snippet: unescape(&message.snippet),
-                body: message.payload.text(),
-                html: message
-                    .payload
-                    .find("text/html")
-                    .map(|html| String::from_utf8_lossy(&html).into_owned()),
-                unread: message.label_ids.iter().any(|l| l == "UNREAD"),
-                rfc_id: header("Message-ID"),
-                references: header("References"),
-                reply_to: header("Reply-To"),
-                label_ids: message.label_ids,
-                id: message.id,
-            }
-        })
-        .collect();
+    let messages: Vec<Message> = raw.messages.into_iter().map(parse_message).collect();
     (!messages.is_empty()).then_some(Thread {
         id: raw.id,
         messages,
     })
+}
+
+/// One entry of `threads.list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadRef {
+    pub id: String,
+    /// Changes when the thread changes.
+    pub history_id: String,
+}
+
+fn parse_refs(list: &Value) -> Vec<ThreadRef> {
+    list["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|thread| {
+            Some(ThreadRef {
+                id: thread["id"].as_str()?.to_string(),
+                history_id: thread["historyId"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// A thread as `threads.get` returned it.
+pub struct Fetched {
+    pub thread: Thread,
+    pub history_id: String,
+    /// The bodies are loaded. Without them, a message has no body and no HTML.
+    pub full: bool,
+}
+
+/// The listed threads that the app must fetch again: the new ones, and
+/// those whose history id differs from `have`.
+pub fn changed<'a>(listed: &'a [ThreadRef], have: &HashMap<String, String>) -> Vec<&'a ThreadRef> {
+    listed
+        .iter()
+        .filter(|thread| have.get(&thread.id) != Some(&thread.history_id))
+        .collect()
+}
+
+/// The threads in the order of `listed`, newest first. A listed thread takes
+/// the fetched data, or else the data of `old`. A thread that has neither is dropped.
+pub fn merge(listed: &[ThreadRef], old: Vec<Thread>, fetched: Vec<Thread>) -> Vec<Thread> {
+    let mut known: HashMap<String, Thread> = old.into_iter().map(|t| (t.id.clone(), t)).collect();
+    known.extend(fetched.into_iter().map(|t| (t.id.clone(), t)));
+    let mut threads: Vec<Thread> = listed
+        .iter()
+        .filter_map(|thread| known.remove(&thread.id))
+        .collect();
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().date));
+    threads
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,18 +391,82 @@ impl Draft<'_> {
     }
 }
 
+/// The quota units that the last minute used, to pace the background work.
+#[derive(Default)]
+struct Budget {
+    spent: VecDeque<(Instant, u32)>,
+}
+
+impl Budget {
+    /// Record `units` spent at `now`. A background call waits instead, when it would
+    /// take the last minute above the limit. The result is how long it must wait,
+    /// and nothing is recorded then.
+    fn reserve(&mut self, now: Instant, units: u32, background: bool) -> Option<Duration> {
+        while self
+            .spent
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+        {
+            self.spent.pop_front();
+        }
+        let mut total: u32 = self.spent.iter().map(|(_, units)| units).sum();
+        if background && total > 0 && total + units > BACKGROUND_UNITS {
+            // Wait until enough of the oldest spending has left the window.
+            for (at, old) in &self.spent {
+                total -= old;
+                if total == 0 || total + units <= BACKGROUND_UNITS {
+                    return Some((*at + WINDOW).saturating_duration_since(now));
+                }
+            }
+        }
+        self.spent.push_back((now, units));
+        None
+    }
+}
+
+/// What a request costs, and whether it can wait for the quota.
+#[derive(Clone, Copy)]
+struct Call {
+    units: u32,
+    background: bool,
+}
+
+impl Call {
+    /// The user waits for it, so it never waits for the quota.
+    fn now(units: u32) -> Self {
+        Self {
+            units,
+            background: false,
+        }
+    }
+
+    fn later(units: u32) -> Self {
+        Self {
+            units,
+            background: true,
+        }
+    }
+}
+
 pub struct Gmail {
     /// `None` in demo mode: each request fails and nothing goes to the network.
     auth: Option<Auth>,
+    budget: Mutex<Budget>,
 }
 
 impl Gmail {
     pub fn new(auth: Auth) -> Self {
-        Self { auth: Some(auth) }
+        Self {
+            auth: Some(auth),
+            budget: Mutex::default(),
+        }
     }
 
     pub fn offline() -> Self {
-        Self { auth: None }
+        Self {
+            auth: None,
+            budget: Mutex::default(),
+        }
     }
 
     fn access_token(&self) -> Result<String> {
@@ -331,8 +476,29 @@ impl Gmail {
             .access_token()
     }
 
-    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+    /// The token for a request that costs `call`. Waits first when background work is over budget.
+    fn start(&self, call: Call) -> Result<String> {
         let token = self.access_token()?;
+        loop {
+            let wait =
+                self.budget
+                    .lock()
+                    .unwrap()
+                    .reserve(Instant::now(), call.units, call.background);
+            match wait {
+                Some(wait) => std::thread::sleep(wait),
+                None => return Ok(token),
+            }
+        }
+    }
+
+    fn get_with<T: DeserializeOwned>(
+        &self,
+        call: Call,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
+        let token = self.start(call)?;
         let reply = net::call(true, || {
             let mut request = net::agent()
                 .get(format!("{API}{path}"))
@@ -345,9 +511,18 @@ impl Gmail {
         Ok(serde_json::from_str(&reply.body)?)
     }
 
+    fn get<T: DeserializeOwned>(
+        &self,
+        units: u32,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
+        self.get_with(Call::now(units), path, query)
+    }
+
     /// A post is not repeated after a server error, because Gmail may have done it.
-    fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
-        let token = self.access_token()?;
+    fn post<T: DeserializeOwned>(&self, units: u32, path: &str, body: Value) -> Result<T> {
+        let token = self.start(Call::now(units))?;
         let reply = net::call(false, || {
             let request = net::agent()
                 .post(format!("{API}{path}"))
@@ -358,40 +533,55 @@ impl Gmail {
     }
 
     pub fn profile_email(&self) -> Result<String> {
-        let profile: Value = self.get("/profile", &[])?;
+        let profile: Value = self.get(1, "/profile", &[])?;
         Ok(profile["emailAddress"]
             .as_str()
             .unwrap_or_default()
             .to_string())
     }
 
-    /// The newest threads with this label, with full message content, newest first.
-    pub fn threads(&self, label_id: &str) -> Result<Vec<Thread>> {
+    /// The newest threads with this label, newest first. Their data comes from `threads`.
+    pub fn thread_refs(&self, label_id: &str) -> Result<Vec<ThreadRef>> {
         let list: Value = self.get(
+            THREADS_LIST,
             "/threads",
             &[("labelIds", label_id), ("maxResults", PAGE_SIZE)],
         )?;
-        let ids: Vec<&str> = list["threads"]
-            .as_array()
-            .map(|threads| threads.iter().filter_map(|t| t["id"].as_str()).collect())
-            .unwrap_or_default();
-        if ids.is_empty() {
+        Ok(parse_refs(&list))
+    }
+
+    /// One thread. With `full`, it has the bodies and costs three times as much quota.
+    pub fn thread(&self, id: &str, full: bool) -> Result<Option<Fetched>> {
+        let path = format!("/threads/{id}");
+        let raw: RawThread = if full {
+            self.get(THREAD_FULL, &path, &[("format", "full")])?
+        } else {
+            let mut query = vec![("format", "metadata")];
+            query.extend(LIST_HEADERS.iter().map(|name| ("metadataHeaders", *name)));
+            self.get(THREAD_METADATA, &path, &query)?
+        };
+        let history_id = raw.history_id.clone();
+        Ok(parse_thread(raw).map(|thread| Fetched {
+            thread,
+            history_id,
+            full,
+        }))
+    }
+
+    /// Several threads at once. Each one is `(id, full)`.
+    pub fn threads(&self, wanted: &[(&str, bool)]) -> Result<Vec<Fetched>> {
+        if wanted.is_empty() {
             return Ok(Vec::new());
         }
-
-        let chunk_size = ids.len().div_ceil(FETCH_THREADS);
-        let fetched: Result<Vec<Vec<Option<Thread>>>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = ids
+        let chunk_size = wanted.len().div_ceil(FETCH_THREADS);
+        let fetched: Result<Vec<Vec<Option<Fetched>>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = wanted
                 .chunks(chunk_size)
                 .map(|chunk| {
                     scope.spawn(move || {
                         chunk
                             .iter()
-                            .map(|id| {
-                                let path = format!("/threads/{id}");
-                                let raw: RawThread = self.get(&path, &[("format", "full")])?;
-                                Ok(parse_thread(raw))
-                            })
+                            .map(|(id, full)| self.thread(id, *full))
                             .collect::<Result<Vec<_>>>()
                     })
                 })
@@ -401,14 +591,22 @@ impl Gmail {
                 .map(|worker| worker.join().expect("fetch worker panicked"))
                 .collect()
         });
-        let mut threads: Vec<Thread> = fetched?.into_iter().flatten().flatten().collect();
-        threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().date));
-        Ok(threads)
+        Ok(fetched?.into_iter().flatten().flatten().collect())
+    }
+
+    /// One message with its body, for Jev. It can wait for the quota.
+    pub fn message(&self, id: &str) -> Result<Message> {
+        let raw: RawMessage = self.get_with(
+            Call::later(MESSAGE_FULL),
+            &format!("/messages/{id}"),
+            &[("format", "full")],
+        )?;
+        Ok(parse_message(raw))
     }
 
     /// All labels of the account. Creates the `required` labels that do not exist.
     pub fn labels(&self, required: &[String]) -> Result<Vec<Label>> {
-        let list: Value = self.get("/labels", &[])?;
+        let list: Value = self.get(1, "/labels", &[])?;
         let mut labels: Vec<Label> = list["labels"]
             .as_array()
             .into_iter()
@@ -418,6 +616,7 @@ impl Gmail {
         for name in required {
             if !labels.iter().any(|label| &label.name == name) {
                 let created: Value = self.post(
+                    LABELS_CREATE,
                     "/labels",
                     json!({
                         "name": name,
@@ -431,41 +630,47 @@ impl Gmail {
         Ok(labels)
     }
 
-    pub fn modify_thread(&self, id: &str, add: &[String], remove: &[String]) -> Result<()> {
+    /// The new history id of the thread, if Gmail sends it.
+    pub fn modify_thread(
+        &self,
+        id: &str,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<Option<String>> {
         if add.is_empty() && remove.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let _: Value = self.post(
+        let thread: Value = self.post(
+            THREAD_MODIFY,
             &format!("/threads/{id}/modify"),
             json!({ "addLabelIds": add, "removeLabelIds": remove }),
         )?;
-        Ok(())
+        Ok(thread["historyId"].as_str().map(str::to_string))
     }
 
     pub fn signature(&self) -> Result<Option<String>> {
-        let send_as: Value = self.get("/settings/sendAs", &[])?;
+        let send_as: Value = self.get(1, "/settings/sendAs", &[])?;
         Ok(parse_signature(&send_as))
     }
 
-    /// Raw To, Cc and Bcc header values of the newest sent messages.
-    pub fn sent_recipients(&self) -> Result<Vec<String>> {
-        let list: Value = self.get(
-            "/messages",
-            &[("labelIds", "SENT"), ("maxResults", SENT_MESSAGES)],
-        )?;
+    /// Raw To, Cc and Bcc header values of the newest sent messages, or only of those
+    /// sent after `after` (Unix seconds). It reads them slowly and can wait for the quota.
+    pub fn sent_recipients(&self, after: Option<u64>) -> Result<Vec<String>> {
+        let after = after.map(|seconds| format!("after:{seconds}"));
+        let mut query = vec![("labelIds", "SENT"), ("maxResults", SENT_MESSAGES)];
+        query.extend(after.as_deref().map(|after| ("q", after)));
+        let list: Value = self.get_with(Call::later(MESSAGES_LIST), "/messages", &query)?;
         let ids: Vec<&str> = list["messages"]
             .as_array()
             .map(|messages| messages.iter().filter_map(|m| m["id"].as_str()).collect())
             .unwrap_or_default();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
 
         // One request at a time, so that the inbox load keeps its quota.
         let mut recipients = Vec::new();
         for id in ids {
             let started = Instant::now();
-            let raw: RawMessage = self.get(
+            let raw: RawMessage = self.get_with(
+                Call::later(MESSAGE_METADATA),
                 &format!("/messages/{id}"),
                 &[
                     ("format", "metadata"),
@@ -495,7 +700,7 @@ impl Gmail {
         if let Some(thread_id) = thread_id {
             body["threadId"] = json!(thread_id);
         }
-        let _: Value = self.post("/messages/send", body)?;
+        let _: Value = self.post(SEND, "/messages/send", body)?;
         Ok(())
     }
 }
@@ -748,5 +953,186 @@ mod tests {
         let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isDefault": true}]});
         assert_eq!(parse_signature(&missing), None);
         assert_eq!(parse_signature(&json!({})), None);
+    }
+
+    /// A `threads.get` answer with `format=metadata`: no body, no parts.
+    fn metadata_json() -> Value {
+        json!({
+            "id": "t1",
+            "historyId": "9001",
+            "messages": [{
+                "id": "m1",
+                "threadId": "t1",
+                "labelIds": ["INBOX", "UNREAD"],
+                "snippet": "Can you sign &amp; return it?",
+                "historyId": "9001",
+                "internalDate": "1700000000000",
+                "payload": {
+                    "partId": "",
+                    "mimeType": "multipart/alternative",
+                    "filename": "",
+                    "headers": [
+                        {"name": "From", "value": "\"Lee, Ann\" <ann@example.com>"},
+                        {"name": "To", "value": "me@example.com"},
+                        {"name": "Subject", "value": "Contract"},
+                        {"name": "Message-ID", "value": "<abc@example.com>"},
+                        {"name": "References", "value": "<old@example.com>"},
+                        {"name": "Reply-To", "value": "team@example.com"}
+                    ]
+                },
+                "sizeEstimate": 4096
+            }]
+        })
+    }
+
+    #[test]
+    fn parses_a_metadata_thread() {
+        let raw: RawThread = serde_json::from_value(metadata_json()).unwrap();
+        assert_eq!(raw.history_id, "9001");
+        let thread = parse_thread(raw).unwrap();
+        let message = thread.last();
+        assert_eq!(message.from_name, "Lee, Ann");
+        assert_eq!(message.from_email, "ann@example.com");
+        assert_eq!(message.subject, "Contract");
+        assert_eq!(message.to, "me@example.com");
+        assert_eq!(message.rfc_id, "<abc@example.com>");
+        assert_eq!(message.references, "<old@example.com>");
+        assert_eq!(message.reply_to, "team@example.com");
+        assert_eq!(message.snippet, "Can you sign & return it?");
+        assert_eq!(message.date, 1_700_000_000_000);
+        assert!(message.unread);
+        assert!(thread.has_label("INBOX"));
+        assert_eq!((message.body.as_str(), message.html.as_deref()), ("", None));
+    }
+
+    #[test]
+    fn parses_the_thread_list() {
+        let list = json!({
+            "threads": [
+                {"id": "t1", "snippet": "Hi", "historyId": "9001"},
+                {"id": "t2", "historyId": "77"},
+                {"snippet": "no id"}
+            ],
+            "resultSizeEstimate": 3
+        });
+        let refs = parse_refs(&list);
+        assert_eq!(
+            refs,
+            [
+                ThreadRef {
+                    id: "t1".into(),
+                    history_id: "9001".into()
+                },
+                ThreadRef {
+                    id: "t2".into(),
+                    history_id: "77".into()
+                }
+            ]
+        );
+        assert!(parse_refs(&json!({"resultSizeEstimate": 0})).is_empty());
+    }
+
+    fn reference(id: &str, history_id: &str) -> ThreadRef {
+        ThreadRef {
+            id: id.into(),
+            history_id: history_id.into(),
+        }
+    }
+
+    fn dated(id: &str, date: i64, body: &str) -> Thread {
+        let mut thread = parse_thread(serde_json::from_value(thread_json()).unwrap()).unwrap();
+        thread.id = id.into();
+        thread.messages[0].date = date;
+        thread.messages[0].body = body.into();
+        thread
+    }
+
+    #[test]
+    fn finds_the_threads_that_changed() {
+        let listed = [
+            reference("same", "1"),
+            reference("edited", "3"),
+            reference("new", "4"),
+        ];
+        let have = HashMap::from([
+            ("same".to_string(), "1".to_string()),
+            ("edited".to_string(), "2".to_string()),
+            ("gone".to_string(), "9".to_string()),
+        ]);
+        let ids: Vec<&str> = changed(&listed, &have)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, ["edited", "new"]);
+        assert!(changed(&listed[..1], &have).is_empty());
+    }
+
+    #[test]
+    fn merges_old_and_new_threads() {
+        let listed = [
+            reference("kept", "1"),
+            reference("edited", "3"),
+            reference("new", "4"),
+            reference("lost", "5"),
+        ];
+        let old = vec![
+            dated("kept", 3_000, "old body"),
+            dated("edited", 1_000, "old body"),
+            dated("archived", 9_000, "old body"),
+        ];
+        let fetched = vec![dated("edited", 5_000, ""), dated("new", 4_000, "")];
+        let merged = merge(&listed, old, fetched);
+        let summary: Vec<(&str, i64, &str)> = merged
+            .iter()
+            .map(|t| (t.id.as_str(), t.last().date, t.last().body.as_str()))
+            .collect();
+        // The fetched data replaces the old data. A thread that Gmail no longer
+        // lists goes, and so does a listed thread that has no data.
+        assert_eq!(
+            summary,
+            [
+                ("edited", 5_000, ""),
+                ("new", 4_000, ""),
+                ("kept", 3_000, "old body")
+            ]
+        );
+    }
+
+    #[test]
+    fn background_calls_wait_for_the_quota() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut budget = Budget::default();
+        // The user's calls never wait, and they count.
+        assert_eq!(budget.reserve(start, 2_000, false), None);
+        assert_eq!(budget.reserve(start, 2_000, false), None);
+        assert_eq!(budget.reserve(start + second, 1_000, false), None);
+        // 5,000 units are in the window. A background call of 60 must wait until
+        // the first two calls leave it, which is 60 s after the start.
+        assert_eq!(
+            budget.reserve(start + 2 * second, 60, true),
+            Some(WINDOW - 2 * second)
+        );
+        // Nothing was recorded for the call that waited, so it is the same again.
+        assert_eq!(
+            budget.reserve(start + 2 * second, 60, true),
+            Some(WINDOW - 2 * second)
+        );
+        // After that, it goes: only the 1,000 units of the third call remain.
+        assert_eq!(budget.reserve(start + WINDOW, 60, true), None);
+    }
+
+    #[test]
+    fn background_calls_run_under_the_limit() {
+        let start = Instant::now();
+        let mut budget = Budget::default();
+        let units = BACKGROUND_UNITS / 60;
+        for _ in 0..60 {
+            assert_eq!(budget.reserve(start, units, true), None);
+        }
+        assert!(budget.reserve(start, 1, true).is_some());
+        // A call that alone is above the limit runs when the window is empty.
+        let mut empty = Budget::default();
+        assert_eq!(empty.reserve(start, BACKGROUND_UNITS + 1, true), None);
     }
 }
