@@ -132,6 +132,9 @@ impl Fax {
             watchdog(scene, progress.clone());
         }
         cx.spawn_in(window, async move |this, cx| {
+            if screenshot.is_some() {
+                cx.update(|window, _| keep_on_top(window))??;
+            }
             for step in scene.steps {
                 cx.background_executor().timer(STEP_PAUSE).await;
                 progress.fetch_add(1, Ordering::Relaxed);
@@ -199,6 +202,37 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
     Ok(())
 }
 
+fn ns_window(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
+        anyhow::bail!("not an AppKit window");
+    };
+    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: the live view of this window, on the main thread.
+    Ok(unsafe { msg_send![view, window] })
+}
+
+/// Put the window above the windows of other apps. GPUI stops drawing a
+/// window that another window covers, and macOS does not activate an app
+/// that a terminal starts. Without this, the capture shows an old frame and
+/// typed keys find no input handler.
+fn keep_on_top(window: &Window) -> Result<()> {
+    use objc2::msg_send;
+
+    /// `NSFloatingWindowLevel`.
+    const FLOATING: isize = 3;
+    let ns_window = ns_window(window)?;
+    // SAFETY: AppKit calls on the live window, on the main thread.
+    unsafe {
+        let _: () = msg_send![ns_window, setLevel: FLOATING];
+        let _: () = msg_send![ns_window, orderFrontRegardless];
+    }
+    Ok(())
+}
+
 /// Write the window, as the window server shows it, to a PNG file. macOS
 /// lets a process capture its own windows without the Screen Recording
 /// permission. The image includes the web view and the traffic lights.
@@ -207,7 +241,6 @@ fn capture(window: &Window, path: &Path) -> Result<()> {
 
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     #[repr(C)]
     struct CGRect([f64; 4]);
@@ -229,14 +262,10 @@ fn capture(window: &Window, path: &Path) -> Result<()> {
         fn CGImageRelease(image: *mut c_void);
     }
 
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
-        anyhow::bail!("not an AppKit window");
-    };
-    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
-    // SAFETY: AppKit and Core Graphics calls on the live view of this
-    // window, on the main thread. Null results are checked.
+    let ns_window = ns_window(window)?;
+    // SAFETY: AppKit and Core Graphics calls on the live window, on the
+    // main thread. Null results are checked.
     unsafe {
-        let ns_window: *mut AnyObject = msg_send![view, window];
         let number: isize = msg_send![ns_window, windowNumber];
         // `CGRectNull`: the bounds of the window.
         let null = CGRect([f64::INFINITY, f64::INFINITY, 0., 0.]);
