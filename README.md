@@ -42,6 +42,10 @@ For each inbox thread, Fax sends the newest message to Jev (`POST /v1/systemone`
 
 A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread that needs action gets no `Fax/*` label. Fax caches each answer in `~/Library/Caches/fax/triage.json` and asks Jev again only when a thread gets a new message.
 
+## Gmail labels
+
+The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync.
+
 ## Keys
 
 | Key | Action |
@@ -56,7 +60,8 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 
 ## Limits
 
-- Fax loads the 50 newest inbox threads.
+- Fax loads the 50 newest threads of the inbox or of a label.
+- Fax does not add or remove your own labels.
 - Fax shows mail as plain text. It converts HTML mail to text and drops links and images.
 - Fax does not show or send attachments.
 - Fax does not search.

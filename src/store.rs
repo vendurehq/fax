@@ -51,9 +51,12 @@ impl TriageCache {
         );
     }
 
-    /// Drop threads that left the inbox, then write the file.
-    pub fn save(&mut self, inbox: &[&str]) {
+    /// Drop threads that left the inbox.
+    pub fn prune(&mut self, inbox: &[&str]) {
         self.entries.retain(|id, _| inbox.contains(&id.as_str()));
+    }
+
+    pub fn save(&self) {
         let path = path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);

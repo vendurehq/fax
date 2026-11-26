@@ -1,7 +1,5 @@
 //! Gmail REST API client. All calls block; run them on a background thread.
 
-use std::collections::HashMap;
-
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -13,7 +11,7 @@ use crate::net;
 use crate::oauth::Auth;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
-const INBOX_SIZE: &str = "50";
+const PAGE_SIZE: &str = "50";
 const FETCH_THREADS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +197,27 @@ fn parse_thread(raw: RawThread) -> Option<Thread> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    pub id: String,
+    pub name: String,
+    /// False for Gmail's own labels, such as INBOX.
+    pub user: bool,
+    /// Background color that the user chose in Gmail, as `#rrggbb`.
+    pub color: Option<String>,
+}
+
+fn parse_label(raw: &Value) -> Option<Label> {
+    Some(Label {
+        id: raw["id"].as_str()?.to_string(),
+        name: raw["name"].as_str()?.to_string(),
+        user: raw["type"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("user")),
+        color: raw["color"]["backgroundColor"].as_str().map(str::to_string),
+    })
+}
+
 pub struct Draft<'a> {
     pub to: &'a str,
     pub subject: &'a str,
@@ -275,11 +294,11 @@ impl Gmail {
             .to_string())
     }
 
-    /// The newest inbox threads with full message content, newest first.
-    pub fn inbox(&self) -> Result<Vec<Thread>> {
+    /// The newest threads with this label, with full message content, newest first.
+    pub fn threads(&self, label_id: &str) -> Result<Vec<Thread>> {
         let list: Value = self.get(
             "/threads",
-            &[("labelIds", "INBOX"), ("maxResults", INBOX_SIZE)],
+            &[("labelIds", label_id), ("maxResults", PAGE_SIZE)],
         )?;
         let ids: Vec<&str> = list["threads"]
             .as_array()
@@ -316,23 +335,17 @@ impl Gmail {
         Ok(threads)
     }
 
-    /// Return the label id for each name. Create the labels that do not exist.
-    pub fn ensure_labels(&self, names: &[String]) -> Result<HashMap<String, String>> {
+    /// All labels of the account. Creates the `required` labels that do not exist.
+    pub fn labels(&self, required: &[String]) -> Result<Vec<Label>> {
         let list: Value = self.get("/labels", &[])?;
-        let mut ids: HashMap<String, String> = list["labels"]
+        let mut labels: Vec<Label> = list["labels"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|l| {
-                Some((
-                    l["name"].as_str()?.to_string(),
-                    l["id"].as_str()?.to_string(),
-                ))
-            })
-            .filter(|(name, _)| names.contains(name))
+            .filter_map(parse_label)
             .collect();
-        for name in names {
-            if !ids.contains_key(name) {
+        for name in required {
+            if !labels.iter().any(|label| &label.name == name) {
                 let created: Value = self.post(
                     "/labels",
                     json!({
@@ -341,11 +354,10 @@ impl Gmail {
                         "messageListVisibility": "show",
                     }),
                 )?;
-                let id = created["id"].as_str().context("label without id")?;
-                ids.insert(name.clone(), id.to_string());
+                labels.push(parse_label(&created).context("label without id")?);
             }
         }
-        Ok(ids)
+        Ok(labels)
     }
 
     pub fn modify_thread(&self, id: &str, add: &[String], remove: &[String]) -> Result<()> {
@@ -434,6 +446,31 @@ mod tests {
         assert!(text.contains("Three new posts."), "{text}");
         assert!(!text.contains("\n\n\n"), "{text}");
         assert!(!text.contains('<'), "{text}");
+    }
+
+    #[test]
+    fn parses_labels() {
+        let colored = json!({
+            "id": "Label_7",
+            "name": "To Do",
+            "type": "user",
+            "color": {"backgroundColor": "#ffad46", "textColor": "#ffffff"}
+        });
+        assert_eq!(
+            parse_label(&colored),
+            Some(Label {
+                id: "Label_7".into(),
+                name: "To Do".into(),
+                user: true,
+                color: Some("#ffad46".into()),
+            })
+        );
+        let system = parse_label(&json!({"id": "INBOX", "name": "INBOX", "type": "system"}));
+        assert_eq!(
+            system.map(|label| (label.user, label.color)),
+            Some((false, None))
+        );
+        assert_eq!(parse_label(&json!({"name": "no id"})), None);
     }
 
     #[test]

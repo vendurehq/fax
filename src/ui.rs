@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::config::Config;
-use crate::gmail::{Draft, Gmail, Thread};
+use crate::gmail::{Draft, Gmail, Label, Thread};
 use crate::jev::{self, Category, Triage};
 use crate::oauth::{self, Auth};
 use crate::store::TriageCache;
@@ -20,22 +20,24 @@ const LIST_WIDTH: Pixels = px(400.);
 const HEADER_HEIGHT: Pixels = px(44.);
 /// Jev requests that run at the same time.
 const TRIAGE_WORKERS: usize = 4;
+const INBOX: &str = "INBOX";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum View {
     Inbox,
     Action,
     Rest,
     Category(Category),
+    /// A Gmail label of the user, by label id.
+    Label(String),
 }
 
 impl View {
-    fn title(self) -> &'static str {
+    /// Gmail label whose threads this view shows.
+    fn source(&self) -> &str {
         match self {
-            View::Inbox => "Inbox",
-            View::Action => Group::Action.title(),
-            View::Rest => Group::Rest.title(),
-            View::Category(category) => category.name(),
+            View::Label(id) => id,
+            _ => INBOX,
         }
     }
 }
@@ -47,6 +49,8 @@ enum Group {
     /// Jev has not answered yet, or no API key is set.
     Unsorted,
     Category(Category),
+    /// All threads of the Gmail label that `View::Label` shows.
+    Label,
 }
 
 impl Group {
@@ -56,6 +60,7 @@ impl Group {
             Group::Rest => "Everything else",
             Group::Unsorted => "Unsorted",
             Group::Category(category) => category.name(),
+            Group::Label => "Label",
         }
     }
 }
@@ -80,6 +85,10 @@ pub struct Fax {
     me: String,
     /// Gmail label name to label id, for the `Fax/*` labels.
     labels: Arc<HashMap<String, String>>,
+    /// The user's own Gmail labels, without `Fax/*`.
+    user_labels: Vec<Label>,
+    /// Gmail label id that `threads` came from.
+    loaded: String,
     threads: Vec<Thread>,
     triage: HashMap<String, Triage>,
     cache: TriageCache,
@@ -126,6 +135,8 @@ impl Fax {
             gmail: None,
             me: String::new(),
             labels: Arc::default(),
+            user_labels: Vec::new(),
+            loaded: INBOX.into(),
             threads: Vec::new(),
             triage: HashMap::new(),
             cache: TriageCache::load(),
@@ -182,6 +193,8 @@ impl Fax {
         oauth::sign_out();
         self.gmail = None;
         self.me.clear();
+        self.user_labels.clear();
+        self.view = View::Inbox;
         self.threads.clear();
         self.triage.clear();
         self.selected = None;
@@ -205,27 +218,31 @@ impl Fax {
         self.syncing = true;
         self.set_status("Syncing…", cx);
         let first_sync = self.me.is_empty();
+        let source = self.view.source().to_string();
         cx.spawn(async move |this, cx| {
+            let fetch_source = source.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let account = if first_sync {
-                        let names: Vec<String> = Category::ALL.iter().map(|c| c.label()).collect();
-                        Some((gmail.profile_email()?, gmail.ensure_labels(&names)?))
-                    } else {
-                        None
-                    };
-                    anyhow::Ok((account, gmail.inbox()?))
+                    let me = first_sync.then(|| gmail.profile_email()).transpose()?;
+                    let fax_labels: Vec<String> = Category::ALL.iter().map(|c| c.label()).collect();
+                    let labels = gmail.labels(&fax_labels)?;
+                    anyhow::Ok((me, labels, gmail.threads(&fetch_source)?))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.syncing = false;
                 match result {
-                    Ok((account, threads)) => {
-                        if let Some((me, labels)) = account {
+                    Ok((me, labels, threads)) => {
+                        if let Some(me) = me {
                             this.me = me;
-                            this.labels = Arc::new(labels);
                         }
+                        this.set_labels(labels);
+                        // The user changed the view while the request ran.
+                        if this.view.source() != source {
+                            return this.sync(cx);
+                        }
+                        this.loaded = source;
                         this.set_threads(threads, cx);
                     }
                     Err(error) if error.to_string().contains("Sign in again") => {
@@ -240,7 +257,62 @@ impl Fax {
         .detach();
     }
 
+    fn set_labels(&mut self, labels: Vec<Label>) {
+        let (fax, mut user): (Vec<Label>, Vec<Label>) = labels
+            .into_iter()
+            .filter(|label| label.user)
+            .partition(|label| label.name.starts_with("Fax/"));
+        user.sort_by_key(|label| label.name.to_lowercase());
+        self.labels = Arc::new(fax.into_iter().map(|l| (l.name, l.id)).collect());
+        self.user_labels = user;
+        // The label of the open view can vanish in Gmail.
+        if let View::Label(id) = &self.view
+            && !self.user_labels.iter().any(|label| &label.id == id)
+        {
+            self.view = View::Inbox;
+        }
+    }
+
+    fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        if self.view.source() != self.loaded {
+            self.threads.clear();
+            self.triage.clear();
+            self.selected = None;
+            self.sync(cx);
+        }
+        cx.notify();
+    }
+
+    fn label(&self, id: &str) -> Option<&Label> {
+        self.user_labels.iter().find(|label| label.id == id)
+    }
+
+    fn view_title(&self, view: &View) -> SharedString {
+        match view {
+            View::Inbox => "Inbox".into(),
+            View::Action => Group::Action.title().into(),
+            View::Rest => Group::Rest.title().into(),
+            View::Category(category) => category.name().into(),
+            View::Label(id) => self
+                .label(id)
+                .map(|label| label.name.clone().into())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn group_title(&self, group: Group) -> SharedString {
+        match group {
+            Group::Label => self.view_title(&self.view),
+            group => group.title().into(),
+        }
+    }
+
     fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
+        if self.loaded == INBOX {
+            let inbox: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+            self.cache.prune(&inbox);
+        }
         self.triage = threads
             .iter()
             .filter_map(|t| Some((t.id.clone(), self.cache.get(&t.id, &t.last().id)?)))
@@ -255,7 +327,10 @@ impl Fax {
         }
         let now = chrono::Local::now().format("%H:%M");
         self.set_status(format!("Synced {now}"), cx);
-        self.triage_unsorted(cx);
+        // Jev sorts the inbox only. Mail under a label is often archived.
+        if self.loaded == INBOX {
+            self.triage_unsorted(cx);
+        }
     }
 
     fn triage_unsorted(&mut self, cx: &mut Context<Self>) {
@@ -304,10 +379,9 @@ impl Fax {
         match result {
             Ok(triage) => {
                 self.cache.insert(&thread.id, &thread.last().id, triage);
-                let inbox: Vec<&str> = self.threads.iter().map(|t| t.id.as_str()).collect();
-                self.cache.save(&inbox);
-                // The thread can leave the inbox while Jev works.
-                if inbox.contains(&thread.id.as_str()) {
+                self.cache.save();
+                // The thread can leave the list while Jev works.
+                if self.threads.iter().any(|t| t.id == thread.id) {
                     self.triage.insert(thread.id.clone(), triage);
                 }
                 cx.notify();
@@ -319,6 +393,13 @@ impl Fax {
     // ---- list ----
 
     fn rows(&self) -> Vec<Row> {
+        if let View::Label(_) = self.view {
+            let threads = (0..self.threads.len()).map(Row::Thread);
+            return std::iter::once(Row::Header(Group::Label, self.threads.len()))
+                .chain(threads)
+                .filter(|_| !self.threads.is_empty())
+                .collect();
+        }
         let (mut action, mut rest, mut unsorted) = (Vec::new(), Vec::new(), Vec::new());
         for (index, thread) in self.threads.iter().enumerate() {
             match self.triage.get(&thread.id) {
@@ -339,6 +420,7 @@ impl Fax {
                 rest.retain(|i| self.triage[&self.threads[*i].id].category == category);
                 vec![(Group::Category(category), rest)]
             }
+            View::Label(_) => unreachable!("handled above"),
         };
         let mut rows = Vec::new();
         for (group, threads) in groups {
@@ -350,15 +432,21 @@ impl Fax {
         rows
     }
 
-    fn count(&self, view: View) -> usize {
+    /// Thread count for the sidebar. Only the inbox views have one, and
+    /// only while the inbox is the loaded list.
+    fn count(&self, view: &View) -> usize {
+        if self.loaded != INBOX {
+            return 0;
+        }
         self.threads
             .iter()
             .filter(|thread| match (view, self.triage.get(&thread.id)) {
+                (View::Label(_), _) => false,
                 (View::Inbox, _) => true,
                 (View::Action, Some(triage)) => triage.needs_action(),
                 (View::Rest, Some(triage)) => !triage.needs_action(),
                 (View::Category(category), Some(triage)) => {
-                    !triage.needs_action() && triage.category == category
+                    !triage.needs_action() && triage.category == *category
                 }
                 (_, None) => false,
             })
@@ -419,6 +507,16 @@ impl Fax {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        self.modify(&id, Vec::new(), vec![INBOX.into()], cx);
+        // Under a label, an archived thread keeps its place in the list.
+        if self.loaded != INBOX {
+            if let Some(thread) = self.threads.iter_mut().find(|t| t.id == id) {
+                for message in &mut thread.messages {
+                    message.label_ids.retain(|label| label != INBOX);
+                }
+            }
+            return cx.notify();
+        }
         // Select the neighbour first, so that the list keeps its place.
         self.step(1, window, cx);
         if self.selected.as_ref() == Some(&id) {
@@ -429,7 +527,6 @@ impl Fax {
         }
         self.threads.retain(|thread| thread.id != id);
         self.triage.remove(&id);
-        self.modify(&id, Vec::new(), vec!["INBOX".into()], cx);
         cx.notify();
     }
 
@@ -701,11 +798,24 @@ fn group_icon(group: Group, p: Palette) -> AnyElement {
         Group::Rest => icon("circle-check", p.brand).into_any_element(),
         Group::Unsorted => icon("circle-dashed", p.text_tertiary).into_any_element(),
         Group::Category(category) => dot(category_color(category, p)).into_any_element(),
+        Group::Label => icon("tag", p.text_tertiary).into_any_element(),
     }
 }
 
+fn section_title(title: &'static str, p: Palette) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .pt_5()
+        .pb_1()
+        .text_size(theme::TEXT_MINI)
+        .font_weight(theme::WEIGHT_MEDIUM)
+        .text_color(p.text_tertiary)
+        .child(title)
+}
+
 /// Linear label: outlined pill with a colored dot.
-fn pill(label: &'static str, color: Hsla, p: Palette) -> Div {
+fn pill(label: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
     div()
         .flex()
         .flex_none()
@@ -719,7 +829,17 @@ fn pill(label: &'static str, color: Hsla, p: Palette) -> Div {
         .text_size(theme::TEXT_MINI)
         .text_color(p.text_secondary)
         .child(dot(color))
-        .child(label)
+        .child(label.into())
+}
+
+/// The color that the user gave the label in Gmail.
+fn label_color(label: &Label, p: Palette) -> Hsla {
+    label
+        .color
+        .as_deref()
+        .and_then(|color| u32::from_str_radix(color.trim_start_matches('#'), 16).ok())
+        .map(|color| rgb(color).into())
+        .unwrap_or(p.text_tertiary)
 }
 
 fn triage_pill(triage: Option<&Triage>, p: Palette) -> Option<Div> {
@@ -837,9 +957,14 @@ impl Fax {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let active = self.view == view;
-        let count = self.count(view);
+        let count = self.count(&view);
+        let title = self.view_title(&view);
+        let key = match &view {
+            View::Label(id) => id.clone(),
+            _ => title.to_string(),
+        };
         div()
-            .id(SharedString::from(format!("nav-{}", view.title())))
+            .id(SharedString::from(format!("nav-{key}")))
             .flex()
             .items_center()
             .gap_2()
@@ -852,11 +977,10 @@ impl Fax {
             .cursor_pointer()
             .hover(|style| style.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.view = view;
-                cx.notify();
+                this.set_view(view.clone(), cx);
             }))
             .child(div().flex().justify_center().w_4().child(leading))
-            .child(div().flex_1().min_w_0().truncate().child(view.title()))
+            .child(div().flex_1().min_w_0().truncate().child(title))
             .when(count > 0, |item| {
                 item.child(
                     div()
@@ -913,11 +1037,15 @@ impl Fax {
             )
             .child(
                 div()
+                    .id("nav")
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_h_0()
                     .gap_px()
                     .px_2()
                     .pt_2()
+                    .overflow_y_scroll()
                     .child(self.nav_item(
                         View::Inbox,
                         icon("inbox", p.text_tertiary).into_any_element(),
@@ -925,24 +1053,8 @@ impl Fax {
                         cx,
                     ))
                     .child(self.nav_item(View::Action, group_icon(Group::Action, p), p, cx))
-                    .child(self.nav_item(View::Rest, group_icon(Group::Rest, p), p, cx)),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .pt_5()
-                    .pb_1()
-                    .text_size(theme::TEXT_MINI)
-                    .font_weight(theme::WEIGHT_MEDIUM)
-                    .text_color(p.text_tertiary)
-                    .child("Labels"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_px()
-                    .px_2()
+                    .child(self.nav_item(View::Rest, group_icon(Group::Rest, p), p, cx))
+                    .child(section_title("Categories", p))
                     .children(Category::ALL.into_iter().map(|category| {
                         self.nav_item(
                             View::Category(category),
@@ -950,9 +1062,19 @@ impl Fax {
                             p,
                             cx,
                         )
+                    }))
+                    .when(!self.user_labels.is_empty(), |nav| {
+                        nav.child(section_title("Labels", p))
+                    })
+                    .children(self.user_labels.iter().map(|label| {
+                        self.nav_item(
+                            View::Label(label.id.clone()),
+                            dot(label_color(label, p)).into_any_element(),
+                            p,
+                            cx,
+                        )
                     })),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .flex()
@@ -990,7 +1112,7 @@ impl Fax {
                     .bg(p.hover)
                     .font_weight(theme::WEIGHT_MEDIUM)
                     .child(group_icon(*group, p))
-                    .child(group.title())
+                    .child(self.group_title(*group))
                     .child(
                         div()
                             .font_weight(theme::WEIGHT_NORMAL)
@@ -1110,7 +1232,7 @@ impl Fax {
                         div()
                             .flex_1()
                             .font_weight(theme::WEIGHT_MEDIUM)
-                            .child(self.view.title()),
+                            .child(self.view_title(&self.view)),
                     )
                     .child(
                         icon_button("sync", "refresh-cw", p)
@@ -1213,7 +1335,11 @@ impl Fax {
                         .min_w_0()
                         .truncate()
                         .text_color(p.text_tertiary)
-                        .child(format!("{} › {}", self.view.title(), last.subject)),
+                        .child(format!(
+                            "{} › {}",
+                            self.view_title(&self.view),
+                            last.subject
+                        )),
                 )
                 .child(
                     icon_button("reply", "corner-up-left", p).on_click(cx.listener(
@@ -1252,7 +1378,17 @@ impl Fax {
                         .child(
                             div()
                                 .flex()
-                                .children(triage_pill(self.triage.get(&thread.id), p)),
+                                .flex_wrap()
+                                .gap_1()
+                                .children(triage_pill(self.triage.get(&thread.id), p))
+                                .children(
+                                    self.user_labels
+                                        .iter()
+                                        .filter(|label| thread.has_label(&label.id))
+                                        .map(|label| {
+                                            pill(label.name.clone(), label_color(label, p), p)
+                                        }),
+                                ),
                         )
                         .children(messages)
                         .child(
@@ -1426,7 +1562,7 @@ mod tests {
 
     use super::{Fax, Row, View};
     use crate::config::Config;
-    use crate::gmail::{Gmail, Message, Thread};
+    use crate::gmail::{Gmail, Label, Message, Thread};
     use crate::jev::{Category, Triage};
     use crate::oauth::Auth;
     use crate::theme;
@@ -1449,6 +1585,15 @@ mod tests {
                 references: String::new(),
                 reply_to: String::new(),
             }],
+        }
+    }
+
+    fn label(id: &str, name: &str, user: bool) -> Label {
+        Label {
+            id: id.into(),
+            name: name.into(),
+            user,
+            color: Some("#ffad46".into()),
         }
     }
 
@@ -1498,7 +1643,7 @@ mod tests {
                 fax.rows()
                     .iter()
                     .map(|row| match row {
-                        Row::Header(group, count) => format!("{} {count}", group.title()),
+                        Row::Header(group, count) => format!("{} {count}", fax.group_title(*group)),
                         Row::Thread(index) => fax.threads[*index].id.clone(),
                     })
                     .collect()
@@ -1514,8 +1659,8 @@ mod tests {
                     "new"
                 ]
             );
-            assert_eq!(fax.read(cx).count(View::Category(Category::Newsletter)), 1);
-            assert_eq!(fax.read(cx).count(View::Category(Category::Update)), 0);
+            assert_eq!(fax.read(cx).count(&View::Category(Category::Newsletter)), 1);
+            assert_eq!(fax.read(cx).count(&View::Category(Category::Update)), 0);
 
             // j and k walk the visible order, across the sections.
             window.press("j", cx);
@@ -1546,6 +1691,32 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(order(fax.read(cx)), ["Everything else 1", "news"]);
+
+            // A Gmail label of the user shows its threads as one group,
+            // and its pill shows on a thread that carries the label.
+            fax.update(cx, |fax, cx| {
+                fax.set_labels(vec![
+                    label("INBOX", "INBOX", false),
+                    label("L1", "To Do", true),
+                    label("L0", "Fax/Newsletter", true),
+                    label("L2", "Accounts", true),
+                ]);
+                fax.threads[0].messages[0].label_ids.push("L1".into());
+                fax.view = View::Label("L1".into());
+                fax.loaded = "L1".into();
+                fax.selected = Some("news".into());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let fax = fax.read(cx);
+            let names: Vec<&str> = fax.user_labels.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(names, ["Accounts", "To Do"]);
+            assert_eq!(
+                fax.labels.get("Fax/Newsletter").map(String::as_str),
+                Some("L0")
+            );
+            assert_eq!(order(fax), ["To Do 3", "news", "todo", "new"]);
+            assert_eq!(fax.count(&View::Inbox), 0);
         })
         .unwrap();
     }
