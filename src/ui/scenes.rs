@@ -74,6 +74,17 @@ pub const SCENES: &[Scene] = &[
         ],
     },
     Scene {
+        name: "compose-link",
+        steps: &[
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Body("Budget for the Halden project"),
+            Press("cmd-k"),
+            Type("https://example.com/halden"),
+        ],
+    },
+    Scene {
         name: "compose-suggestions",
         steps: &[Press("c"), Type("an")],
     },
