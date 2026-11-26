@@ -1,0 +1,321 @@
+//! Scenes: named UI states for screenshots. `fax-mail --demo <scene>` starts
+//! the app with the fixture data of `demo.rs` and plays the steps of the
+//! scene through the real key handling. With `--screenshot <file>`, it then
+//! captures its own window and exits.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::Result;
+use gpui_kit::*;
+
+use super::Fax;
+use crate::demo;
+use crate::gmail::Gmail;
+
+pub enum Step {
+    /// Open the thread with this id, as a click on the row does.
+    Open(&'static str),
+    /// Press a key, such as `c` or `cmd-shift-c`.
+    Press(&'static str),
+    /// Type the text into the focused field, one key per character.
+    Type(&'static str),
+    /// Put Markdown into the body of the open composer.
+    Body(&'static str),
+}
+
+pub struct Scene {
+    pub name: &'static str,
+    pub steps: &'static [Step],
+}
+
+use Step::*;
+
+const BODY: &str = "## Agenda\n\n\
+Thanks for the call. Here is the plan for **Monday**, with one *open* point.\n\n\
+- Scope and `milestones`\n\
+- Budget for the [Halden project](https://example.com/halden)\n\n\
+1. Kickoff at 10:00\n\
+2. Workshop after lunch\n\n\
+> Legal wants a fixed start date.\n\n\
+```\nstart: 2027-01-12\n```\n";
+
+pub const SCENES: &[Scene] = &[
+    Scene {
+        name: "inbox",
+        steps: &[],
+    },
+    Scene {
+        name: "thread",
+        steps: &[Open("weekly")],
+    },
+    Scene {
+        name: "thread-text",
+        steps: &[Open("contract")],
+    },
+    Scene {
+        name: "compose-empty",
+        steps: &[Press("c")],
+    },
+    Scene {
+        name: "compose-filled",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com, Theo Brandt <theo.brandt@example.com>,"),
+            Press("cmd-shift-c"),
+            Type("priya.nair@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff: agenda and open points"),
+            Press("tab"),
+            Body(BODY),
+        ],
+    },
+    Scene {
+        name: "compose-suggestions",
+        steps: &[Press("c"), Type("an")],
+    },
+    Scene {
+        name: "compose-discard",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Quick question"),
+            Press("escape"),
+        ],
+    },
+    Scene {
+        name: "reply",
+        steps: &[
+            Open("contract"),
+            Press("r"),
+            Type("Yes, 12 January works for us. I will send the team plan by Wednesday."),
+        ],
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static Scene> {
+    SCENES.iter().find(|scene| scene.name == name)
+}
+
+/// Time for a frame between two steps. Focus changes need a frame before
+/// the next keys reach the new field.
+const STEP_PAUSE: Duration = Duration::from_millis(150);
+/// Time for the web view to load the mail and for the last frame to draw.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+impl Fax {
+    /// The app with the fixture data. It makes no network calls and reads
+    /// no credentials. A Gmail call fails with a status message.
+    pub fn demo(
+        scene: &'static Scene,
+        screenshot: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut fax = Fax::new(Err("Demo mode".into()), None, window, cx);
+        let fixture = demo::fixture();
+        fax.gmail = Some(Arc::new(Gmail::offline()));
+        fax.me = demo::ME.into();
+        fax.set_labels(fixture.labels);
+        fax.threads = fixture.threads;
+        fax.triage = fixture.triage;
+        fax.contacts = Rc::new(fixture.contacts.into());
+        fax.signature = Some(demo::SIGNATURE.into());
+        fax.status = "Demo data".into();
+
+        let progress = Arc::new(AtomicUsize::new(0));
+        if screenshot.is_some() {
+            watchdog(scene, progress.clone());
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            for step in scene.steps {
+                cx.background_executor().timer(STEP_PAUSE).await;
+                progress.fetch_add(1, Ordering::Relaxed);
+                // Outside of a `Fax` update: a key event can update `Fax`.
+                cx.update(|window, cx| play(&this, step, window, cx))??;
+            }
+            let Some(path) = screenshot else {
+                return anyhow::Ok(());
+            };
+            cx.background_executor().timer(SETTLE).await;
+            progress.fetch_add(1, Ordering::Relaxed);
+            match this.update_in(cx, |_, window, _| capture(window, &path))? {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    eprintln!("screenshot {}: {error}", path.display());
+                    std::process::exit(1)
+                }
+            }
+        })
+        .detach();
+        fax
+    }
+}
+
+/// Exit with an error when the scene does not finish in time. It runs on
+/// its own thread, so it also works when the main thread hangs.
+fn watchdog(scene: &'static Scene, progress: Arc<AtomicUsize>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        let done = progress.load(Ordering::Relaxed);
+        let phase = match done.checked_sub(1) {
+            None => "the start".to_string(),
+            Some(step) if step < scene.steps.len() => format!("step {}", step + 1),
+            Some(_) => "the capture".to_string(),
+        };
+        eprintln!("scene {} hung at {phase}", scene.name);
+        std::process::exit(1);
+    });
+}
+
+fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) -> Result<()> {
+    match step {
+        Open(id) => this.update(cx, |fax, cx| fax.select(id, window, cx))?,
+        Press(key) => {
+            let keystroke = Keystroke::parse(key).expect("a scene key is valid");
+            window.dispatch_keystroke(keystroke, cx);
+        }
+        Type(text) => {
+            for character in text.chars() {
+                let text = character.to_string();
+                let mut keystroke = Keystroke::parse_with_os(&text, cx.platform_info().os)
+                    .expect("a character is a valid keystroke");
+                keystroke.key_char = Some(text);
+                window.dispatch_keystroke(keystroke, cx);
+            }
+        }
+        Body(markdown) => {
+            let composer = this.read_with(cx, |fax, _| {
+                fax.compose.as_ref().map(|compose| compose.view.clone())
+            })?;
+            let composer = composer.expect("the composer is open");
+            composer.update(cx, |composer, cx| composer.set_body(markdown, cx));
+        }
+    }
+    Ok(())
+}
+
+/// Write the window, as the window server shows it, to a PNG file. macOS
+/// lets a process capture its own windows without the Screen Recording
+/// permission. The image includes the web view and the traffic lights.
+fn capture(window: &Window, path: &Path) -> Result<()> {
+    use std::ffi::c_void;
+
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[repr(C)]
+    struct CGRect([f64; 4]);
+    /// `kCGWindowListOptionIncludingWindow`.
+    const ONE_WINDOW: u32 = 1 << 3;
+    /// `kCGWindowImageBoundsIgnoreFraming`: no shadow.
+    const NO_SHADOW: u32 = 1 << 0;
+    /// `NSBitmapImageFileTypePNG`.
+    const PNG: usize = 4;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        // Deprecated since macOS 14, but it still works for the own window.
+        fn CGWindowListCreateImage(
+            bounds: CGRect,
+            list: u32,
+            window: u32,
+            image: u32,
+        ) -> *mut c_void;
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
+        anyhow::bail!("not an AppKit window");
+    };
+    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: AppKit and Core Graphics calls on the live view of this
+    // window, on the main thread. Null results are checked.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        let number: isize = msg_send![ns_window, windowNumber];
+        // `CGRectNull`: the bounds of the window.
+        let null = CGRect([f64::INFINITY, f64::INFINITY, 0., 0.]);
+        let image = CGWindowListCreateImage(null, ONE_WINDOW, number as u32, NO_SHADOW);
+        anyhow::ensure!(!image.is_null(), "macOS gave no image of window {number}");
+        let rep: *mut AnyObject = msg_send![class!(NSBitmapImageRep), alloc];
+        let rep: *mut AnyObject = msg_send![rep, initWithCGImage: image];
+        CGImageRelease(image);
+        let properties: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+        let data: *mut AnyObject =
+            msg_send![rep, representationUsingType: PNG, properties: properties];
+        anyhow::ensure!(!data.is_null(), "the image has no PNG form");
+        let length: usize = msg_send![data, length];
+        let bytes: *const u8 = msg_send![data, bytes];
+        std::fs::write(path, std::slice::from_raw_parts(bytes, length))?;
+        let _: () = msg_send![rep, release];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: see the tests of `ui.rs`.
+    use std::time::Duration;
+
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
+    };
+
+    use super::SCENES;
+    use crate::ui::Fax;
+    use crate::{compose, theme};
+
+    const IDS: [&str; 5] = [
+        "compose-send",
+        "compose-show-cc",
+        "compose-suggestion-list",
+        "compose-discard",
+        "compose-remove-signature",
+    ];
+
+    #[gpui_kit::test]
+    fn plays_each_scene(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            compose::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+        });
+        for scene in SCENES {
+            let (window, fax) = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Fax::demo(scene, None, window, cx))
+                })
+                .unwrap()
+            });
+            for _ in 0..40 {
+                cx.executor().advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, _| window.refresh())
+                    .ok();
+            }
+            let shown: Vec<&str> = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    IDS.into_iter()
+                        .filter(|id| window.try_find(SharedString::from(*id)).is_some())
+                        .collect()
+                })
+                .unwrap();
+            let (selected, reply) = cx.read(|cx| {
+                let fax = fax.read(cx);
+                (fax.selected.clone(), fax.reply.read(cx).value().len())
+            });
+            eprintln!(
+                "{}: selected {selected:?}, reply {reply}, shown {shown:?}",
+                scene.name
+            );
+        }
+    }
+}

@@ -306,19 +306,30 @@ impl Draft<'_> {
 }
 
 pub struct Gmail {
-    auth: Auth,
+    /// `None` in demo mode: each request fails and nothing goes to the network.
+    auth: Option<Auth>,
 }
 
 impl Gmail {
     pub fn new(auth: Auth) -> Self {
-        Self { auth }
+        Self { auth: Some(auth) }
+    }
+
+    pub fn offline() -> Self {
+        Self { auth: None }
+    }
+
+    fn access_token(&self) -> Result<String> {
+        self.auth
+            .as_ref()
+            .context("Demo mode has no network")?
+            .access_token()
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        let mut request = net::agent().get(format!("{API}{path}")).header(
-            "Authorization",
-            format!("Bearer {}", self.auth.access_token()?),
-        );
+        let mut request = net::agent()
+            .get(format!("{API}{path}"))
+            .header("Authorization", format!("Bearer {}", self.access_token()?));
         for (key, value) in query {
             request = request.query(key, value);
         }
@@ -326,10 +337,9 @@ impl Gmail {
     }
 
     fn post<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
-        let request = net::agent().post(format!("{API}{path}")).header(
-            "Authorization",
-            format!("Bearer {}", self.auth.access_token()?),
-        );
+        let request = net::agent()
+            .post(format!("{API}{path}"))
+            .header("Authorization", format!("Bearer {}", self.access_token()?));
         net::json(request.send_json(body))
     }
 

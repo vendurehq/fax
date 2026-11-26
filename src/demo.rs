@@ -1,0 +1,348 @@
+//! Fixture data for demo mode and the screenshot scenes. All names,
+//! addresses and texts are invented. Times are relative to today, so the
+//! list shows the same text all day.
+
+use std::collections::HashMap;
+
+use chrono::{Duration, Local, TimeZone};
+
+use crate::contacts::Contacts;
+use crate::gmail::{Label, Message, Thread};
+use crate::jev::{Category, Triage};
+
+pub const ME: &str = "alex.morgan@example.com";
+
+pub const SIGNATURE: &str = "<div><b>Alex Morgan</b><br>Product lead, Fernhill Studio<br>\
+<a href=\"https://example.com\">example.com</a> · +1 555 0100</div>";
+
+pub struct Fixture {
+    pub threads: Vec<Thread>,
+    pub triage: HashMap<String, Triage>,
+    /// The Gmail labels, with the `Fax/*` labels and the user's own labels.
+    pub labels: Vec<Label>,
+    pub contacts: Contacts,
+}
+
+/// Milliseconds for `days` before today, at `hour:minute` local time.
+fn at(days: i64, hour: u32, minute: u32) -> i64 {
+    let day = Local::now().date_naive() - Duration::days(days);
+    let time = day.and_hms_opt(hour, minute, 0).expect("a valid time");
+    Local
+        .from_local_datetime(&time)
+        .earliest()
+        .expect("a local time")
+        .timestamp_millis()
+}
+
+struct Mail {
+    from: (&'static str, &'static str),
+    to: &'static str,
+    subject: &'static str,
+    date: i64,
+    body: &'static str,
+    html: Option<&'static str>,
+    unread: bool,
+}
+
+fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
+    let messages = mails
+        .into_iter()
+        .enumerate()
+        .map(|(index, mail)| Message {
+            id: format!("{id}-{index}"),
+            from_name: mail.from.0.into(),
+            from_email: mail.from.1.into(),
+            to: mail.to.into(),
+            subject: mail.subject.into(),
+            date: mail.date,
+            snippet: mail.body.lines().next().unwrap_or_default().into(),
+            body: mail.body.into(),
+            html: mail.html.map(str::to_string),
+            unread: mail.unread,
+            label_ids: ["INBOX"]
+                .iter()
+                .chain(labels)
+                .map(|l| l.to_string())
+                .collect(),
+            rfc_id: format!("<{id}-{index}@example.com>"),
+            references: String::new(),
+            reply_to: String::new(),
+        })
+        .collect();
+    Thread {
+        id: id.into(),
+        messages,
+    }
+}
+
+fn mail(
+    from: (&'static str, &'static str),
+    subject: &'static str,
+    date: i64,
+    body: &'static str,
+) -> Mail {
+    Mail {
+        from,
+        to: ME,
+        subject,
+        date,
+        body,
+        html: None,
+        unread: false,
+    }
+}
+
+const MAYA: (&str, &str) = ("Maya Okafor", "maya.okafor@example.com");
+const ALEX: (&str, &str) = ("Alex Morgan", ME);
+
+const NEWSLETTER: &str = r#"<table width="100%" cellpadding="0" cellspacing="0" style="font-family:Georgia,serif;color:#1d1d1f">
+<tr><td style="padding:24px 0;border-bottom:3px solid #1d1d1f">
+<div style="font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#6e6e73">The Weekly Byte · Issue 142</div>
+<h1 style="margin:8px 0 0;font-size:30px">Rust on the desktop</h1>
+</td></tr>
+<tr><td style="padding:20px 0;font-size:16px;line-height:1.6">
+<p>Hello reader,</p>
+<p>This week we look at three native apps that moved from Electron to Rust, and what the teams learned about memory, start time and font rendering.</p>
+<h2 style="font-size:20px;margin:24px 0 8px">In this issue</h2>
+<ul>
+<li><b>Cold start in 80 ms</b>: how a notes app cut its launch time.</li>
+<li><b>GPU text</b>: why glyph atlases still matter.</li>
+<li><b>Packaging</b>: signing and notarizing without tears.</li>
+</ul>
+<p style="margin:28px 0"><a href="https://example.com/issue-142" style="background:#0071e3;color:#ffffff;padding:12px 20px;border-radius:6px;text-decoration:none;font-family:Helvetica,Arial,sans-serif">Read the full issue</a></p>
+<blockquote style="margin:0;padding:12px 16px;border-left:4px solid #d2d2d7;color:#424245">"The fastest code is the code that never loads a browser engine." — a reader</blockquote>
+</td></tr>
+<tr><td style="padding:16px 0;border-top:1px solid #d2d2d7;font-size:12px;color:#86868b">You get this mail because you subscribed at example.com. <a href="https://example.com/unsubscribe" style="color:#86868b">Unsubscribe</a></td></tr>
+</table>"#;
+
+const SALE: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;text-align:center;background:#f4efe6;padding:32px">
+<div style="font-size:13px;color:#7a5c3e;letter-spacing:1px">NORTHWIND OUTFITTERS</div>
+<h1 style="font-size:36px;color:#2f2418;margin:12px 0">Winter sale: 30% off</h1>
+<p style="color:#5a4632">Jackets, boots and wool layers. Until Sunday.</p>
+<a href="https://example.com/sale" style="display:inline-block;margin-top:12px;background:#2f2418;color:#fff;padding:10px 24px;border-radius:999px;text-decoration:none">Shop the sale</a>
+</div>"#;
+
+pub fn fixture() -> Fixture {
+    let mut threads = vec![
+        thread(
+            "contract",
+            &["L-clients"],
+            vec![
+                mail(
+                    MAYA,
+                    "Contract review before Friday",
+                    at(2, 16, 5),
+                    "Hi Alex,\n\nThe draft contract for the Halden project is attached in the shared folder. \
+Can you read sections 4 and 7 before Friday? Section 7 has the new payment terms.\n\nThanks,\nMaya",
+                ),
+                Mail {
+                    to: "maya.okafor@example.com",
+                    ..mail(
+                        ALEX,
+                        "Re: Contract review before Friday",
+                        at(1, 9, 12),
+                        "Hi Maya,\n\nI read section 4. It looks fine. Section 7 says 60 days. We agreed on 30. \
+Can you check with legal?\n\nAlex",
+                    )
+                },
+                Mail {
+                    unread: true,
+                    ..mail(
+                        MAYA,
+                        "Re: Contract review before Friday",
+                        at(0, 8, 47),
+                        "Good catch. Legal changed it to 30 days. The new draft is in the folder.\n\n\
+One open point: they want a fixed start date. Is 12 January possible for your team?\n\n\
+Maya\n\n> Section 7 says 60 days. We agreed on 30.",
+                    )
+                },
+            ],
+        ),
+        thread(
+            "roadmap",
+            &[],
+            vec![Mail {
+                unread: true,
+                ..mail(
+                    ("Theo Brandt", "theo.brandt@example.com"),
+                    "Q4 roadmap: need your sign-off",
+                    at(0, 10, 2),
+                    "Alex, the roadmap deck is final. Can you sign off today so that I can send it to the board?",
+                )
+            }],
+        ),
+        thread(
+            "standup",
+            &[],
+            vec![mail(
+                ("Priya Nair", "priya.nair@example.com"),
+                "Can you lead the standup on Monday?",
+                at(0, 7, 30),
+                "I am at the dentist on Monday morning. Could you lead the standup? The notes are in the usual doc.",
+            )],
+        ),
+        thread(
+            "invoice",
+            &["L-clients"],
+            vec![mail(
+                ("Lena Fischer", "lena.fischer@example.com"),
+                "Invoice 2318: two items are wrong",
+                at(1, 15, 40),
+                "Hello Alex,\n\nInvoice 2318 lists the workshop twice. Please send a corrected invoice.\n\nLena",
+            )],
+        ),
+        thread(
+            "weekly",
+            &["L-reading"],
+            vec![Mail {
+                unread: true,
+                html: Some(NEWSLETTER),
+                ..mail(
+                    ("The Weekly Byte", "news@example.com"),
+                    "Issue 142: Rust on the desktop",
+                    at(0, 6, 0),
+                    "This week we look at three native apps that moved from Electron to Rust.",
+                )
+            }],
+        ),
+        thread(
+            "sale",
+            &[],
+            vec![Mail {
+                html: Some(SALE),
+                ..mail(
+                    ("Northwind Outfitters", "hello@example.com"),
+                    "Winter sale: 30% off jackets",
+                    at(1, 11, 0),
+                    "Jackets, boots and wool layers. Until Sunday.",
+                )
+            }],
+        ),
+        thread(
+            "receipt",
+            &["L-receipts"],
+            vec![mail(
+                ("Cobalt Coffee", "receipts@example.com"),
+                "Your receipt from Cobalt Coffee",
+                at(0, 8, 15),
+                "Flat white, oat milk: 4.20\nAlmond croissant: 3.10\nTotal: 7.30",
+            )],
+        ),
+        thread(
+            "deploy",
+            &[],
+            vec![Mail {
+                unread: true,
+                ..mail(
+                    ("Build bot", "builds@example.com"),
+                    "Deploy to staging succeeded",
+                    at(0, 9, 58),
+                    "Build 4812 of fernhill/web is live on staging.",
+                )
+            }],
+        ),
+        thread(
+            "club",
+            &[],
+            vec![mail(
+                ("Halden Climbing Club", "club@example.com"),
+                "Sam mentioned you in a comment",
+                at(3, 19, 22),
+                "Sam: \"Alex, are you in for the bouldering trip in March?\"",
+            )],
+        ),
+        thread(
+            "review",
+            &[],
+            vec![mail(
+                ("Calendar", "calendar@example.com"),
+                "Invitation: Design review, Thursday 14:00",
+                at(1, 13, 0),
+                "Design review of the onboarding flow. Room 3B or the video link.",
+            )],
+        ),
+        thread(
+            "storage",
+            &[],
+            vec![mail(
+                ("Cloudbox", "billing@example.com"),
+                "Your storage plan renews on 1 December",
+                at(4, 10, 30),
+                "Your 2 TB plan renews on 1 December. You do not have to do anything.",
+            )],
+        ),
+        thread(
+            "flight",
+            &["L-travel"],
+            vec![mail(
+                ("Skyline Air", "trips@example.com"),
+                "Check-in is open for your flight to Lisbon",
+                at(5, 18, 45),
+                "Flight SK 214, seat 14C. Check in now to choose a seat.",
+            )],
+        ),
+    ];
+    // Gmail lists the newest thread first.
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().date));
+
+    let triage = [
+        ("contract", 0.96, Category::Update),
+        ("roadmap", 0.91, Category::Update),
+        ("standup", 0.74, Category::Update),
+        ("invoice", 0.82, Category::Receipt),
+        ("weekly", 0.03, Category::Newsletter),
+        ("sale", 0.01, Category::Promotion),
+        ("receipt", 0.05, Category::Receipt),
+        ("deploy", 0.12, Category::Notification),
+        ("club", 0.2, Category::Social),
+        ("review", 0.3, Category::Calendar),
+        ("storage", 0.08, Category::Update),
+        ("flight", 0.35, Category::Notification),
+    ]
+    .into_iter()
+    .map(|(id, action, category)| (id.to_string(), Triage { action, category }))
+    .collect();
+
+    let label = |id: &str, name: &str, color: Option<&str>| Label {
+        id: id.into(),
+        name: name.into(),
+        user: true,
+        color: color.map(str::to_string),
+    };
+    let mut labels: Vec<Label> = Category::ALL
+        .iter()
+        .map(|category| {
+            label(
+                &format!("L-fax-{}", category.name()),
+                &category.label(),
+                None,
+            )
+        })
+        .collect();
+    labels.extend([
+        label("L-clients", "Clients", Some("#16a766")),
+        label("L-reading", "Reading list", Some("#4a86e8")),
+        label("L-receipts", "Receipts 2026", Some("#ffad46")),
+        label("L-travel", "Travel", Some("#e07798")),
+    ]);
+
+    let headers = [
+        "Maya Okafor <maya.okafor@example.com>",
+        "Maya Okafor <maya.okafor@example.com>, Theo Brandt <theo.brandt@example.com>",
+        "Theo Brandt <theo.brandt@example.com>",
+        "Priya Nair <priya.nair@example.com>",
+        "Lena Fischer <lena.fischer@example.com>",
+        "Marco Anand <marco.anand@example.com>",
+        "Anna Lindqvist <anna.lindqvist@example.com>",
+        "Andrés Molina <andres.molina@example.com>",
+        "team@example.com",
+    ];
+    let contacts = Contacts::from_headers(headers.map(str::to_string), ME);
+
+    Fixture {
+        threads,
+        triage,
+        labels,
+        contacts,
+    }
+}

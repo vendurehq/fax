@@ -22,6 +22,8 @@ use crate::oauth::{self, Auth};
 use crate::store::TriageCache;
 use crate::theme::{self, Palette, palette};
 
+pub mod scenes;
+
 const SIDEBAR_WIDTH: Pixels = px(244.);
 const LIST_WIDTH: Pixels = px(400.);
 const HEADER_HEIGHT: Pixels = px(44.);
@@ -250,7 +252,10 @@ impl Fax {
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
-        oauth::sign_out();
+        // Demo mode has no configuration and must not touch the keychain.
+        if self.config.is_ok() {
+            oauth::sign_out();
+        }
         self.gmail = None;
         self.me.clear();
         self.user_labels.clear();

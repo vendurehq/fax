@@ -1,6 +1,7 @@
 mod compose;
 mod config;
 mod contacts;
+mod demo;
 mod gmail;
 mod jev;
 mod mail_html;
@@ -11,15 +12,66 @@ mod store;
 mod theme;
 mod ui;
 
+use std::path::PathBuf;
+
 use gpui_kit::*;
 
+use ui::scenes::{self, Scene};
+
+/// `--demo <scene> [--light] [--screenshot <file>]` starts the app with
+/// fixture data instead of the Gmail account. `--scenes` lists the scenes.
+/// See `AGENTS.md`.
+struct Demo {
+    scene: &'static Scene,
+    light: bool,
+    screenshot: Option<PathBuf>,
+}
+
+fn demo_args() -> Option<Demo> {
+    let mut args = std::env::args().skip(1);
+    let mut demo = None;
+    let (mut light, mut screenshot) = (false, None);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--demo" => demo = args.next(),
+            "--light" => light = true,
+            "--screenshot" => screenshot = args.next().map(PathBuf::from),
+            "--scenes" => {
+                scenes::SCENES
+                    .iter()
+                    .for_each(|scene| println!("{}", scene.name));
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
+    let name = demo?;
+    let Some(scene) = scenes::find(&name) else {
+        eprintln!("No scene {name:?}. `--scenes` lists them.");
+        std::process::exit(2);
+    };
+    Some(Demo {
+        scene,
+        light,
+        screenshot,
+    })
+}
+
 fn main() {
+    let demo = demo_args();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             compose::init(cx);
             theme::load_fonts(cx);
+            if let Some(demo) = &demo {
+                cx.set_window_appearance(Some(if demo.light {
+                    WindowAppearance::Light
+                } else {
+                    WindowAppearance::Dark
+                }));
+            }
             theme::apply(cx.window_appearance(), cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -33,15 +85,22 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            let config = config::load();
-            let refresh_token = config
-                .as_ref()
-                .ok()
-                .and_then(|_| oauth::stored_refresh_token());
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::Fax::new(config, refresh_token, window, cx))
-            })
-            .expect("the window opens");
+            if let Some(demo) = demo {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| ui::Fax::demo(demo.scene, demo.screenshot, window, cx))
+                })
+                .expect("the window opens");
+            } else {
+                let config = config::load();
+                let refresh_token = config
+                    .as_ref()
+                    .ok()
+                    .and_then(|_| oauth::stored_refresh_token());
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| ui::Fax::new(config, refresh_token, window, cx))
+                })
+                .expect("the window opens");
+            }
             cx.activate(true);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
         });

@@ -390,6 +390,15 @@ impl Composer {
         cx.notify();
     }
 
+    /// Replace the body with Markdown. The demo scenes use it.
+    pub fn set_body(&mut self, markdown: &str, cx: &mut Context<Self>) {
+        self.body.update(cx, |body, cx| {
+            body.set_source(markdown, cx)
+                .expect("the scene body is valid Markdown")
+        });
+        cx.notify();
+    }
+
     fn has_content(&self, cx: &App) -> bool {
         self.fields
             .iter()
