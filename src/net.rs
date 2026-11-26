@@ -43,13 +43,22 @@ pub fn reply(response: Result<Response<Body>, ureq::Error>) -> Result<Reply> {
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse().ok())
-        .map(Duration::from_secs);
+        .and_then(|value| parse_retry_after(value, chrono::Utc::now()));
     Ok(Reply {
         status: response.status().as_u16(),
         retry_after,
         body: response.body_mut().read_to_string().unwrap_or_default(),
     })
+}
+
+/// `Retry-After` is a number of seconds, or an HTTP date.
+fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    (date.to_utc() - now).to_std().ok()
 }
 
 /// Total tries for one request, the first one included.
@@ -538,5 +547,25 @@ mod tests {
         assert_eq!(text(" Bad Gateway \n"), "HTTP 502: Bad Gateway");
         assert_eq!(text(""), "HTTP 502");
         assert_eq!(text(&"x".repeat(500)).len(), "HTTP 502: ".len() + 200);
+    }
+
+    #[test]
+    fn reads_retry_after_as_seconds_or_as_a_date() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        let seconds = |n| Some(Duration::from_secs(n));
+        assert_eq!(parse_retry_after("120", now), seconds(120));
+        assert_eq!(parse_retry_after(" 7 ", now), seconds(7));
+        assert_eq!(
+            parse_retry_after("Thu, 26 Nov 2026 10:02:00 GMT", now),
+            seconds(120)
+        );
+        // A date in the past, and text that is neither, mean no wait.
+        assert_eq!(
+            parse_retry_after("Thu, 26 Nov 2026 09:00:00 GMT", now),
+            None
+        );
+        assert_eq!(parse_retry_after("soon", now), None);
     }
 }

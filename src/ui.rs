@@ -90,6 +90,10 @@ struct Compose {
     _events: Subscription,
 }
 
+/// The answer of a sync: the own address on the first sync, the labels, the listed
+/// threads, and the data of those that changed.
+type Synced = (Option<String>, Vec<Label>, Vec<ThreadRef>, Vec<Fetched>);
+
 struct ThreadMeta {
     /// The history id that Gmail listed with the thread data. A new one means
     /// the thread changed. It is empty after a label change, so that the next
@@ -118,6 +122,8 @@ pub struct Fax {
     /// Counts each time that `threads` is replaced as a whole. A fetch that began
     /// in an earlier epoch can hold older data, so its result is dropped.
     epoch: u64,
+    /// Threads whose bodies a fetch is loading. Each thread has one fetch at a time.
+    loading: HashSet<String>,
     triage: HashMap<String, Triage>,
     cache: TriageCache,
     /// Threads that wait for Jev.
@@ -178,6 +184,7 @@ impl Fax {
             threads: Vec::new(),
             meta: HashMap::new(),
             epoch: 0,
+            loading: HashSet::new(),
             triage: HashMap::new(),
             // `connect` loads it, so that demo mode does not read it.
             cache: TriageCache::default(),
@@ -347,6 +354,7 @@ impl Fax {
         // A thread that Gmail lists with the same history id keeps its data. The open
         // thread loads again with its bodies when it has none.
         let selected = self.selected.clone();
+        let epoch = self.epoch;
         let have: HashMap<String, String> = self
             .meta
             .iter()
@@ -372,40 +380,51 @@ impl Fax {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.syncing = false;
-                // The user signed out while the request ran. Its answer belongs to the
-                // old account. A new session, if there is one, syncs now.
-                if !this
-                    .gmail
-                    .as_ref()
-                    .is_some_and(|g| Arc::ptr_eq(g, &session))
-                {
-                    return this.sync(cx);
-                }
-                match result {
-                    Ok((me, labels, listed, fetched)) => {
-                        if let Some(me) = me {
-                            this.load_contacts(me.clone(), cx);
-                            this.me = me;
-                        }
-                        this.set_labels(labels);
-                        // The user changed the view while the request ran.
-                        if this.view.source() != source {
-                            return this.sync(cx);
-                        }
-                        this.loaded = source;
-                        this.set_listed(listed, fetched, cx);
-                    }
-                    Err(error) if error.to_string().contains("Sign in again") => {
-                        this.sign_out(cx);
-                        this.set_status(error.to_string(), cx);
-                    }
-                    Err(error) => this.set_status(error.to_string(), cx),
-                }
+                this.synced(&session, epoch, source, result, cx)
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Take the answer of a sync. `epoch` is the one in which it began, when it took its
+    /// snapshot of the threads.
+    fn synced(
+        &mut self,
+        session: &Arc<Gmail>,
+        epoch: u64,
+        source: String,
+        result: Result<Synced>,
+        cx: &mut Context<Self>,
+    ) {
+        self.syncing = false;
+        // The user signed out while the request ran. Its answer belongs to the
+        // old account. A new session, if there is one, syncs now.
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return self.sync(cx);
+        }
+        match result {
+            Ok((me, labels, listed, fetched)) => {
+                if let Some(me) = me {
+                    self.load_contacts(me.clone(), cx);
+                    self.me = me;
+                }
+                self.set_labels(labels);
+                // The user changed the view while the request ran. The view can be the
+                // same again, but the threads are gone, and the request left out the
+                // threads that it saw as unchanged.
+                if self.view.source() != source || self.epoch != epoch {
+                    return self.sync(cx);
+                }
+                self.loaded = source;
+                self.set_listed(listed, fetched, cx);
+            }
+            Err(error) if error.to_string().contains("Sign in again") => {
+                self.sign_out(cx);
+                self.set_status(error.to_string(), cx);
+            }
+            Err(error) => self.set_status(error.to_string(), cx),
+        }
     }
 
     /// Take the answer of a sync: the listed threads, and the data of those that
@@ -416,6 +435,15 @@ impl Fax {
         fetched: Vec<Fetched>,
         cx: &mut Context<Self>,
     ) {
+        // A thread that the sync saw as unchanged needs the data that the app had when it
+        // began. If the app has lost it, the sync starts again and loads the thread.
+        let lacking = gmail::lacking(&listed, &self.threads, &fetched);
+        if !lacking.is_empty() {
+            for thread in lacking {
+                self.meta.remove(&thread.id);
+            }
+            return self.sync(cx);
+        }
         let mut old_meta = std::mem::take(&mut self.meta);
         let bodies: HashMap<&str, bool> = fetched
             .iter()
@@ -705,33 +733,50 @@ impl Fax {
         self.meta.get(id).is_some_and(|meta| !meta.bodies)
     }
 
-    /// Fetch the bodies of a thread. The header shows meanwhile.
-    fn load_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Fetch the bodies of a thread. The header shows meanwhile. A thread has one fetch
+    /// at a time, so an older answer cannot arrive after a newer one. The result says if
+    /// this call began a fetch.
+    fn load_thread(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(gmail) = self.gmail.clone() else {
-            return;
+            return false;
         };
+        if !self.loading.insert(id.to_string()) {
+            return false;
+        }
         let id = id.to_string();
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
+            let job = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { gmail.thread(&id, true) })
+                .spawn(async move { gmail.thread(&job, true) })
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(Some(fetched)) => this.thread_loaded(fetched, epoch, cx),
-                Ok(None) => {}
-                Err(error) => this.set_status(format!("Not loaded: {error}"), cx),
+                Ok(None) => {
+                    this.loading.remove(&id);
+                }
+                Err(error) => {
+                    this.loading.remove(&id);
+                    this.set_status(format!("Not loaded: {error}"), cx);
+                }
             })
             .ok();
         })
         .detach();
+        true
     }
 
     /// Take the bodies of a thread. `epoch` is the one in which the fetch began. A sync
     /// that finished since then can have newer messages and labels. It reloads the thread
     /// when the thread still has no bodies.
     fn thread_loaded(&mut self, fetched: Fetched, epoch: u64, cx: &mut Context<Self>) {
+        self.loading.remove(&fetched.thread.id);
         if epoch != self.epoch {
+            let id = fetched.thread.id;
+            if self.selected.as_deref() == Some(&id) && self.partial(&id) {
+                self.load_thread(&id, cx);
+            }
             return;
         }
         let Fetched {
@@ -2319,5 +2364,83 @@ mod tests {
             super::not_sent(&refused),
             "Not sent: HTTP 403 insufficientPermissions: Insufficient Permission"
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_that_began_before_a_view_change_is_not_merged(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            fax.set_listed(vec![listed("a", "1")], vec![fetched("a", "1", true)], cx);
+            // A sync begins. It sees "a" as unchanged, so it fetches nothing.
+            fax.syncing = true;
+            let began = fax.epoch;
+            // The user opens a label and goes back. The label did not load, so the inbox
+            // is still the loaded list, and its threads are gone.
+            fax.set_view(View::Label("L1".into()), cx);
+            fax.set_view(View::Inbox, cx);
+            assert!(fax.threads.is_empty());
+            let answer = (None, Vec::new(), vec![listed("a", "1")], Vec::new());
+            fax.synced(&session, began, "INBOX".into(), Ok(answer), cx);
+            // The answer left out "a", so it is not merged. Another sync loads the inbox.
+            assert!(fax.syncing, "a new sync began");
+            assert_eq!(fax.status, "Syncing…");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_listed_thread_without_data_is_loaded_and_not_dropped(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            fax.gmail = Some(Arc::new(Gmail::offline()));
+            fax.set_listed(vec![listed("b", "1")], vec![fetched("b", "1", true)], cx);
+            fax.syncing = false;
+            // Gmail lists "a" too, and the sync did not fetch it.
+            fax.set_listed(vec![listed("a", "1"), listed("b", "1")], Vec::new(), cx);
+            assert!(fax.syncing, "a new sync loads the thread");
+            // The threads and what the app knows of them stay as they were.
+            assert_eq!(fax.threads.len(), 1);
+            assert!(fax.meta.contains_key("b") && !fax.meta.contains_key("a"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_thread_has_one_body_fetch_at_a_time(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            fax.gmail = Some(Arc::new(Gmail::offline()));
+            fax.set_listed(
+                vec![listed("a", "1"), listed("b", "1")],
+                vec![fetched("a", "1", false), fetched("b", "1", false)],
+                cx,
+            );
+            // Open "a", select "b", open "a" again before the first fetch is over.
+            assert!(fax.load_thread("a", cx));
+            assert!(fax.load_thread("b", cx));
+            assert!(!fax.load_thread("a", cx), "the second fetch does not begin");
+            // The answer ends the fetch.
+            fax.thread_loaded(fetched("a", "1", true), fax.epoch, cx);
+            assert!(!fax.partial("a"));
+            assert!(fax.load_thread("a", cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_dropped_answer_starts_a_new_fetch_for_the_open_thread(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            fax.gmail = Some(Arc::new(Gmail::offline()));
+            fax.set_listed(vec![listed("a", "1")], vec![fetched("a", "1", false)], cx);
+            fax.selected = Some("a".into());
+            assert!(fax.load_thread("a", cx));
+            let began = fax.epoch;
+            // A sync brings a newer thread without bodies. Its own reload finds the fetch
+            // of "a" still running, so it does not begin another.
+            fax.set_listed(vec![listed("a", "2")], vec![fetched("a", "2", false)], cx);
+            assert!(fax.loading.contains("a"));
+            // The old answer arrives. It is older than the sync, so it is dropped, and
+            // the thread, which still has no bodies, loads again.
+            fax.thread_loaded(fetched("a", "1", true), began, cx);
+            assert!(fax.partial("a"));
+            assert_eq!(fax.meta["a"].history_id, "2");
+            assert!(fax.loading.contains("a"), "a new fetch began");
+        });
     }
 }

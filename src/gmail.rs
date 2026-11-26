@@ -286,6 +286,22 @@ pub fn changed<'a>(listed: &'a [ThreadRef], have: &HashMap<String, String>) -> V
         .collect()
 }
 
+/// The listed threads that have no data: the fetch did not bring them, and the app
+/// does not have them. `merge` would drop them, so the caller loads them first.
+pub fn lacking<'a>(
+    listed: &'a [ThreadRef],
+    old: &[Thread],
+    fetched: &[Fetched],
+) -> Vec<&'a ThreadRef> {
+    listed
+        .iter()
+        .filter(|thread| {
+            !old.iter().any(|t| t.id == thread.id)
+                && !fetched.iter().any(|f| f.thread.id == thread.id)
+        })
+        .collect()
+}
+
 /// The threads in the order of `listed`, newest first. A listed thread takes
 /// the fetched data, or else the data of `old`. A thread that has neither is dropped.
 pub fn merge(listed: &[ThreadRef], old: Vec<Thread>, fetched: Vec<Thread>) -> Vec<Thread> {
@@ -441,11 +457,11 @@ pub struct Sent {
 }
 
 /// The ids of a list that has pages, newest first. It follows `nextPageToken` for
-/// at most `max_pages` pages.
+/// at most `max_pages` pages. The second value is false when the list goes on after them.
 fn list_pages(
     mut page: impl FnMut(Option<&str>) -> Result<Value>,
     max_pages: usize,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, bool)> {
     let mut ids = Vec::new();
     let mut token: Option<String> = None;
     for _ in 0..max_pages {
@@ -462,21 +478,34 @@ fn list_pages(
             break;
         }
     }
-    Ok(ids)
+    Ok((ids, token.is_none()))
+}
+
+/// How to read the ids of a list: the `after` time and the message limit for `read_sent`.
+/// A list that goes on after its last page (`complete` is false) has more new mail than a
+/// refresh can follow. Then the oldest mail of the ids is not the oldest mail that was
+/// sent, and a covered time at its end would skip the mail in between. So this is a
+/// rebuild, as for the first start: the newest mail, up to now. The older mail is not read.
+fn sent_plan(after: Option<u64>, complete: bool) -> (Option<u64>, usize) {
+    match after {
+        Some(_) if complete => (after, REFRESH_MESSAGES),
+        _ => (None, SENT_MESSAGES),
+    }
 }
 
 /// Read up to `limit` of the sent messages `ids` (newest first). `get` gives the
-/// recipient headers and the send time in milliseconds of one message. When there
-/// are more than `limit` and `catch_up` is set, it reads the oldest ones, and
-/// `until` is the time of the newest one it read, so that the next call can
-/// continue from there. Otherwise it reads the newest ones.
+/// recipient headers and the send time in milliseconds of one message. With `after`,
+/// the ids are the mail since that time (Unix seconds). When there are more than
+/// `limit`, it reads the oldest ones, and `until` is the time of the newest one it
+/// read, so that the next call can continue from there. Otherwise it reads the newest
+/// ones, and `until` is `None`.
 fn read_sent(
     ids: Vec<String>,
-    catch_up: bool,
+    after: Option<u64>,
     limit: usize,
     mut get: impl FnMut(&str) -> Result<(Vec<String>, i64)>,
 ) -> Result<Sent> {
-    let partial = catch_up && ids.len() > limit;
+    let partial = after.is_some() && ids.len() > limit;
     let chosen: Vec<&String> = if partial {
         ids.iter().rev().take(limit).collect()
     } else {
@@ -489,11 +518,17 @@ fn read_sent(
         headers.extend(found);
         newest = newest.max(sent);
     }
-    // One second back, so that a message of the same second counts twice and is not lost.
     let until = partial.then(|| {
-        u64::try_from(newest / 1000)
-            .unwrap_or_default()
-            .saturating_sub(1)
+        let newest = u64::try_from(newest / 1000).unwrap_or_default();
+        // One second back, so that a message of the same second counts twice and is not
+        // lost. When that is not after the start, more than `limit` messages came in one
+        // second. Skip the rest of that second, or the next call reads the same page.
+        let until = newest.saturating_sub(1);
+        if after.is_some_and(|after| until <= after) {
+            newest + 1
+        } else {
+            until
+        }
     });
     Ok(Sent { headers, until })
 }
@@ -733,11 +768,11 @@ impl Gmail {
     /// since then. It reads them slowly and can wait for the quota.
     pub fn sent_recipients(&self, after: Option<u64>) -> Result<Sent> {
         let query = after.map(|seconds| format!("after:{seconds}"));
-        let (size, pages, limit) = match query {
-            Some(_) => (REFRESH_PAGE, REFRESH_PAGES, REFRESH_MESSAGES),
-            None => ("200", 1, SENT_MESSAGES),
+        let (size, pages) = match query {
+            Some(_) => (REFRESH_PAGE, REFRESH_PAGES),
+            None => ("200", 1),
         };
-        let ids = list_pages(
+        let (ids, complete) = list_pages(
             |token| {
                 let mut params = vec![("labelIds", "SENT"), ("maxResults", size)];
                 params.extend(query.as_deref().map(|q| ("q", q)));
@@ -746,8 +781,9 @@ impl Gmail {
             },
             pages,
         )?;
+        let (after, limit) = sent_plan(after, complete);
         // One request at a time, so that the inbox load keeps its quota.
-        read_sent(ids, query.is_some(), limit, |id| {
+        read_sent(ids, after, limit, |id| {
             let started = Instant::now();
             let raw: RawMessage = self.get_with(
                 Call::later(MESSAGE_METADATA),
@@ -1239,7 +1275,7 @@ mod tests {
             json!({"messages": [{"id": "m4"}]}),
         ];
         let mut tokens = Vec::new();
-        let ids = list_pages(
+        let (ids, complete) = list_pages(
             |token| {
                 tokens.push(token.map(str::to_string));
                 Ok(pages[tokens.len() - 1].clone())
@@ -1248,10 +1284,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids, ["m1", "m2", "m3", "m4"]);
+        assert!(complete);
         assert_eq!(tokens, [None, Some("p1".into()), Some("p2".into())]);
         // A bound ends it early.
         let mut calls = 0;
-        let ids = list_pages(
+        let (ids, complete) = list_pages(
             |_| {
                 calls += 1;
                 Ok(json!({"messages": [{"id": "m"}], "nextPageToken": "more"}))
@@ -1260,12 +1297,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((ids.len(), calls), (2, 2));
-        assert!(
-            list_pages(|_| Ok(json!({"resultSizeEstimate": 0})), 5)
-                .unwrap()
-                .is_empty()
-        );
+        // It says that the list goes on, so the caller knows that it has the newest mail only.
+        assert!(!complete);
+        let (ids, complete) = list_pages(|_| Ok(json!({"resultSizeEstimate": 0})), 5).unwrap();
+        assert!(ids.is_empty() && complete);
     }
+
+    /// The time of the last refresh in the sent-mail tests, before "m1".
+    const AFTER: Option<u64> = Some(1_699_990_000);
 
     /// Sent messages "m1" (oldest) to "m5" (newest), one hour apart.
     fn sent_ids() -> Vec<String> {
@@ -1286,7 +1325,7 @@ mod tests {
     #[test]
     fn a_refresh_reads_the_oldest_mail_first_and_says_how_far_it_got() {
         let mut order = Vec::new();
-        let sent = read_sent(sent_ids(), true, 3, read(&mut order)).unwrap();
+        let sent = read_sent(sent_ids(), AFTER, 3, read(&mut order)).unwrap();
         assert_eq!(order, ["m1", "m2", "m3"]);
         assert_eq!(
             sent.headers,
@@ -1299,7 +1338,7 @@ mod tests {
     #[test]
     fn a_refresh_that_reads_everything_reaches_the_present() {
         let mut order = Vec::new();
-        let sent = read_sent(sent_ids(), true, 5, read(&mut order)).unwrap();
+        let sent = read_sent(sent_ids(), AFTER, 5, read(&mut order)).unwrap();
         assert_eq!(order.len(), 5);
         assert_eq!(sent.until, None);
     }
@@ -1307,8 +1346,52 @@ mod tests {
     #[test]
     fn the_first_build_reads_the_newest_mail() {
         let mut order = Vec::new();
-        let sent = read_sent(sent_ids(), false, 3, read(&mut order)).unwrap();
+        let sent = read_sent(sent_ids(), None, 3, read(&mut order)).unwrap();
         assert_eq!(order, ["m5", "m4", "m3"]);
         assert_eq!(sent.until, None);
+    }
+
+    #[test]
+    fn a_list_that_goes_on_is_read_from_the_newest_end() {
+        let last = Some(1_699_990_000);
+        // The refresh saw all the new mail, so it catches up.
+        assert_eq!(sent_plan(last, true), (last, REFRESH_MESSAGES));
+        // It saw the newest mail only. The covered time must not pass the mail
+        // that it did not see, so it reads the newest mail, up to now.
+        assert_eq!(sent_plan(last, false), (None, SENT_MESSAGES));
+        assert_eq!(sent_plan(None, true), (None, SENT_MESSAGES));
+    }
+
+    #[test]
+    fn more_mail_in_one_second_than_a_refresh_reads_still_moves_on() {
+        // Six messages from the same second, and a limit of three.
+        let ids: Vec<String> = (1..=6).map(|n| format!("m{n}")).collect();
+        let second = 1_700_000_000;
+        let after = Some(second - 1);
+        let sent = read_sent(ids, after, 3, |_| Ok((Vec::new(), second as i64 * 1000))).unwrap();
+        // The covered time is after the start. A next call with it does not list these again.
+        assert!(sent.until.unwrap() > second - 1);
+        assert!(sent.until.unwrap() > second);
+    }
+
+    #[test]
+    fn lists_the_threads_that_have_no_data() {
+        let listed = [
+            reference("old", "1"),
+            reference("new", "2"),
+            reference("lost", "1"),
+        ];
+        let old = [dated("old", 1_000, "")];
+        let fetched = [Fetched {
+            thread: dated("new", 2_000, ""),
+            history_id: "2".into(),
+            full: false,
+        }];
+        let ids: Vec<&str> = lacking(&listed, &old, &fetched)
+            .into_iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, ["lost"]);
+        assert!(lacking(&listed[..2], &old, &fetched).is_empty());
     }
 }
