@@ -43,6 +43,23 @@ Thanks for the call. Here is the plan for **Monday**, with one *open* point.\n\n
 > Legal wants a fixed start date.\n\n\
 ```\nstart: 2027-01-12\n```\n";
 
+const LONG_BODY: &str = "## Workshop notes\n\n\
+We met for three hours and went through each part of the plan.\n\n\
+1. Scope: the team keeps the current scope for the first phase.\n\
+2. Budget: finance checks the numbers by Friday.\n\
+3. Timeline: the kickoff stays on 12 January.\n\n\
+Open points for the next call:\n\n\
+- Who owns the vendor contract?\n\
+- Do we need a second designer in March?\n\
+- When does legal send the final draft?\n\n\
+The room was booked until noon, so we moved the last topic to the next \
+call. Priya sends the slides today. Theo collects the questions from the \
+other teams and puts them in the shared folder.\n\n\
+## Next steps\n\n\
+Please read the notes and add what is missing. I will send the final \
+version on Monday morning.\n\n\
+Thanks to everyone for the good work.\n";
+
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "inbox",
@@ -71,6 +88,32 @@ pub const SCENES: &[Scene] = &[
             Type("Halden kickoff: agenda and open points"),
             Press("tab"),
             Body(BODY),
+        ],
+    },
+    Scene {
+        name: "compose-chips",
+        steps: &[
+            Press("c"),
+            Type(
+                "maya.okafor@example.com, Theo Brandt <theo.brandt@example.com>, \
+                 priya.nair@example.com, lena.fischer@example.com, \
+                 procurement.and.vendor.relations.department.team.lead@subsidiary.northwind-outfitters.example.com, \
+                 sam.ortiz@example.com,",
+            ),
+            Type("not-an-address"),
+            Press("enter"),
+        ],
+    },
+    Scene {
+        name: "compose-long",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Notes from the Halden workshop"),
+            Press("tab"),
+            Body(LONG_BODY),
+            Press("cmd-down"),
         ],
     },
     Scene {
