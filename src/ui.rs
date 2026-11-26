@@ -158,7 +158,8 @@ impl Fax {
             loaded: INBOX.into(),
             threads: Vec::new(),
             triage: HashMap::new(),
-            cache: TriageCache::load(),
+            // `connect` loads it, so that demo mode does not read it.
+            cache: TriageCache::default(),
             queued: HashSet::new(),
             view: View::Inbox,
             selected: None,
@@ -210,6 +211,7 @@ impl Fax {
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
         let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
         self.gmail = Some(gmail.clone());
+        self.cache = TriageCache::load();
         self.sync(cx);
         self.load_composer_data(gmail, cx);
     }
