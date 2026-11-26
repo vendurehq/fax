@@ -13,6 +13,7 @@ use crate::oauth::Auth;
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const PAGE_SIZE: &str = "50";
 const FETCH_THREADS: usize = 6;
+const SENT_MESSAGES: &str = "200";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -388,6 +389,63 @@ impl Gmail {
     pub fn signature(&self) -> Result<Option<String>> {
         let send_as: Value = self.get("/settings/sendAs", &[])?;
         Ok(parse_signature(&send_as))
+    }
+
+    /// Raw To, Cc and Bcc header values of the newest sent messages.
+    pub fn sent_recipients(&self) -> Result<Vec<String>> {
+        let list: Value = self.get(
+            "/messages",
+            &[("labelIds", "SENT"), ("maxResults", SENT_MESSAGES)],
+        )?;
+        let ids: Vec<&str> = list["messages"]
+            .as_array()
+            .map(|messages| messages.iter().filter_map(|m| m["id"].as_str()).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let chunk_size = ids.len().div_ceil(FETCH_THREADS);
+        let fetched: Result<Vec<Vec<Vec<String>>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = ids
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|id| {
+                                let path = format!("/messages/{id}");
+                                let raw: RawMessage = self.get(
+                                    &path,
+                                    &[
+                                        ("format", "metadata"),
+                                        ("metadataHeaders", "To"),
+                                        ("metadataHeaders", "Cc"),
+                                        ("metadataHeaders", "Bcc"),
+                                    ],
+                                )?;
+                                Ok(raw
+                                    .payload
+                                    .headers
+                                    .into_iter()
+                                    .filter(|h| {
+                                        ["To", "Cc", "Bcc"]
+                                            .iter()
+                                            .any(|name| h.name.eq_ignore_ascii_case(name))
+                                    })
+                                    .map(|h| h.value)
+                                    .collect())
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("fetch worker panicked"))
+                .collect()
+        });
+        Ok(fetched?.into_iter().flatten().flatten().collect())
     }
 
     pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
