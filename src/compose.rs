@@ -17,6 +17,11 @@ use crate::theme::{self, Palette, palette};
 const SUGGESTIONS: usize = 6;
 const PADDING_X: Pixels = px(24.);
 const LABEL_WIDTH: Pixels = px(40.);
+/// Height of one line of chips, and of the address inputs.
+const CHIP_HEIGHT: Pixels = px(24.);
+/// Side padding of a text button. A button at the edge of a row moves out
+/// by this much, so that its text lines up with the other text.
+const BUTTON_PADDING: Pixels = px(6.);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recipient {
@@ -86,6 +91,8 @@ struct Popup {
 struct Signature {
     html: String,
     text: String,
+    /// The text without link marks, for the dialog.
+    preview: String,
 }
 
 struct Confirm {
@@ -184,6 +191,12 @@ impl Composer {
             body_scroll,
             signature: signature.map(|html| Signature {
                 text: html_to_text(&html),
+                preview: html2text::config::with_decorator(
+                    html2text::render::TrivialDecorator::new(),
+                )
+                .string_from_read(html.as_bytes(), 10_000)
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default(),
                 html,
             }),
             popup: None,
@@ -573,9 +586,11 @@ fn address(recipient: &Recipient) -> String {
 fn text_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
+        .flex()
         .flex_none()
-        .px_1p5()
-        .py_0p5()
+        .items_center()
+        .h(CHIP_HEIGHT)
+        .px(BUTTON_PADDING)
         .rounded(theme::RADIUS_6)
         .text_color(p.text_tertiary)
         .cursor_pointer()
@@ -592,13 +607,29 @@ fn chip(recipient: &Recipient, p: Palette) -> Div {
     div()
         .flex()
         .flex_none()
+        .max_w_full()
         .items_center()
-        .h(px(26.))
+        .h(CHIP_HEIGHT)
         .px_2()
+        .overflow_hidden()
         .rounded(theme::RADIUS_6)
         .bg(p.selected)
-        .text_color(p.text)
-        .child(label.clone())
+        .text_color(p.text_secondary)
+        .child(div().min_w_0().truncate().child(label.clone()))
+}
+
+/// The primary button of the footer, such as Send.
+fn footer_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(28.))
+        .px_3()
+        .rounded(theme::RADIUS_6)
+        .border_1()
+        .font_weight(theme::WEIGHT_MEDIUM)
+        .child(label)
 }
 
 impl Composer {
@@ -610,13 +641,17 @@ impl Composer {
             .as_ref()
             .filter(|popup| popup.field == field)
             .map(|popup| self.render_popup(popup, p, cx));
+        // The toggles for the hidden rows sit at the end of the last row.
+        let last = FIELDS
+            .into_iter()
+            .rfind(|field| self.fields[*field as usize].shown);
         let toggles =
-            (field == Field::To).then(|| {
+            (last == Some(field)).then(|| {
                 div()
                     .flex()
                     .flex_none()
                     .gap_1()
-                    .text_size(theme::TEXT_SMALL)
+                    .mr(-BUTTON_PADDING)
                     .when(!self.fields[1].shown, |row| {
                         row.child(
                             text_button("compose-show-cc", "Cc", p)
@@ -639,13 +674,9 @@ impl Composer {
         div()
             .relative()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .min_h(px(40.))
+            .items_start()
             .px(PADDING_X)
-            .py_1()
-            .text_size(theme::TEXT_REGULAR)
+            .py(px(8.))
             .capture_action(
                 cx.listener(move |this, _: &MoveUp, _, cx| this.move_selection(field, -1, cx)),
             )
@@ -663,29 +694,48 @@ impl Composer {
             )
             .child(
                 div()
-                    .w(LABEL_WIDTH)
+                    .flex()
                     .flex_none()
+                    .items_center()
+                    .w(LABEL_WIDTH)
+                    .h(CHIP_HEIGHT)
                     .text_color(p.text_tertiary)
                     .child(field.label()),
             )
-            .children(state.chips.iter().map(|recipient| chip(recipient, p)))
+            // A second line of chips starts below the first chip, not
+            // below the label.
             .child(
-                div().flex_1().min_w(px(160.)).child(
-                    Input::new(&state.input)
-                        .appearance(false)
-                        .text_size(theme::TEXT_REGULAR)
-                        .when(state.invalid, |input| input.text_color(p.red))
-                        // A single-line input drops line breaks, so a
-                        // pasted list of lines becomes a list with commas.
-                        .on_paste(move |item, window, cx| {
-                            let Some(text) = item.text().filter(|text| text.contains('\n')) else {
-                                return false;
-                            };
-                            let text = text.replace("\r\n", "\n").replace('\n', ", ");
-                            input.update(cx, |input, cx| input.insert(text, window, cx));
-                            true
-                        }),
-                ),
+                div()
+                    .flex()
+                    .flex_1()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .children(state.chips.iter().map(|recipient| chip(recipient, p)))
+                    .child(
+                        div().flex_1().min_w(px(160.)).child(
+                            Input::new(&state.input)
+                                .appearance(false)
+                                .px_0()
+                                .py_0()
+                                .h(CHIP_HEIGHT)
+                                .line_height(CHIP_HEIGHT)
+                                .text_size(theme::TEXT_SMALL)
+                                .when(state.invalid, |input| input.text_color(p.red))
+                                // A single-line input drops line breaks, so a
+                                // pasted list of lines becomes a list with commas.
+                                .on_paste(move |item, window, cx| {
+                                    let Some(text) = item.text().filter(|text| text.contains('\n'))
+                                    else {
+                                        return false;
+                                    };
+                                    let text = text.replace("\r\n", "\n").replace('\n', ", ");
+                                    input.update(cx, |input, cx| input.insert(text, window, cx));
+                                    true
+                                }),
+                        ),
+                    ),
             )
             .children(toggles)
             .children(popup)
@@ -698,14 +748,16 @@ impl Composer {
                 .id("compose-suggestion-list")
                 .absolute()
                 .top_full()
+                // The left edge of the chips and of the typed text.
                 .left(PADDING_X + LABEL_WIDTH)
-                .w(px(400.))
-                .p_1()
+                .min_w(px(240.))
+                .max_w(px(440.))
+                .p(px(4.))
                 .occlude()
                 .rounded(theme::RADIUS_8)
                 .border_1()
                 .border_color(p.border_strong)
-                .bg(p.elevated)
+                .bg(p.menu)
                 .shadow_lg()
                 .children(popup.items.iter().enumerate().map(|(index, recipient)| {
                     div()
@@ -713,7 +765,7 @@ impl Composer {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .h(px(36.))
+                        .h(px(32.))
                         .px_2()
                         .rounded(theme::RADIUS_6)
                         .cursor_pointer()
@@ -738,10 +790,8 @@ impl Composer {
                         })
                         .child(
                             div()
-                                .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(theme::TEXT_SMALL)
                                 .text_color(p.text_tertiary)
                                 .child(recipient.email.clone()),
                         )
@@ -757,8 +807,10 @@ impl Composer {
             .flex_none()
             .items_center()
             .gap_3()
-            .px_4()
-            .py_3();
+            .px(PADDING_X)
+            .py(px(12.))
+            .border_t_1()
+            .border_color(p.border);
         if let Some(confirm) = &self.confirm {
             return footer
                 .track_focus(&confirm.focus)
@@ -774,18 +826,11 @@ impl Composer {
                         .test_support(),
                 )
                 .child(
-                    div()
-                        .id("compose-discard")
-                        .flex()
-                        .items_center()
-                        .h_7()
-                        .px_3()
-                        .rounded(theme::RADIUS_6)
+                    footer_button("compose-discard", "Discard")
                         .bg(p.red)
+                        .border_color(p.red)
                         .text_color(gpui_kit::white())
-                        .font_weight(theme::WEIGHT_MEDIUM)
                         .cursor_pointer()
-                        .child("Discard")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Close)))
                         .test_support(),
                 );
@@ -794,6 +839,7 @@ impl Composer {
         footer
             .child(
                 text_button("compose-close", "Close", p)
+                    .ml(-BUTTON_PADDING)
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     .test_support(),
             )
@@ -801,28 +847,26 @@ impl Composer {
             .child(
                 div()
                     .text_size(theme::TEXT_MINI)
-                    .text_color(p.text_quaternary)
+                    .text_color(p.text_tertiary)
                     .child("⌘↵"),
             )
             .child(
-                div()
-                    .id("compose-send")
-                    .flex()
-                    .items_center()
-                    .h_7()
-                    .px_3()
-                    .rounded(theme::RADIUS_6)
-                    .bg(p.brand)
-                    .text_color(gpui_kit::white())
-                    .font_weight(theme::WEIGHT_MEDIUM)
+                footer_button("compose-send", "Send")
                     .map(|button| {
                         if ready {
-                            button.cursor_pointer().hover(|style| style.bg(p.accent))
+                            button
+                                .bg(p.brand)
+                                .border_color(p.brand)
+                                .text_color(gpui_kit::white())
+                                .cursor_pointer()
+                                .hover(|style| style.bg(p.accent).border_color(p.accent))
                         } else {
-                            button.opacity(0.4)
+                            button
+                                .bg(p.hover)
+                                .border_color(p.border)
+                                .text_color(p.text_tertiary)
                         }
                     })
-                    .child("Send")
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                     .test_support(),
             )
@@ -837,7 +881,7 @@ impl Render for Composer {
             .flex()
             .flex_col()
             .flex_none()
-            .pt_3()
+            .pt(px(8.))
             .border_b_1()
             .border_color(p.border)
             .children(
@@ -847,63 +891,19 @@ impl Render for Composer {
                     .map(|field| self.render_field(field, p, cx)),
             )
             .child(
-                div().px(PADDING_X).pt_2().pb_3().child(
+                div().px(PADDING_X).pt(px(8.)).pb(px(12.)).child(
                     Input::new(&self.subject)
                         .appearance(false)
+                        .px_0()
+                        .py_0()
+                        .h(px(28.))
+                        .line_height(px(28.))
                         .text_size(theme::TEXT_TITLE)
                         .font_weight(theme::WEIGHT_SEMIBOLD),
                 ),
             );
-        let body = div()
-            .id("compose-body")
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .child(
-                BlockEditor::new(&self.body)
-                    .min_h_full()
-                    .px(PADDING_X)
-                    .py_4()
-                    .text_size(theme::TEXT_REGULAR)
-                    .line_height(theme::LINE_REGULAR),
-            )
-            .when(empty, |body| {
-                body.child(
-                    div()
-                        .absolute()
-                        .top_4()
-                        .left(PADDING_X)
-                        .text_size(theme::TEXT_REGULAR)
-                        .line_height(theme::LINE_REGULAR)
-                        .text_color(p.text_quaternary)
-                        .child("Write your message. Markdown works."),
-                )
-            });
-        let link = self.link.as_ref().map(|link| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_1()
-                .px(PADDING_X)
-                .py_1()
-                .border_t_1()
-                .border_color(p.border)
-                .child(
-                    div()
-                        .w(LABEL_WIDTH)
-                        .flex_none()
-                        .text_color(p.text_tertiary)
-                        .child("Link"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&link.input).appearance(false)),
-                )
-        });
+        // The signature follows the text, as in the sent mail, and scrolls
+        // with it.
         let signature = self.signature.as_ref().map(|signature| {
             div()
                 .flex()
@@ -911,15 +911,9 @@ impl Render for Composer {
                 .items_start()
                 .gap_2()
                 .px(PADDING_X)
-                .pt_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .max_h(px(72.))
-                        .overflow_hidden()
-                        .text_color(p.text_quaternary)
-                        .child(signature.text.clone()),
-                )
+                .pt(px(16.))
+                .text_color(p.text_tertiary)
+                .child(div().flex_1().child(signature.preview.clone()))
                 .child(
                     div()
                         .id("compose-remove-signature")
@@ -932,13 +926,79 @@ impl Render for Composer {
                             Icon::empty()
                                 .path("icons/x.svg")
                                 .size_3p5()
-                                .text_color(p.text_quaternary),
+                                .text_color(p.text_tertiary),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.signature = None;
                             cx.notify();
                         }))
                         .test_support(),
+                )
+        });
+        let body = div()
+            .id("compose-body")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_h_full()
+                    .pb(px(24.))
+                    .child(
+                        BlockEditor::new(&self.body)
+                            .px(PADDING_X)
+                            .pt(px(16.))
+                            .text_size(theme::TEXT_REGULAR)
+                            .line_height(theme::LINE_REGULAR),
+                    )
+                    .children(signature)
+                    // The editor is only as tall as its text. A click in the
+                    // free space below goes to the editor too.
+                    .child(div().flex_1().cursor_text().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.body.update(cx, |body, cx| body.focus(window, cx));
+                        }),
+                    )),
+            )
+            .when(empty, |body| {
+                body.child(
+                    div()
+                        .absolute()
+                        .top(px(16.))
+                        .left(PADDING_X)
+                        .text_size(theme::TEXT_REGULAR)
+                        .line_height(theme::LINE_REGULAR)
+                        .text_color(p.text_tertiary)
+                        .child("Write your message. Markdown works."),
+                )
+            });
+        let link = self.link.as_ref().map(|link| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(PADDING_X)
+                .py(px(8.))
+                .border_t_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .w(LABEL_WIDTH)
+                        .flex_none()
+                        .text_color(p.text_tertiary)
+                        .child("Link"),
+                )
+                .child(
+                    div().flex_1().child(
+                        Input::new(&link.input)
+                            .h(px(28.))
+                            .text_size(theme::TEXT_SMALL),
+                    ),
                 )
         });
 
@@ -974,7 +1034,6 @@ impl Render for Composer {
                     .child(header)
                     .child(body)
                     .children(link)
-                    .children(signature)
                     .child(self.render_footer(p, cx)),
             )
     }

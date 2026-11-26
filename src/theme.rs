@@ -37,6 +37,9 @@ pub struct Palette {
     pub panel: Hsla,
     /// Dialogs and inset boxes: `--color-bg-level-3`.
     pub elevated: Hsla,
+    /// Menus and popups, one step above `elevated`, so that a menu on a
+    /// dialog looks raised.
+    pub menu: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
     pub border: Hsla,
@@ -73,6 +76,7 @@ impl Palette {
             bg: hex(0x08090a),
             panel: hex(0x0f1011),
             elevated: hex(0x191a1b),
+            menu: hex(0x232326),
             hover: hex_alpha(0xffffff0d),
             selected: hex_alpha(0xffffff14),
             border: hex(0x23252a),
@@ -99,6 +103,7 @@ impl Palette {
             bg: hex(0xf8f8f8),
             panel: hex(0xffffff),
             elevated: hex(0xffffff),
+            menu: hex(0xffffff),
             hover: hex_alpha(0x0000000d),
             selected: hex_alpha(0x00000014),
             border: hex(0xe9e8ea),
@@ -172,7 +177,10 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
         colors.selection = p.brand.opacity(0.36);
         colors.primary = p.brand;
         colors.primary_foreground = hex(0xffffff);
-        colors.accent = p.hover;
+        // The Markdown editor fills code with `accent` and draws its border
+        // with `border`. In dark, `hover` gives the same color as the
+        // border, so code needs the stronger fill there.
+        colors.accent = if dark { p.selected } else { p.hover };
         colors.accent_foreground = p.text;
         colors.popover = p.elevated;
         colors.popover_foreground = p.text;
