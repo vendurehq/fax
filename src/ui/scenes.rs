@@ -160,6 +160,8 @@ pub fn find(name: &str) -> Option<&'static Scene> {
 const STEP_PAUSE: Duration = Duration::from_millis(150);
 /// Time for the web view to load the mail and for the last frame to draw.
 const SETTLE: Duration = Duration::from_millis(1500);
+/// Time between two frames of a capture while it settles.
+const FRAME: Duration = Duration::from_millis(100);
 
 impl Fax {
     /// The app with the fixture data. It makes no network calls and reads
@@ -186,19 +188,28 @@ impl Fax {
             watchdog(scene, progress.clone());
         }
         cx.spawn_in(window, async move |this, cx| {
-            if screenshot.is_some() {
-                cx.update(|window, _| keep_on_top(window))??;
-            }
+            // A capture draws its frames itself: see `draw`.
+            let view = match screenshot {
+                Some(_) => Some(cx.update(|window, _| hide(window).and(ns_view(window)))??),
+                None => None,
+            };
+            let draw = || view.map(draw).unwrap_or_default();
+            draw();
             for step in scene.steps {
                 cx.background_executor().timer(STEP_PAUSE).await;
                 progress.fetch_add(1, Ordering::Relaxed);
                 // Outside of a `Fax` update: a key event can update `Fax`.
                 cx.update(|window, cx| play(&this, step, window, cx))??;
+                draw();
             }
             let Some(path) = screenshot else {
                 return anyhow::Ok(());
             };
-            cx.background_executor().timer(SETTLE).await;
+            // Draw while the web view and the async work settle.
+            for _ in 0..SETTLE.as_millis() / FRAME.as_millis() {
+                cx.background_executor().timer(FRAME).await;
+                draw();
+            }
             progress.fetch_add(1, Ordering::Relaxed);
             match this.update_in(cx, |_, window, _| capture(window, &path))? {
                 Ok(()) => std::process::exit(0),
@@ -256,35 +267,79 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
     Ok(())
 }
 
-fn ns_window(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+fn ns_view(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
         anyhow::bail!("not an AppKit window");
     };
-    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
-    // SAFETY: the live view of this window, on the main thread.
-    Ok(unsafe { msg_send![view, window] })
+    Ok(handle.ns_view.as_ptr().cast())
 }
 
-/// Put the window above the windows of other apps. GPUI stops drawing a
-/// window that another window covers, and macOS does not activate an app
-/// that a terminal starts. Without this, the capture shows an old frame and
-/// typed keys find no input handler.
-fn keep_on_top(window: &Window) -> Result<()> {
-    use objc2::msg_send;
+fn ns_window(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
+    let view = ns_view(window)?;
+    // SAFETY: the live view of this window, on the main thread.
+    Ok(unsafe { objc2::msg_send![view, window] })
+}
 
-    /// `NSFloatingWindowLevel`.
-    const FLOATING: isize = 3;
+/// Put the window outside all displays, before it is shown. The capture
+/// shows nothing on the screen, and the window server still keeps the
+/// pixels of the window. `main.rs` opens the window hidden and without focus.
+fn hide(window: &Window) -> Result<()> {
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::{Encode, Encoding, ffi, msg_send, sel};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect([f64; 4]);
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint(f64, f64);
+    // SAFETY: the layout of `CGPoint`.
+    unsafe impl Encode for CGPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    /// AppKit moves a titled window back onto a display. This keeps the
+    /// frame as the app sets it.
+    extern "C-unwind" fn keep_frame(_: &AnyObject, _: Sel, frame: Rect, _: *mut AnyObject) -> Rect {
+        frame
+    }
+
     let ns_window = ns_window(window)?;
-    // SAFETY: AppKit calls on the live window, on the main thread.
+    // SAFETY: AppKit and runtime calls on the live window, on the main
+    // thread. The method has the signature of `constrainFrameRect:toScreen:`.
+    // Only a capture process changes the class, and it exits after the capture.
     unsafe {
-        let _: () = msg_send![ns_window, setLevel: FLOATING];
+        let class = ffi::object_getClass(ns_window).cast_mut();
+        let keep_frame: Imp = std::mem::transmute(
+            keep_frame as extern "C-unwind" fn(&AnyObject, Sel, Rect, *mut AnyObject) -> Rect,
+        );
+        ffi::class_replaceMethod(
+            class,
+            sel!(constrainFrameRect:toScreen:),
+            keep_frame,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@".as_ptr(),
+        );
+        let _: () = msg_send![ns_window, setFrameOrigin: CGPoint(-30000., -30000.)];
         let _: () = msg_send![ns_window, orderFrontRegardless];
     }
     Ok(())
+}
+
+/// Draw a frame now. GPUI draws on the display link only while macOS counts
+/// the window as visible, and a window outside all displays is not visible.
+/// GPUI's `displayLayer:` draws at any time. The frame also registers the
+/// input handler that typed keys need. Call it outside of an app update:
+/// GPUI updates the app to draw.
+fn draw(view: *mut objc2::runtime::AnyObject) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    // SAFETY: GPUI's own handler on its live view, on the main thread. It
+    // does not read the layer argument.
+    unsafe {
+        let _: () = msg_send![view, displayLayer: std::ptr::null_mut::<AnyObject>()];
+    }
 }
 
 /// Write the window, as the window server shows it, to a PNG file. macOS

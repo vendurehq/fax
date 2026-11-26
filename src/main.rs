@@ -59,49 +59,58 @@ fn demo_args() -> Option<Demo> {
 
 fn main() {
     let demo = demo_args();
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            compose::init(cx);
-            theme::load_fonts(cx);
-            if let Some(demo) = &demo {
-                cx.set_window_appearance(Some(if demo.light {
-                    WindowAppearance::Light
-                } else {
-                    WindowAppearance::Dark
-                }));
-            }
-            theme::apply(cx.window_appearance(), cx);
-
-            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.), px(560.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Fax".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.), px(14.))),
-                }),
-                ..Default::default()
-            };
-            if let Some(demo) = demo {
-                gpui_kit::open_window(options, cx, |window, cx| {
-                    cx.new(|cx| ui::Fax::demo(demo.scene, demo.screenshot, window, cx))
-                })
-                .expect("the window opens");
+    // A capture runs in the background: no Dock icon, no focus, no window
+    // on a display.
+    let background = demo.as_ref().is_some_and(|demo| demo.screenshot.is_some());
+    let mut app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    if background {
+        app = app.with_windowing(WindowingRequest::Headless);
+    }
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        compose::init(cx);
+        theme::load_fonts(cx);
+        if let Some(demo) = &demo {
+            cx.set_window_appearance(Some(if demo.light {
+                WindowAppearance::Light
             } else {
-                let config = config::load();
-                let refresh_token = config
-                    .as_ref()
-                    .ok()
-                    .and_then(|_| oauth::stored_refresh_token());
-                gpui_kit::open_window(options, cx, |window, cx| {
-                    cx.new(|cx| ui::Fax::new(config, refresh_token, window, cx))
-                })
-                .expect("the window opens");
-            }
+                WindowAppearance::Dark
+            }));
+        }
+        theme::apply(cx.window_appearance(), cx);
+
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(900.), px(560.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Fax".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(14.))),
+            }),
+            show: !background,
+            focus: !background,
+            ..Default::default()
+        };
+        if let Some(demo) = demo {
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| ui::Fax::demo(demo.scene, demo.screenshot, window, cx))
+            })
+            .expect("the window opens");
+        } else {
+            let config = config::load();
+            let refresh_token = config
+                .as_ref()
+                .ok()
+                .and_then(|_| oauth::stored_refresh_token());
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| ui::Fax::new(config, refresh_token, window, cx))
+            })
+            .expect("the window opens");
+        }
+        if !background {
             cx.activate(true);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-        });
+        }
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+    });
 }
