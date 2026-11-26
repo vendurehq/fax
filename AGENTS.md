@@ -38,6 +38,8 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `thread-text` | A plain-text thread with three messages open |
 | `compose-empty` | A new, empty message |
 | `compose-filled` | Chips in To and Cc, a subject, a body with each Markdown format, the signature |
+| `compose-chips` | Six chips on four lines in To, one with a long address that truncates, and an invalid address in red |
+| `compose-long` | A long body, scrolled to its end, between the fixed header and footer |
 | `compose-link` | The link field (`⌘K`) open below the body, with a URL typed |
 | `compose-suggestions` | `an` typed in To, with the suggestions open |
 | `compose-discard` | The prompt to discard the message |
