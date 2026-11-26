@@ -1,0 +1,1552 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::Datelike;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::config::Config;
+use crate::gmail::{Draft, Gmail, Thread};
+use crate::jev::{self, Category, Triage};
+use crate::oauth::{self, Auth};
+use crate::store::TriageCache;
+use crate::theme::{self, Palette, palette};
+
+const SIDEBAR_WIDTH: Pixels = px(244.);
+const LIST_WIDTH: Pixels = px(400.);
+const HEADER_HEIGHT: Pixels = px(44.);
+/// Jev requests that run at the same time.
+const TRIAGE_WORKERS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Inbox,
+    Action,
+    Rest,
+    Category(Category),
+}
+
+impl View {
+    fn title(self) -> &'static str {
+        match self {
+            View::Inbox => "Inbox",
+            View::Action => Group::Action.title(),
+            View::Rest => Group::Rest.title(),
+            View::Category(category) => category.name(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Action,
+    Rest,
+    /// Jev has not answered yet, or no API key is set.
+    Unsorted,
+    Category(Category),
+}
+
+impl Group {
+    fn title(self) -> &'static str {
+        match self {
+            Group::Action => "Action required",
+            Group::Rest => "Everything else",
+            Group::Unsorted => "Unsorted",
+            Group::Category(category) => category.name(),
+        }
+    }
+}
+
+enum Row {
+    Header(Group, usize),
+    /// Index into `Fax::threads`.
+    Thread(usize),
+}
+
+struct Compose {
+    to: Entity<InputState>,
+    subject: Entity<InputState>,
+    body: Entity<TextareaState>,
+    _send_on_enter: Subscription,
+}
+
+pub struct Fax {
+    focus: FocusHandle,
+    config: Result<Config, String>,
+    gmail: Option<Arc<Gmail>>,
+    me: String,
+    /// Gmail label name to label id, for the `Fax/*` labels.
+    labels: Arc<HashMap<String, String>>,
+    threads: Vec<Thread>,
+    triage: HashMap<String, Triage>,
+    cache: TriageCache,
+    /// Threads that wait for Jev.
+    queued: HashSet<String>,
+    view: View,
+    selected: Option<String>,
+    status: SharedString,
+    syncing: bool,
+    list_scroll: ScrollHandle,
+    reply: Entity<TextareaState>,
+    compose: Option<Compose>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Fax {
+    pub fn new(
+        config: Result<Config, String>,
+        refresh_token: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let reply = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 12)
+                .placeholder("Write a reply…")
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&reply, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: true, ..
+                } = event
+                {
+                    this.send_reply(window, cx);
+                }
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| {
+                theme::apply(window.appearance(), cx);
+            }),
+        ];
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            config,
+            gmail: None,
+            me: String::new(),
+            labels: Arc::default(),
+            threads: Vec::new(),
+            triage: HashMap::new(),
+            cache: TriageCache::load(),
+            queued: HashSet::new(),
+            view: View::Inbox,
+            selected: None,
+            status: SharedString::default(),
+            syncing: false,
+            list_scroll: ScrollHandle::new(),
+            reply,
+            compose: None,
+            _subscriptions: subscriptions,
+        };
+        this.focus.focus(window, cx);
+        if let (Ok(config), Some(token)) = (&this.config, refresh_token) {
+            this.connect(config.clone(), token, cx);
+        }
+        this
+    }
+
+    // ---- account ----
+
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
+        let Ok(config) = self.config.clone() else {
+            return;
+        };
+        let login = match oauth::begin_login(&config) {
+            Ok(login) => login,
+            Err(error) => return self.set_status(error.to_string(), cx),
+        };
+        cx.open_url(&login.url);
+        self.set_status("Waiting for Google in your browser…", cx);
+        cx.spawn(async move |this, cx| {
+            let exchange_config = config.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { login.finish(&exchange_config) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(token) => this.connect(config, token, cx),
+                Err(error) => this.set_status(error.to_string(), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
+        self.gmail = Some(Arc::new(Gmail::new(Auth::new(config, refresh_token))));
+        self.sync(cx);
+    }
+
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        oauth::sign_out();
+        self.gmail = None;
+        self.me.clear();
+        self.threads.clear();
+        self.triage.clear();
+        self.selected = None;
+        self.set_status("", cx);
+    }
+
+    fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = status.into();
+        cx.notify();
+    }
+
+    // ---- sync and triage ----
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        if self.syncing {
+            return;
+        }
+        self.syncing = true;
+        self.set_status("Syncing…", cx);
+        let first_sync = self.me.is_empty();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let account = if first_sync {
+                        let names: Vec<String> = Category::ALL.iter().map(|c| c.label()).collect();
+                        Some((gmail.profile_email()?, gmail.ensure_labels(&names)?))
+                    } else {
+                        None
+                    };
+                    anyhow::Ok((account, gmail.inbox()?))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.syncing = false;
+                match result {
+                    Ok((account, threads)) => {
+                        if let Some((me, labels)) = account {
+                            this.me = me;
+                            this.labels = Arc::new(labels);
+                        }
+                        this.set_threads(threads, cx);
+                    }
+                    Err(error) if error.to_string().contains("Sign in again") => {
+                        this.sign_out(cx);
+                        this.set_status(error.to_string(), cx);
+                    }
+                    Err(error) => this.set_status(error.to_string(), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
+        self.triage = threads
+            .iter()
+            .filter_map(|t| Some((t.id.clone(), self.cache.get(&t.id, &t.last().id)?)))
+            .collect();
+        self.threads = threads;
+        if !self
+            .threads
+            .iter()
+            .any(|t| Some(&t.id) == self.selected.as_ref())
+        {
+            self.selected = None;
+        }
+        let now = chrono::Local::now().format("%H:%M");
+        self.set_status(format!("Synced {now}"), cx);
+        self.triage_unsorted(cx);
+    }
+
+    fn triage_unsorted(&mut self, cx: &mut Context<Self>) {
+        let (Some(gmail), Ok(config)) = (self.gmail.clone(), &self.config) else {
+            return;
+        };
+        let Some(api_key) = config.typesafe_api_key.clone() else {
+            return;
+        };
+        let jobs: Vec<Thread> = self
+            .threads
+            .iter()
+            .filter(|t| !self.triage.contains_key(&t.id) && !self.queued.contains(&t.id))
+            .cloned()
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        self.queued.extend(jobs.iter().map(|t| t.id.clone()));
+
+        for chunk in jobs.chunks(jobs.len().div_ceil(TRIAGE_WORKERS)) {
+            let chunk = chunk.to_vec();
+            let (gmail, api_key) = (gmail.clone(), api_key.clone());
+            let (me, labels) = (self.me.clone(), self.labels.clone());
+            cx.spawn(async move |this, cx| {
+                for thread in chunk {
+                    let (gmail, api_key) = (gmail.clone(), api_key.clone());
+                    let (me, labels) = (me.clone(), labels.clone());
+                    let job = thread.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { triage_thread(&gmail, &api_key, &me, &labels, &job) })
+                        .await;
+                    let alive = this.update(cx, |this, cx| this.triaged(&thread, result, cx));
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn triaged(&mut self, thread: &Thread, result: Result<Triage>, cx: &mut Context<Self>) {
+        self.queued.remove(&thread.id);
+        match result {
+            Ok(triage) => {
+                self.cache.insert(&thread.id, &thread.last().id, triage);
+                let inbox: Vec<&str> = self.threads.iter().map(|t| t.id.as_str()).collect();
+                self.cache.save(&inbox);
+                // The thread can leave the inbox while Jev works.
+                if inbox.contains(&thread.id.as_str()) {
+                    self.triage.insert(thread.id.clone(), triage);
+                }
+                cx.notify();
+            }
+            Err(error) => self.set_status(format!("Jev: {error}"), cx),
+        }
+    }
+
+    // ---- list ----
+
+    fn rows(&self) -> Vec<Row> {
+        let (mut action, mut rest, mut unsorted) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, thread) in self.threads.iter().enumerate() {
+            match self.triage.get(&thread.id) {
+                Some(triage) if triage.needs_action() => action.push(index),
+                Some(_) => rest.push(index),
+                None => unsorted.push(index),
+            }
+        }
+        let groups = match self.view {
+            View::Inbox => vec![
+                (Group::Action, action),
+                (Group::Rest, rest),
+                (Group::Unsorted, unsorted),
+            ],
+            View::Action => vec![(Group::Action, action)],
+            View::Rest => vec![(Group::Rest, rest)],
+            View::Category(category) => {
+                rest.retain(|i| self.triage[&self.threads[*i].id].category == category);
+                vec![(Group::Category(category), rest)]
+            }
+        };
+        let mut rows = Vec::new();
+        for (group, threads) in groups {
+            if !threads.is_empty() {
+                rows.push(Row::Header(group, threads.len()));
+                rows.extend(threads.into_iter().map(Row::Thread));
+            }
+        }
+        rows
+    }
+
+    fn count(&self, view: View) -> usize {
+        self.threads
+            .iter()
+            .filter(|thread| match (view, self.triage.get(&thread.id)) {
+                (View::Inbox, _) => true,
+                (View::Action, Some(triage)) => triage.needs_action(),
+                (View::Rest, Some(triage)) => !triage.needs_action(),
+                (View::Category(category), Some(triage)) => {
+                    !triage.needs_action() && triage.category == category
+                }
+                (_, None) => false,
+            })
+            .count()
+    }
+
+    fn selected_thread(&self) -> Option<&Thread> {
+        let id = self.selected.as_ref()?;
+        self.threads.iter().find(|thread| &thread.id == id)
+    }
+
+    fn select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id) {
+            return;
+        }
+        self.selected = Some(id.to_string());
+        self.reply
+            .update(cx, |reply, cx| reply.set_value("", window, cx));
+        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == id)
+            && thread.unread()
+        {
+            for message in &mut thread.messages {
+                message.unread = false;
+            }
+            self.modify(id, Vec::new(), vec!["UNREAD".into()], cx);
+        }
+        cx.notify();
+    }
+
+    /// Move the selection up or down the visible list.
+    fn step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        let threads: Vec<(usize, &str)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                Row::Thread(index) => Some((row, self.threads[*index].id.as_str())),
+                Row::Header(..) => None,
+            })
+            .collect();
+        if threads.is_empty() {
+            return;
+        }
+        let current = threads
+            .iter()
+            .position(|(_, id)| Some(*id) == self.selected.as_deref());
+        let next = match current {
+            Some(position) => position.saturating_add_signed(delta).min(threads.len() - 1),
+            None => 0,
+        };
+        let (row, id) = threads[next];
+        let id = id.to_string();
+        self.list_scroll.scroll_to_item(row);
+        self.select(&id, window, cx);
+    }
+
+    fn archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        // Select the neighbour first, so that the list keeps its place.
+        self.step(1, window, cx);
+        if self.selected.as_ref() == Some(&id) {
+            self.step(-1, window, cx);
+        }
+        if self.selected.as_ref() == Some(&id) {
+            self.selected = None;
+        }
+        self.threads.retain(|thread| thread.id != id);
+        self.triage.remove(&id);
+        self.modify(&id, Vec::new(), vec!["INBOX".into()], cx);
+        cx.notify();
+    }
+
+    fn modify(&mut self, id: &str, add: Vec<String>, remove: Vec<String>, cx: &mut Context<Self>) {
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.modify_thread(&id, &add, &remove) })
+                .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| this.set_status(error.to_string(), cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    // ---- sending ----
+
+    fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self.reply.read(cx).value().to_string();
+        let (Some(thread), false) = (self.selected_thread().cloned(), body.trim().is_empty())
+        else {
+            return;
+        };
+        let last = thread.last();
+        let to = if last.from_email == self.me {
+            last.to.clone()
+        } else if !last.reply_to.is_empty() {
+            last.reply_to.clone()
+        } else {
+            last.from_email.clone()
+        };
+        let subject = if last.subject.to_lowercase().starts_with("re:") {
+            last.subject.clone()
+        } else {
+            format!("Re: {}", last.subject)
+        };
+        self.reply
+            .update(cx, |reply, cx| reply.set_value("", window, cx));
+        self.focus.focus(window, cx);
+        self.send(to, subject, body, Some(thread), cx);
+    }
+
+    fn open_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to = cx.new(|cx| InputState::new(window, cx).placeholder("Recipient"));
+        let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Subject"));
+        let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write your message…"));
+        let send_on_enter =
+            cx.subscribe_in(&body, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: true, ..
+                } = event
+                {
+                    this.send_compose(window, cx);
+                }
+            });
+        to.update(cx, |to, cx| to.focus(window, cx));
+        self.compose = Some(Compose {
+            to,
+            subject,
+            body,
+            _send_on_enter: send_on_enter,
+        });
+        cx.notify();
+    }
+
+    fn close_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compose = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn send_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(compose) = &self.compose else {
+            return;
+        };
+        let to = compose.to.read(cx).value().to_string();
+        let subject = compose.subject.read(cx).value().to_string();
+        let body = compose.body.read(cx).value().to_string();
+        if to.trim().is_empty() {
+            return self.set_status("Add a recipient", cx);
+        }
+        self.close_compose(window, cx);
+        self.send(to, subject, body, None, cx);
+    }
+
+    fn send(
+        &mut self,
+        to: String,
+        subject: String,
+        body: String,
+        reply_to: Option<Thread>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        self.set_status("Sending…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let draft = Draft {
+                        to: &to,
+                        subject: &subject,
+                        body: &body,
+                        reply_to: reply_to.as_ref().map(|thread| thread.last()),
+                    };
+                    gmail.send(&draft, reply_to.as_ref().map(|thread| thread.id.as_str()))
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.set_status("Sent", cx);
+                    this.sync(cx);
+                }
+                Err(error) => this.set_status(format!("Not sent: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- keyboard ----
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform && key == "r" {
+            return self.sync(cx);
+        }
+        if key == "escape" {
+            return self.escape(window, cx);
+        }
+        // Single letters are shortcuts only while no text field has the focus.
+        if !self.focus.is_focused(window) || modifiers.modified() || self.gmail.is_none() {
+            return;
+        }
+        match key {
+            "j" | "down" => self.step(1, window, cx),
+            "k" | "up" => self.step(-1, window, cx),
+            "e" => self.archive(window, cx),
+            "c" => self.open_compose(window, cx),
+            "r" if self.selected.is_some() => {
+                self.reply.update(cx, |reply, cx| reply.focus(window, cx));
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compose.is_some() {
+            self.close_compose(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+}
+
+/// Ask Jev about the newest message, then make the Gmail labels match:
+/// one `Fax/*` label for mail that needs no action, none for mail that does.
+fn triage_thread(
+    gmail: &Gmail,
+    api_key: &str,
+    me: &str,
+    labels: &HashMap<String, String>,
+    thread: &Thread,
+) -> Result<Triage> {
+    let triage = jev::triage(api_key, me, thread.last())?;
+    let wanted = (!triage.needs_action())
+        .then(|| labels.get(&triage.category.label()))
+        .flatten();
+    let add: Vec<String> = wanted
+        .filter(|id| !thread.has_label(id))
+        .cloned()
+        .into_iter()
+        .collect();
+    let remove: Vec<String> = labels
+        .values()
+        .filter(|id| Some(*id) != wanted && thread.has_label(id))
+        .cloned()
+        .collect();
+    gmail.modify_thread(&thread.id, &add, &remove)?;
+    Ok(triage)
+}
+
+// ---- rendering ----
+
+fn icon(name: &str, color: Hsla) -> Icon {
+    Icon::empty()
+        .path(format!("icons/{name}.svg"))
+        .size_4()
+        .flex_none()
+        .text_color(color)
+}
+
+fn icon_button(id: &'static str, name: &str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size_7()
+        .rounded(theme::RADIUS_6)
+        .cursor_pointer()
+        .hover(|style| style.bg(p.hover))
+        .child(icon(name, p.text_tertiary))
+}
+
+fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h_7()
+        .px_3()
+        .rounded(theme::RADIUS_6)
+        .bg(p.brand)
+        .text_color(gpui_kit::white())
+        .font_weight(theme::WEIGHT_MEDIUM)
+        .cursor_pointer()
+        .hover(|style| style.bg(p.accent))
+        .child(label)
+}
+
+fn dot(color: Hsla) -> Div {
+    div().flex_none().size_2().rounded_full().bg(color)
+}
+
+fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
+    let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(size)
+        .rounded_full()
+        .bg(p.brand)
+        .text_color(gpui_kit::white())
+        .text_size(theme::TEXT_MICRO)
+        .font_weight(theme::WEIGHT_SEMIBOLD)
+        .child(initial)
+}
+
+fn category_color(category: Category, p: Palette) -> Hsla {
+    match category {
+        Category::Newsletter => p.blue,
+        Category::Promotion => p.orange,
+        Category::Receipt => p.green,
+        Category::Notification => p.yellow,
+        Category::Social => p.teal,
+        Category::Calendar => p.red,
+        Category::Update => p.text_tertiary,
+    }
+}
+
+fn group_icon(group: Group, p: Palette) -> AnyElement {
+    match group {
+        Group::Action => icon("circle-dot", p.yellow).into_any_element(),
+        Group::Rest => icon("circle-check", p.brand).into_any_element(),
+        Group::Unsorted => icon("circle-dashed", p.text_tertiary).into_any_element(),
+        Group::Category(category) => dot(category_color(category, p)).into_any_element(),
+    }
+}
+
+/// Linear label: outlined pill with a colored dot.
+fn pill(label: &'static str, color: Hsla, p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .h_5()
+        .px_2()
+        .rounded_full()
+        .border_1()
+        .border_color(p.border_strong)
+        .text_size(theme::TEXT_MINI)
+        .text_color(p.text_secondary)
+        .child(dot(color))
+        .child(label)
+}
+
+fn triage_pill(triage: Option<&Triage>, p: Palette) -> Option<Div> {
+    let triage = triage?;
+    Some(if triage.needs_action() {
+        pill(Group::Action.title(), p.yellow, p)
+    } else {
+        pill(
+            triage.category.name(),
+            category_color(triage.category, p),
+            p,
+        )
+    })
+}
+
+fn short_date(millis: i64) -> String {
+    let Some(date) = chrono::DateTime::from_timestamp_millis(millis) else {
+        return String::new();
+    };
+    let date = date.with_timezone(&chrono::Local);
+    let now = chrono::Local::now();
+    if date.date_naive() == now.date_naive() {
+        date.format("%H:%M").to_string()
+    } else if date.year() == now.year() {
+        date.format("%b %-d").to_string()
+    } else {
+        date.format("%b %-d, %Y").to_string()
+    }
+}
+
+fn empty_state(icon_name: &str, text: impl Into<SharedString>, p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .text_color(p.text_tertiary)
+        .child(icon(icon_name, p.text_quaternary).size_8())
+        .child(text.into())
+}
+
+impl Fax {
+    fn render_welcome(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let column = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .w(px(420.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size_12()
+                    .rounded(theme::RADIUS_12)
+                    .bg(p.brand)
+                    .child(icon("mail", gpui_kit::white()).size_6()),
+            )
+            .child(
+                div()
+                    .text_size(theme::TEXT_TITLE)
+                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .child("Sign in to Fax"),
+            );
+        let column = match &self.config {
+            Ok(_) => column.child(
+                primary_button("sign-in", "Continue with Google", p)
+                    .h_10()
+                    .w(px(280.))
+                    .justify_center()
+                    .rounded(theme::RADIUS_8)
+                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+            ),
+            Err(problem) => column
+                .child(
+                    div()
+                        .text_center()
+                        .text_color(p.text_tertiary)
+                        .child(format!("{problem}, then start Fax again.")),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded(theme::RADIUS_8)
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.panel)
+                        .font_family("Menlo")
+                        .text_size(theme::TEXT_MINI)
+                        .text_color(p.text_secondary)
+                        .child(
+                            "{\n  \"google_client_id\": \"…\",\n  \"google_client_secret\": \"…\",\n  \"typesafe_api_key\": \"…\"\n}",
+                        ),
+                ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .window_control_area(WindowControlArea::Drag)
+            .child(column.child(div().text_color(p.text_tertiary).child(self.status.clone())))
+    }
+
+    fn nav_item(
+        &self,
+        view: View,
+        leading: AnyElement,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.view == view;
+        let count = self.count(view);
+        div()
+            .id(SharedString::from(format!("nav-{}", view.title())))
+            .flex()
+            .items_center()
+            .gap_2()
+            .h_7()
+            .px_2()
+            .rounded(theme::RADIUS_6)
+            .font_weight(theme::WEIGHT_MEDIUM)
+            .text_color(if active { p.text } else { p.text_secondary })
+            .when(active, |item| item.bg(p.selected))
+            .cursor_pointer()
+            .hover(|style| style.bg(p.hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.view = view;
+                cx.notify();
+            }))
+            .child(div().flex().justify_center().w_4().child(leading))
+            .child(div().flex_1().min_w_0().truncate().child(view.title()))
+            .when(count > 0, |item| {
+                item.child(
+                    div()
+                        .text_size(theme::TEXT_MINI)
+                        .font_weight(theme::WEIGHT_NORMAL)
+                        .text_color(p.text_tertiary)
+                        .child(count.to_string()),
+                )
+            })
+    }
+
+    fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let account = self.me.split('@').next().unwrap_or_default().to_string();
+        let status = if !self.queued.is_empty() {
+            format!("Jev sorts {} threads…", self.queued.len()).into()
+        } else if matches!(&self.config, Ok(config) if config.typesafe_api_key.is_none()) {
+            "Add typesafe_api_key to sort mail".into()
+        } else {
+            self.status.clone()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(SIDEBAR_WIDTH)
+            .h_full()
+            // Room for the traffic lights. This strip also moves the window.
+            .child(
+                div()
+                    .h(px(40.))
+                    .flex_none()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h_9()
+                    .pl_4()
+                    .pr_2()
+                    .child(avatar(&account, px(20.), p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(theme::WEIGHT_MEDIUM)
+                            .child(account),
+                    )
+                    .child(icon_button("compose", "square-pen", p).on_click(
+                        cx.listener(|this, _, window, cx| this.open_compose(window, cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_px()
+                    .px_2()
+                    .pt_2()
+                    .child(self.nav_item(
+                        View::Inbox,
+                        icon("inbox", p.text_tertiary).into_any_element(),
+                        p,
+                        cx,
+                    ))
+                    .child(self.nav_item(View::Action, group_icon(Group::Action, p), p, cx))
+                    .child(self.nav_item(View::Rest, group_icon(Group::Rest, p), p, cx)),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .pt_5()
+                    .pb_1()
+                    .text_size(theme::TEXT_MINI)
+                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .text_color(p.text_tertiary)
+                    .child("Labels"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_px()
+                    .px_2()
+                    .children(Category::ALL.into_iter().map(|category| {
+                        self.nav_item(
+                            View::Category(category),
+                            group_icon(Group::Category(category), p),
+                            p,
+                            cx,
+                        )
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h_10()
+                    .pl_4()
+                    .pr_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::TEXT_MINI)
+                            .text_color(p.text_tertiary)
+                            .child(status),
+                    )
+                    .child(
+                        icon_button("sign-out", "log-out", p)
+                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                    ),
+            )
+    }
+
+    fn render_row(&self, row: &Row, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let thread = match row {
+            Row::Header(group, count) => {
+                return div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h_9()
+                    .px_4()
+                    .bg(p.hover)
+                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .child(group_icon(*group, p))
+                    .child(group.title())
+                    .child(
+                        div()
+                            .font_weight(theme::WEIGHT_NORMAL)
+                            .text_color(p.text_tertiary)
+                            .child(count.to_string()),
+                    )
+                    .into_any_element();
+            }
+            Row::Thread(index) => &self.threads[*index],
+        };
+        let last = thread.last();
+        let unread = thread.unread();
+        let selected = self.selected.as_ref() == Some(&thread.id);
+        let sender = if last.from_name.is_empty() {
+            last.from_email.clone()
+        } else {
+            last.from_name.clone()
+        };
+        let id = thread.id.clone();
+        // The pill repeats the group title, so show it for categories only.
+        let category = self
+            .triage
+            .get(&thread.id)
+            .filter(|triage| !triage.needs_action());
+
+        div()
+            .id(SharedString::from(format!("thread-{id}")))
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1()
+            .mx_2()
+            .my_px()
+            .px_2()
+            .py_2()
+            .rounded(theme::RADIUS_6)
+            .cursor_pointer()
+            .when(selected, |row| row.bg(p.selected))
+            .hover(|style| style.bg(if selected { p.selected } else { p.hover }))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(&id, window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(if unread {
+                        p.brand
+                    } else {
+                        gpui_kit::transparent_black()
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(if unread {
+                                theme::WEIGHT_SEMIBOLD
+                            } else {
+                                theme::WEIGHT_MEDIUM
+                            })
+                            .child(sender),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(theme::TEXT_MINI)
+                            .text_color(p.text_tertiary)
+                            .child(short_date(last.date)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if unread {
+                                p.text_secondary
+                            } else {
+                                p.text_tertiary
+                            })
+                            .child(last.subject.clone()),
+                    )
+                    .children(triage_pill(category, p)),
+            )
+            // Lets UI tests find the row. It does nothing in release builds.
+            .test_support()
+            .into_any_element()
+    }
+
+    fn render_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let rows = self.rows();
+        let column = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(LIST_WIDTH)
+            .h_full()
+            .border_r_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(HEADER_HEIGHT)
+                    .pl_4()
+                    .pr_2()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(theme::WEIGHT_MEDIUM)
+                            .child(self.view.title()),
+                    )
+                    .child(
+                        icon_button("sync", "refresh-cw", p)
+                            .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                    ),
+            );
+        if rows.is_empty() {
+            let text = if self.syncing {
+                "Loading…"
+            } else {
+                "No mail here"
+            };
+            return column.child(empty_state("inbox", text, p));
+        }
+        column.child(
+            div()
+                .id("thread-list")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .pb_2()
+                .overflow_y_scroll()
+                .track_scroll(&self.list_scroll)
+                .children(rows.iter().map(|row| self.render_row(row, p, cx))),
+        )
+    }
+
+    fn render_detail(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let pane = div().flex().flex_col().flex_1().min_w_0().h_full();
+        let Some(thread) = self.selected_thread() else {
+            return pane.child(empty_state("mail", "No conversation selected", p));
+        };
+        let last = thread.last();
+
+        let messages = thread.messages.iter().map(|message| {
+            let name = if message.from_name.is_empty() {
+                message.from_email.clone()
+            } else {
+                message.from_name.clone()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .pt_5()
+                .border_t_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(avatar(&name, px(20.), p))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(theme::WEIGHT_MEDIUM)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.text_tertiary)
+                                .child(message.from_email.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(theme::TEXT_MINI)
+                                .text_color(p.text_tertiary)
+                                .child(short_date(message.date)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme::TEXT_REGULAR)
+                        .line_height(px(24.))
+                        .text_color(p.text_secondary)
+                        .child(message.body.clone()),
+                )
+        });
+
+        pane.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .h(HEADER_HEIGHT)
+                .pl_6()
+                .pr_2()
+                .border_b_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.text_tertiary)
+                        .child(format!("{} › {}", self.view.title(), last.subject)),
+                )
+                .child(
+                    icon_button("reply", "corner-up-left", p).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.reply.update(cx, |reply, cx| reply.focus(window, cx));
+                        },
+                    )),
+                )
+                .child(
+                    icon_button("archive", "archive", p)
+                        .on_click(cx.listener(|this, _, window, cx| this.archive(window, cx))),
+                ),
+        )
+        .child(
+            div()
+                // A new id per thread starts each thread at the top.
+                .id(SharedString::from(format!("detail-{}", thread.id)))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .max_w(px(760.))
+                        .mx_auto()
+                        .px_8()
+                        .py_8()
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_TITLE)
+                                .font_weight(theme::WEIGHT_SEMIBOLD)
+                                .child(last.subject.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .children(triage_pill(self.triage.get(&thread.id), p)),
+                        )
+                        .children(messages)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_2()
+                                .rounded(theme::RADIUS_8)
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.elevated)
+                                .child(Textarea::new(&self.reply).appearance(false))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_size(theme::TEXT_MINI)
+                                                .text_color(p.text_quaternary)
+                                                .child("⌘↵"),
+                                        )
+                                        .child(primary_button("send-reply", "Reply", p).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.send_reply(window, cx)
+                                            }),
+                                        )),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn render_compose(&self, compose: &Compose, p: Palette, cx: &mut Context<Self>) -> Div {
+        let field = |label: &'static str, state: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .border_b_1()
+                .border_color(p.border)
+                .child(div().w_12().text_color(p.text_tertiary).child(label))
+                .child(Input::new(state).appearance(false))
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .pt(px(120.))
+            .bg(p.overlay)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(640.))
+                    .h(px(420.))
+                    .rounded(theme::RADIUS_12)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .bg(p.elevated)
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(HEADER_HEIGHT)
+                            .pl_4()
+                            .pr_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_weight(theme::WEIGHT_MEDIUM)
+                                    .child("New message"),
+                            )
+                            .child(icon_button("close-compose", "x", p).on_click(
+                                cx.listener(|this, _, window, cx| this.close_compose(window, cx)),
+                            )),
+                    )
+                    .child(field("To", &compose.to))
+                    .child(field("Subject", &compose.subject))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p_2()
+                            .child(Textarea::new(&compose.body).appearance(false).h_full()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_3()
+                            .p_3()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .child(
+                                div()
+                                    .text_size(theme::TEXT_MINI)
+                                    .text_color(p.text_quaternary)
+                                    .child("⌘↵"),
+                            )
+                            .child(primary_button("send-compose", "Send", p).on_click(
+                                cx.listener(|this, _, window, cx| this.send_compose(window, cx)),
+                            )),
+                    ),
+            )
+    }
+}
+
+impl Render for Fax {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let root = div()
+            .id("fax")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .relative()
+            .flex()
+            .size_full()
+            .bg(p.bg)
+            .font_family(theme::FONT)
+            .text_size(theme::TEXT_SMALL)
+            .text_color(p.text);
+
+        if self.gmail.is_none() {
+            return root.child(self.render_welcome(p, cx));
+        }
+        root.child(self.render_sidebar(p, cx))
+            .child(
+                // Linear draws the content as a panel inset in the window.
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .my_2()
+                    .mr_2()
+                    .rounded(theme::RADIUS_8)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .overflow_hidden()
+                    .child(self.render_list(p, cx))
+                    .child(self.render_detail(p, cx)),
+            )
+            .children(
+                self.compose
+                    .as_ref()
+                    .map(|compose| self.render_compose(compose, p, cx)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro, which
+    // shadows the `#[test]` that `#[gpui_kit::test]` expands to.
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
+    };
+
+    use super::{Fax, Row, View};
+    use crate::config::Config;
+    use crate::gmail::{Gmail, Message, Thread};
+    use crate::jev::{Category, Triage};
+    use crate::oauth::Auth;
+    use crate::theme;
+
+    fn thread(id: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            messages: vec![Message {
+                id: format!("{id}-1"),
+                from_name: "Ann Lee".into(),
+                from_email: "ann@example.com".into(),
+                to: "me@example.com".into(),
+                subject: format!("Subject {id}"),
+                date: 1_700_000_000_000,
+                snippet: String::new(),
+                body: "First line\nSecond line".into(),
+                unread: false,
+                label_ids: vec!["INBOX".into()],
+                rfc_id: String::new(),
+                references: String::new(),
+                reply_to: String::new(),
+            }],
+        }
+    }
+
+    fn config() -> Config {
+        Config {
+            google_client_id: "id".into(),
+            google_client_secret: "secret".into(),
+            typesafe_api_key: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
+        let (window, fax) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Fax::new(Ok(config()), None, window, cx))
+            })
+            .unwrap()
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            // The welcome screen renders while signed out.
+            window.render_frame(cx);
+
+            fax.update(cx, |fax, cx| {
+                fax.gmail = Some(Arc::new(Gmail::new(Auth::new(config(), "token".into()))));
+                fax.me = "me@example.com".into();
+                fax.threads = vec![thread("news"), thread("todo"), thread("new")];
+                let news = Triage {
+                    action: 0.02,
+                    category: Category::Newsletter,
+                };
+                let todo = Triage {
+                    action: 0.97,
+                    category: Category::Update,
+                };
+                fax.triage.insert("news".into(), news);
+                fax.triage.insert("todo".into(), todo);
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            let order = |fax: &Fax| -> Vec<String> {
+                fax.rows()
+                    .iter()
+                    .map(|row| match row {
+                        Row::Header(group, count) => format!("{} {count}", group.title()),
+                        Row::Thread(index) => fax.threads[*index].id.clone(),
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                order(fax.read(cx)),
+                [
+                    "Action required 1",
+                    "todo",
+                    "Everything else 1",
+                    "news",
+                    "Unsorted 1",
+                    "new"
+                ]
+            );
+            assert_eq!(fax.read(cx).count(View::Category(Category::Newsletter)), 1);
+            assert_eq!(fax.read(cx).count(View::Category(Category::Update)), 0);
+
+            // j and k walk the visible order, across the sections.
+            window.press("j", cx);
+            assert_eq!(fax.read(cx).selected.as_deref(), Some("todo"));
+            window.press("j", cx);
+            assert_eq!(fax.read(cx).selected.as_deref(), Some("news"));
+            window.press("k", cx);
+            assert_eq!(fax.read(cx).selected.as_deref(), Some("todo"));
+
+            // A click on a row opens the thread.
+            window.click(SharedString::from("thread-new"), cx);
+            assert_eq!(fax.read(cx).selected.as_deref(), Some("new"));
+
+            // c opens the composer. While a text field has the focus,
+            // letters are text and not shortcuts.
+            window.press("c", cx);
+            assert!(fax.read(cx).compose.is_some());
+            window.press("k", cx);
+            assert_eq!(fax.read(cx).selected.as_deref(), Some("new"));
+            let to = fax.read(cx).compose.as_ref().unwrap().to.clone();
+            assert_eq!(to.read(cx).value(), "k");
+            window.press("escape", cx);
+            assert!(fax.read(cx).compose.is_none());
+
+            fax.update(cx, |fax, cx| {
+                fax.view = View::Rest;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(order(fax.read(cx)), ["Everything else 1", "news"]);
+        })
+        .unwrap();
+    }
+}
