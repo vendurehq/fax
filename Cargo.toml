@@ -9,6 +9,8 @@ base64 = "0.23.1"
 chrono = "0.4.45"
 dirs = "7.0.0"
 gpui-kit = "0.11.0"
+# Without the default `syntect` feature: code blocks in mail need no syntax colors.
+gpui-kit-markdown-editor = { version = "0.4.1", default-features = false }
 gpui-webview = "0.11.0"
 # The wry fork that gpui-webview builds on. gpui-webview does not re-export it.
 wry = { package = "lb-wry", version = "0.53.3" }

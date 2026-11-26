@@ -1,3 +1,4 @@
+mod compose;
 mod config;
 mod gmail;
 mod jev;
