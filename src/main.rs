@@ -1,5 +1,6 @@
 mod compose;
 mod config;
+mod contacts;
 mod gmail;
 mod jev;
 mod mail_html;

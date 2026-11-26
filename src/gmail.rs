@@ -13,6 +13,7 @@ use crate::oauth::Auth;
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const PAGE_SIZE: &str = "50";
 const FETCH_THREADS: usize = 6;
+const SENT_MESSAGES: &str = "200";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -224,25 +225,60 @@ fn parse_label(raw: &Value) -> Option<Label> {
     })
 }
 
+/// The HTML signature of the default send-as address, or of the primary one.
+fn parse_signature(send_as: &Value) -> Option<String> {
+    let entries = send_as["sendAs"].as_array()?;
+    let flagged = |flag: &str| entries.iter().find(|entry| entry[flag] == true);
+    let signature = flagged("isDefault").or_else(|| flagged("isPrimary"))?["signature"].as_str()?;
+    (!signature.trim().is_empty()).then(|| signature.to_string())
+}
+
 pub struct Draft<'a> {
-    pub to: &'a str,
+    /// Each item is one address or `Name <address>`.
+    pub to: &'a [String],
+    pub cc: &'a [String],
+    pub bcc: &'a [String],
     pub subject: &'a str,
+    /// Plain text. It is the fallback part when `html` is set.
     pub body: &'a str,
+    pub html: Option<&'a str>,
     /// The message that this draft answers.
     pub reply_to: Option<&'a Message>,
+}
+
+/// A boundary cannot occur in base64 text, because `_` and `-` are not in its alphabet.
+const BOUNDARY: &str = "=_fax_alternative_-";
+
+fn push_base64_part(out: &mut String, content_type: &str, text: &str) {
+    out.push_str(&format!(
+        "Content-Type: {content_type}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    ));
+    for line in STANDARD.encode(text).as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push_str("\r\n");
+    }
 }
 
 impl Draft<'_> {
     /// RFC 5322 text for `messages.send`.
     fn rfc822(&self) -> String {
         let one_line = |text: &str| text.replace(['\r', '\n'], " ");
+        let address_list = |list: &[String]| one_line(&list.join(", "));
         let subject = one_line(self.subject);
         let subject = if subject.is_ascii() {
             subject
         } else {
             format!("=?UTF-8?B?{}?=", STANDARD.encode(subject))
         };
-        let mut out = format!("To: {}\r\nSubject: {subject}\r\n", one_line(self.to));
+        let mut out = format!("To: {}\r\n", address_list(self.to));
+        if !self.cc.is_empty() {
+            out.push_str(&format!("Cc: {}\r\n", address_list(self.cc)));
+        }
+        // Gmail removes the Bcc header when it sends the message.
+        if !self.bcc.is_empty() {
+            out.push_str(&format!("Bcc: {}\r\n", address_list(self.bcc)));
+        }
+        out.push_str(&format!("Subject: {subject}\r\n"));
         if let Some(original) = self.reply_to.filter(|m| !m.rfc_id.is_empty()) {
             let references = format!("{} {}", original.references, original.rfc_id);
             out.push_str(&format!(
@@ -251,14 +287,19 @@ impl Draft<'_> {
                 references.trim()
             ));
         }
-        out.push_str(
-            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\
-             Content-Transfer-Encoding: base64\r\n\r\n",
-        );
-        let body = STANDARD.encode(self.body);
-        for line in body.as_bytes().chunks(76) {
-            out.push_str(std::str::from_utf8(line).unwrap());
-            out.push_str("\r\n");
+        out.push_str("MIME-Version: 1.0\r\n");
+        match self.html {
+            None => push_base64_part(&mut out, "text/plain", self.body),
+            Some(html) => {
+                out.push_str(&format!(
+                    "Content-Type: multipart/alternative; boundary=\"{BOUNDARY}\"\r\n\r\n"
+                ));
+                out.push_str(&format!("--{BOUNDARY}\r\n"));
+                push_base64_part(&mut out, "text/plain", self.body);
+                out.push_str(&format!("--{BOUNDARY}\r\n"));
+                push_base64_part(&mut out, "text/html", html);
+                out.push_str(&format!("--{BOUNDARY}--\r\n"));
+            }
         }
         out
     }
@@ -377,6 +418,68 @@ impl Gmail {
         Ok(())
     }
 
+    pub fn signature(&self) -> Result<Option<String>> {
+        let send_as: Value = self.get("/settings/sendAs", &[])?;
+        Ok(parse_signature(&send_as))
+    }
+
+    /// Raw To, Cc and Bcc header values of the newest sent messages.
+    pub fn sent_recipients(&self) -> Result<Vec<String>> {
+        let list: Value = self.get(
+            "/messages",
+            &[("labelIds", "SENT"), ("maxResults", SENT_MESSAGES)],
+        )?;
+        let ids: Vec<&str> = list["messages"]
+            .as_array()
+            .map(|messages| messages.iter().filter_map(|m| m["id"].as_str()).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let chunk_size = ids.len().div_ceil(FETCH_THREADS);
+        let fetched: Result<Vec<Vec<Vec<String>>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = ids
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|id| {
+                                let path = format!("/messages/{id}");
+                                let raw: RawMessage = self.get(
+                                    &path,
+                                    &[
+                                        ("format", "metadata"),
+                                        ("metadataHeaders", "To"),
+                                        ("metadataHeaders", "Cc"),
+                                        ("metadataHeaders", "Bcc"),
+                                    ],
+                                )?;
+                                Ok(raw
+                                    .payload
+                                    .headers
+                                    .into_iter()
+                                    .filter(|h| {
+                                        ["To", "Cc", "Bcc"]
+                                            .iter()
+                                            .any(|name| h.name.eq_ignore_ascii_case(name))
+                                    })
+                                    .map(|h| h.value)
+                                    .collect())
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("fetch worker panicked"))
+                .collect()
+        });
+        Ok(fetched?.into_iter().flatten().flatten().collect())
+    }
+
     pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
         let mut body = json!({ "raw": URL_SAFE.encode(draft.rfc822()) });
         if let Some(thread_id) = thread_id {
@@ -492,14 +595,26 @@ mod tests {
         );
     }
 
+    fn draft<'a>(to: &'a [String], body: &'a str) -> Draft<'a> {
+        Draft {
+            to,
+            cc: &[],
+            bcc: &[],
+            subject: "Hi",
+            body,
+            html: None,
+            reply_to: None,
+        }
+    }
+
     #[test]
     fn builds_a_threaded_reply() {
         let thread = parse_thread(serde_json::from_value(thread_json()).unwrap()).unwrap();
+        let to = ["ann@example.com\r\nBcc: evil@example.com".to_string()];
         let draft = Draft {
-            to: "ann@example.com\r\nBcc: evil@example.com",
             subject: "Re: Contract ✓",
-            body: "Signed. Grüße",
             reply_to: Some(thread.last()),
+            ..draft(&to, "Signed. Grüße")
         };
         let raw = draft.rfc822();
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
@@ -507,9 +622,121 @@ mod tests {
         assert!(headers.contains("In-Reply-To: <abc@example.com>\r\n"));
         assert!(headers.contains("References: <abc@example.com>\r\n"));
         assert!(headers.contains("Subject: =?UTF-8?B?"));
+        assert!(headers.contains("Content-Type: text/plain; charset=UTF-8\r\n"));
+        assert!(!headers.contains("Cc:") && !headers.contains("\r\nBcc:"));
         assert_eq!(
             STANDARD.decode(body.trim()).unwrap(),
             "Signed. Grüße".as_bytes()
         );
+    }
+
+    #[test]
+    fn keeps_the_plain_message_unchanged() {
+        let to = ["ann@example.com".to_string()];
+        assert_eq!(
+            draft(&to, "Hello").rfc822(),
+            "To: ann@example.com\r\nSubject: Hi\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=UTF-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nSGVsbG8=\r\n"
+        );
+    }
+
+    #[test]
+    fn builds_a_multipart_message() {
+        let to = [
+            "Ann Lee <ann@example.com>".to_string(),
+            "bob@example.com".to_string(),
+        ];
+        let draft = Draft {
+            html: Some("<p>Hällo</p>"),
+            ..draft(&to, "Hällo")
+        };
+        let raw = draft.rfc822();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("To: Ann Lee <ann@example.com>, bob@example.com\r\n"));
+        assert!(headers.ends_with(&format!(
+            "Content-Type: multipart/alternative; boundary=\"{BOUNDARY}\""
+        )));
+        let parts: Vec<&str> = body.split(&format!("--{BOUNDARY}")).collect();
+        assert_eq!(parts.len(), 4, "{body}");
+        assert!(parts[3].starts_with("--"));
+        let decode = |part: &str| {
+            let (headers, text) = part.trim().split_once("\r\n\r\n").unwrap();
+            let text = text.replace("\r\n", "");
+            (
+                headers.to_string(),
+                String::from_utf8(STANDARD.decode(text).unwrap()).unwrap(),
+            )
+        };
+        let (plain_headers, plain) = decode(parts[1]);
+        let (html_headers, html) = decode(parts[2]);
+        assert!(plain_headers.starts_with("Content-Type: text/plain; charset=UTF-8"));
+        assert!(html_headers.starts_with("Content-Type: text/html; charset=UTF-8"));
+        assert!(plain_headers.contains("Content-Transfer-Encoding: base64"));
+        assert!(html_headers.contains("Content-Transfer-Encoding: base64"));
+        assert_eq!((plain.as_str(), html.as_str()), ("Hällo", "<p>Hällo</p>"));
+    }
+
+    #[test]
+    fn writes_cc_and_bcc_only_when_set() {
+        let to = ["ann@example.com".to_string()];
+        let cc = [
+            "bob@example.com".to_string(),
+            "Cy <cy@example.com>".to_string(),
+        ];
+        let bcc = ["dee@example.com".to_string()];
+        let raw = Draft {
+            cc: &cc,
+            bcc: &bcc,
+            ..draft(&to, "Hi")
+        }
+        .rfc822();
+        assert!(raw.contains("\r\nCc: bob@example.com, Cy <cy@example.com>\r\n"));
+        assert!(raw.contains("\r\nBcc: dee@example.com\r\n"));
+        let raw = draft(&to, "Hi").rfc822();
+        assert!(!raw.contains("Cc:") && !raw.contains("Bcc:"));
+    }
+
+    #[test]
+    fn blocks_header_injection_in_cc() {
+        let to = ["ann@example.com".to_string()];
+        let cc = ["bob@example.com\r\nBcc: evil@example.com".to_string()];
+        let raw = Draft {
+            cc: &cc,
+            ..draft(&to, "Hi")
+        }
+        .rfc822();
+        let (headers, _) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("\r\nCc: bob@example.com  Bcc: evil@example.com\r\n"));
+        assert!(!headers.contains("\r\nBcc:"));
+    }
+
+    #[test]
+    fn picks_the_default_signature() {
+        let send_as = json!({"sendAs": [
+            {"sendAsEmail": "a@example.com", "isPrimary": true, "signature": "<b>Primary</b>"},
+            {"sendAsEmail": "b@example.com", "isDefault": true, "signature": "<i>Default</i>"},
+        ]});
+        assert_eq!(parse_signature(&send_as).as_deref(), Some("<i>Default</i>"));
+    }
+
+    #[test]
+    fn falls_back_to_the_primary_signature() {
+        let send_as = json!({"sendAs": [
+            {"sendAsEmail": "b@example.com", "signature": "<i>Alias</i>"},
+            {"sendAsEmail": "a@example.com", "isPrimary": true, "signature": "<b>Primary</b>"},
+        ]});
+        assert_eq!(parse_signature(&send_as).as_deref(), Some("<b>Primary</b>"));
+    }
+
+    #[test]
+    fn treats_an_empty_signature_as_none() {
+        let empty = json!({"sendAs": [
+            {"sendAsEmail": "a@example.com", "isDefault": true, "isPrimary": true, "signature": ""},
+        ]});
+        assert_eq!(parse_signature(&empty), None);
+        let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isDefault": true}]});
+        assert_eq!(parse_signature(&missing), None);
+        assert_eq!(parse_signature(&json!({})), None);
     }
 }
