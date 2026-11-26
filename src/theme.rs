@@ -24,7 +24,8 @@ pub const RADIUS_8: Pixels = px(8.);
 pub const RADIUS_12: Pixels = px(12.);
 
 // Linear uses Inter Variable at 400, 510 and 590. The bundled static
-// fonts are the nearest cuts: Regular, Medium and SemiBold.
+// fonts are the nearest cuts: Regular, Medium and SemiBold, each also in
+// italic.
 pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
@@ -126,10 +127,13 @@ pub fn palette(cx: &App) -> Palette {
 }
 
 pub fn load_fonts(cx: &App) {
-    let fonts: [&'static [u8]; 3] = [
+    let fonts: [&'static [u8]; 6] = [
         include_bytes!("../assets/fonts/Inter-Regular.ttf"),
         include_bytes!("../assets/fonts/Inter-Medium.ttf"),
         include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../assets/fonts/Inter-Italic.ttf"),
+        include_bytes!("../assets/fonts/Inter-MediumItalic.ttf"),
+        include_bytes!("../assets/fonts/Inter-SemiBoldItalic.ttf"),
     ];
     cx.text_system()
         .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
