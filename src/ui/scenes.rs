@@ -13,6 +13,7 @@ use anyhow::Result;
 use gpui_kit::*;
 
 use super::Fax;
+use crate::compose::Composer;
 use crate::demo;
 use crate::gmail::Gmail;
 
@@ -25,6 +26,8 @@ pub enum Step {
     Type(&'static str),
     /// Put Markdown into the body of the open composer.
     Body(&'static str),
+    /// Scroll the body of the open composer to this fraction of its range.
+    Scroll(f32),
 }
 
 pub struct Scene {
@@ -114,6 +117,32 @@ pub const SCENES: &[Scene] = &[
             Press("tab"),
             Body(LONG_BODY),
             Press("cmd-down"),
+            // The caret is at the end of the text. The signature is below it.
+            Scroll(1.),
+        ],
+    },
+    Scene {
+        name: "compose-long-top",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Notes from the Halden workshop"),
+            Press("tab"),
+            Body(LONG_BODY),
+            Press("cmd-up"),
+        ],
+    },
+    Scene {
+        name: "compose-long-middle",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Notes from the Halden workshop"),
+            Press("tab"),
+            Body(LONG_BODY),
+            Scroll(0.5),
         ],
     },
     Scene {
@@ -125,6 +154,37 @@ pub const SCENES: &[Scene] = &[
             Body("Budget for the Halden project"),
             Press("cmd-k"),
             Type("https://example.com/halden"),
+        ],
+    },
+    // Markdown typed key by key, as a person types it, with the shortcuts.
+    Scene {
+        name: "compose-markdown",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden notes"),
+            Press("tab"),
+            Type("# Plan"),
+            Press("enter"),
+            Type("We keep *one* date and **two** rooms, see [the plan](https://example.com/plan)."),
+            Press("enter"),
+            Type("Run `cargo test` first, then "),
+            Press("cmd-i"),
+            Type("ask Theo"),
+            Press("cmd-i"),
+            Type(" for the "),
+            Press("cmd-k"),
+            Type("https://example.com/budget"),
+            Press("enter"),
+            Type("."),
+            Press("enter"),
+            Type("- Rooms"),
+            Press("enter"),
+            Type("Catering"),
+            Press("enter"),
+            Press("enter"),
+            Type("> Maya asked for a ***final*** list."),
         ],
     },
     Scene {
@@ -180,7 +240,7 @@ impl Fax {
         fax.threads = fixture.threads;
         fax.triage = fixture.triage;
         fax.contacts = Rc::new(fixture.contacts.into());
-        fax.signature = Some(demo::SIGNATURE.into());
+        fax.set_signature(Some(demo::SIGNATURE.into()), window, cx);
         fax.status = "Demo data".into();
 
         let progress = Arc::new(AtomicUsize::new(0));
@@ -195,6 +255,10 @@ impl Fax {
             };
             let draw = || view.map(draw).unwrap_or_default();
             draw();
+            // A composer that opens before the snapshot shows the text.
+            while this.read_with(cx, |fax, _| fax.signature_rendering)? {
+                cx.background_executor().timer(FRAME).await;
+            }
             for step in scene.steps {
                 cx.background_executor().timer(STEP_PAUSE).await;
                 progress.fetch_add(1, Ordering::Relaxed);
@@ -257,14 +321,20 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
             }
         }
         Body(markdown) => {
-            let composer = this.read_with(cx, |fax, _| {
-                fax.compose.as_ref().map(|compose| compose.view.clone())
-            })?;
-            let composer = composer.expect("the composer is open");
-            composer.update(cx, |composer, cx| composer.set_body(markdown, cx));
+            composer(this, cx)?.update(cx, |composer, cx| composer.set_body(markdown, cx))
+        }
+        Scroll(fraction) => {
+            composer(this, cx)?.update(cx, |composer, cx| composer.scroll_body(*fraction, cx))
         }
     }
     Ok(())
+}
+
+fn composer(this: &WeakEntity<Fax>, cx: &App) -> Result<Entity<Composer>> {
+    let composer = this.read_with(cx, |fax, _| {
+        fax.compose.as_ref().map(|compose| compose.view.clone())
+    })?;
+    Ok(composer.expect("the composer is open"))
 }
 
 fn ns_view(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {

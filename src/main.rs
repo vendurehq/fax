@@ -8,6 +8,7 @@ mod mail_html;
 mod markdown;
 mod net;
 mod oauth;
+mod signature;
 mod store;
 mod theme;
 mod ui;

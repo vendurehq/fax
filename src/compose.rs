@@ -9,9 +9,12 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use markdown_editor::{BlockEditor, BlockEditorEvent, BlockEditorState, SubmitPolicy};
+use markdown_editor::{
+    BlockEditor, BlockEditorEvent, BlockEditorState, BlockPosition, BlockSelection, SubmitPolicy,
+};
 
 use crate::markdown;
+use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
 const SUGGESTIONS: usize = 6;
@@ -88,13 +91,6 @@ struct Popup {
     selected: usize,
 }
 
-struct Signature {
-    html: String,
-    text: String,
-    /// The text without link marks, for the dialog.
-    preview: String,
-}
-
 struct Confirm {
     focus: FocusHandle,
     /// Gets the focus back when the user keeps editing.
@@ -125,7 +121,7 @@ impl EventEmitter<ComposerEvent> for Composer {}
 impl Composer {
     pub fn new(
         suggest: Suggest,
-        signature: Option<String>,
+        signature: Option<Signature>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -189,16 +185,7 @@ impl Composer {
             subject,
             body,
             body_scroll,
-            signature: signature.map(|html| Signature {
-                text: html_to_text(&html),
-                preview: html2text::config::with_decorator(
-                    html2text::render::TrivialDecorator::new(),
-                )
-                .string_from_read(html.as_bytes(), 10_000)
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default(),
-                html,
-            }),
+            signature,
             popup: None,
             link: None,
             confirm: None,
@@ -208,6 +195,13 @@ impl Composer {
 
     fn field(&mut self, field: Field) -> &mut AddressField {
         &mut self.fields[field as usize]
+    }
+
+    /// Scroll the body to `fraction` of its range. The demo scenes use it.
+    pub fn scroll_body(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let max = self.body_scroll.max_offset().y;
+        self.body_scroll.set_offset(point(px(0.), -max * fraction));
+        cx.notify();
     }
 
     fn address_event(
@@ -388,8 +382,12 @@ impl Composer {
                 let url = input.read(cx).value().to_string();
                 this.link = None;
                 this.body.update(cx, |body, cx| {
+                    let end = insert_link_text(body, url.trim(), cx);
                     // An empty URL removes the link.
                     body.set_link(Some(&url), cx);
+                    if let Some(end) = end {
+                        let _ = body.set_selection(BlockSelection::caret(end), cx);
+                    }
                     body.focus(window, cx);
                 });
                 cx.notify();
@@ -506,11 +504,32 @@ impl Composer {
     }
 }
 
-fn html_to_text(html: &str) -> String {
-    html2text::config::plain_no_decorate()
-        .string_from_read(html.as_bytes(), 10_000)
-        .map(|text| text.trim().to_string())
-        .unwrap_or_default()
+/// With no selection and no link at the caret, a link has no text. Then
+/// insert the URL as its text and select it, so that `set_link` links it.
+/// Return the end of the inserted text.
+fn insert_link_text(
+    body: &mut BlockEditorState,
+    url: &str,
+    cx: &mut Context<BlockEditorState>,
+) -> Option<BlockPosition> {
+    let BlockSelection::Text { anchor, head } = body.selection().clone() else {
+        return None;
+    };
+    if url.is_empty() || anchor != head || body.link_at_caret().is_some() {
+        return None;
+    }
+    let mut caret = body.capture_caret().ok()?;
+    body.replace_captured(&mut caret, url, cx).ok()?;
+    let end = BlockPosition::new(head.block, head.offset + url.len());
+    body.set_selection(
+        BlockSelection::Text {
+            anchor: BlockPosition::new(head.block, head.offset),
+            head: end,
+        },
+        cx,
+    )
+    .ok()?;
+    Some(end)
 }
 
 /// Split at commas, semicolons and line breaks outside quotes and `<…>`.
@@ -903,8 +922,24 @@ impl Render for Composer {
                 ),
             );
         // The signature follows the text, as in the sent mail, and scrolls
-        // with it.
+        // with it. Without a snapshot, it shows as text.
         let signature = self.signature.as_ref().map(|signature| {
+            let content = match &signature.snapshot {
+                Some(snapshot) => div()
+                    .flex_none()
+                    .rounded(theme::RADIUS_8)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        img(snapshot.image.clone())
+                            .w(snapshot.size.width)
+                            .h(snapshot.size.height)
+                            .rounded(theme::RADIUS_8),
+                    ),
+                None => div()
+                    .text_color(p.text_tertiary)
+                    .child(signature.text.clone()),
+            };
             div()
                 .flex()
                 .flex_none()
@@ -912,8 +947,7 @@ impl Render for Composer {
                 .gap_2()
                 .px(PADDING_X)
                 .pt(px(16.))
-                .text_color(p.text_tertiary)
-                .child(div().flex_1().child(signature.preview.clone()))
+                .child(div().flex().flex_1().min_w_0().child(content))
                 .child(
                     div()
                         .id("compose-remove-signature")
@@ -1048,8 +1082,8 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Entity, Focusable as _, SharedString, TestAppContext,
-        WindowAppearance, WindowOptions,
+        AnyWindowHandle, AppContext as _, ClipboardItem, Entity, Focusable as _, SharedString,
+        TestAppContext, WindowAppearance, WindowOptions,
     };
 
     use super::{
@@ -1071,7 +1105,7 @@ mod tests {
         cx: &mut TestAppContext,
         signature: Option<&str>,
     ) -> (AnyWindowHandle, Entity<Composer>, Events) {
-        let signature = signature.map(str::to_string);
+        let signature = signature.map(|html| super::Signature::new(html.into()));
         let (window, composer) = cx.update(|cx| {
             gpui_kit::init(cx);
             init(cx);
@@ -1326,6 +1360,197 @@ mod tests {
         assert!(step(cx, window, |window, cx| {
             body.focus_handle(cx).contains_focused(window, cx)
         }));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Key {
+        Type(&'static str),
+        Press(&'static str),
+        Paste(&'static str),
+    }
+
+    /// Write the body one key at a time, as a person does. Return the
+    /// Markdown source of the editor and the HTML that Send gives.
+    fn write_body(cx: &mut TestAppContext, keys: &[Key]) -> (String, String) {
+        let (window, composer, events) = open(cx, None);
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        for key in keys {
+            match key {
+                Key::Type(text) => input(cx, window, text),
+                Key::Press(key) => press(cx, window, key),
+                Key::Paste(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    press(cx, window, "cmd-v");
+                }
+            }
+        }
+        let source = cx.read(|cx| composer.read(cx).body.read(cx).source().trim().to_string());
+        press(cx, window, "cmd-enter");
+        let html = match events.borrow().as_slice() {
+            [ComposerEvent::Send(outgoing)] => outgoing.html.clone(),
+            other => panic!("no send: {other:?}"),
+        };
+        (source, html)
+    }
+
+    #[gpui_kit::test]
+    fn writes_markdown_in_the_body(cx: &mut TestAppContext) {
+        use Key::*;
+        // From the end of "a word b", select "word".
+        const SELECT_WORD: [Key; 3] = [Press("left"), Press("left"), Press("alt-shift-left")];
+        let cases: Vec<(&str, Vec<Key>, &str, &str)> = vec![
+            (
+                "typed italic",
+                vec![Type("a *word* b")],
+                "a *word* b",
+                "a <em>word</em> b",
+            ),
+            (
+                "cmd-i on a selection",
+                [
+                    vec![Type("a word b")],
+                    SELECT_WORD.to_vec(),
+                    vec![Press("cmd-i")],
+                ]
+                .concat(),
+                "a *word* b",
+                "a <em>word</em> b",
+            ),
+            (
+                "cmd-i, then typed",
+                vec![Type("a "), Press("cmd-i"), Type("word")],
+                "a *word*",
+                "a <em>word</em>",
+            ),
+            (
+                "typed bold",
+                vec![Type("a **word** b")],
+                "a **word** b",
+                "a <strong>word</strong> b",
+            ),
+            (
+                "cmd-b, then typed",
+                vec![Type("a "), Press("cmd-b"), Type("word")],
+                "a **word**",
+                "a <strong>word</strong>",
+            ),
+            (
+                "bold in italic",
+                vec![Type("*a **b** c*")],
+                "*a **b** c*",
+                "<em>a <strong>b</strong> c</em>",
+            ),
+            (
+                "bold italic",
+                vec![Type("***word***")],
+                "***word***",
+                "<em><strong>word</strong></em>",
+            ),
+            (
+                "italic in a word",
+                vec![Type("un*believ*able")],
+                "un*believ*able",
+                "un<em>believ</em>able",
+            ),
+            (
+                "typed link",
+                vec![Type("see [docs](https://example.com) now")],
+                "see [docs](https://example.com) now",
+                "see <a href=\"https://example.com\">docs</a> now",
+            ),
+            (
+                "cmd-k on a selection",
+                [
+                    vec![Type("a word b")],
+                    SELECT_WORD.to_vec(),
+                    vec![Press("cmd-k"), Type("https://example.com"), Press("enter")],
+                ]
+                .concat(),
+                "a [word](https://example.com) b",
+                "a <a href=\"https://example.com\">word</a> b",
+            ),
+            (
+                "cmd-k with no selection",
+                vec![
+                    Type("see "),
+                    Press("cmd-k"),
+                    Type("https://example.com"),
+                    Press("enter"),
+                    Type(" now"),
+                ],
+                "see <https://example.com> now",
+                "see <a href=\"https://example.com\">https://example.com</a> now",
+            ),
+            (
+                "cmd-k with a URL without a scheme",
+                vec![
+                    Type("see "),
+                    Press("cmd-k"),
+                    Type("example.com"),
+                    Press("enter"),
+                ],
+                "see [example.com](example.com)",
+                "see <a href=\"https://example.com\">example.com</a>",
+            ),
+            (
+                "typed URL",
+                vec![Type("see https://example.com now")],
+                "see https://example.com now",
+                "see <a href=\"https://example.com\">https://example.com</a> now",
+            ),
+            (
+                "pasted URL",
+                vec![Type("see "), Paste("https://example.com")],
+                "see https://example.com",
+                "see <a href=\"https://example.com\">https://example.com</a>",
+            ),
+            (
+                "inline code",
+                vec![Type("run `ls` now")],
+                "run `ls` now",
+                ">ls</code> now",
+            ),
+            ("heading", vec![Type("# Title")], "# Title", ">Title</h1>"),
+            (
+                "bullets",
+                vec![Type("- one"), Press("enter"), Type("two")],
+                "- one\n- two",
+                "<li>one</li><li>two</li></ul>",
+            ),
+            (
+                "numbered list",
+                vec![Type("1. one"), Press("enter"), Type("two")],
+                "1. one\n2. two",
+                "<li>one</li><li>two</li></ol>",
+            ),
+            (
+                "quote",
+                vec![Type("> said")],
+                "> said",
+                "#555555\"><p style=\"margin:0 0 12px\">said</p></blockquote>",
+            ),
+            (
+                "code block",
+                vec![Type("```"), Press("enter"), Type("let a = 1;")],
+                "```\nlet a = 1;\n```",
+                ">let a = 1;",
+            ),
+            (
+                "pasted Markdown",
+                vec![Paste(
+                    "# Plan\n\nA *b* **c** [d](https://example.com)\n\n- e\n- f",
+                )],
+                "# Plan\n\nA *b* **c** [d](https://example.com)\n\n- e\n- f",
+                "A <em>b</em> <strong>c</strong> <a href=\"https://example.com\">d</a>",
+            ),
+        ];
+        for (name, keys, source, html) in cases {
+            let (got_source, got_html) = write_body(cx, &keys);
+            assert_eq!(got_source, source, "{name}: source");
+            assert!(got_html.contains(html), "{name}: {got_html}");
+        }
     }
 
     #[gpui_kit::test]

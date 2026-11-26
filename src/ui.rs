@@ -20,6 +20,7 @@ use crate::jev::{self, Category, Triage};
 use crate::mail_html;
 use crate::net;
 use crate::oauth::{self, Auth};
+use crate::signature::{self, Signature};
 use crate::store::TriageCache;
 use crate::theme::{self, Palette, palette};
 
@@ -138,8 +139,13 @@ pub struct Fax {
     /// Address book for the composer. Set once per session, when the
     /// sent mail has loaded.
     contacts: Rc<OnceCell<Contacts>>,
-    /// The default Gmail signature as HTML.
-    signature: Option<String>,
+    /// The default Gmail signature.
+    signature: Option<Signature>,
+    /// Set while the snapshot of the signature renders.
+    signature_rendering: bool,
+    _signature_task: Task<()>,
+    /// The window of the app. The signature renders in it.
+    window: AnyWindowHandle,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -198,6 +204,9 @@ impl Fax {
             compose: None,
             contacts: Rc::default(),
             signature: None,
+            signature_rendering: false,
+            _signature_task: Task::ready(()),
+            window: window.window_handle(),
             web: None,
             images: false,
             _subscriptions: subscriptions,
@@ -250,14 +259,17 @@ impl Fax {
     /// Load the signature. It is cheap and only helps the composer, so it
     /// loads apart from the sync.
     fn load_signature(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
+        let window = self.window;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { gmail.signature() })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(signature) => this.signature = signature,
-                Err(error) => this.set_status(format!("No signature: {error}"), cx),
+            cx.update_window(window, |_, window, cx| {
+                this.update(cx, |this, cx| match result {
+                    Ok(signature) => this.set_signature(signature, window, cx),
+                    Err(error) => this.set_status(format!("No signature: {error}"), cx),
+                })
             })
             .ok();
         })
@@ -310,6 +322,33 @@ impl Fax {
             .ok();
         })
         .detach();
+    }
+
+    /// Set the signature and render its snapshot. A composer that opens
+    /// before the snapshot is ready shows the signature as text.
+    fn set_signature(&mut self, html: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.signature = html.map(Signature::new);
+        self.signature_rendering = self.signature.is_some();
+        let Some(signature) = &self.signature else {
+            self._signature_task = Task::ready(());
+            return;
+        };
+        let render = signature::render(&signature.html, window, cx);
+        self._signature_task = cx.spawn(async move |this, cx| {
+            let result = render.await;
+            this.update(cx, |this, _| {
+                this.signature_rendering = false;
+                match result {
+                    Ok(snapshot) => {
+                        if let Some(signature) = &mut this.signature {
+                            signature.snapshot = Some(snapshot);
+                        }
+                    }
+                    Err(error) => eprintln!("signature: {error:#}"),
+                }
+            })
+            .ok();
+        });
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
@@ -883,6 +922,11 @@ impl Fax {
     }
 
     fn modify(&mut self, id: &str, add: Vec<String>, remove: Vec<String>, cx: &mut Context<Self>) {
+        // Demo mode has no configuration. It keeps the change in the
+        // fixture data and shows no network error.
+        if self.config.is_err() {
+            return;
+        }
         let Some(gmail) = self.gmail.clone() else {
             return;
         };

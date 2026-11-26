@@ -39,8 +39,11 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `compose-empty` | A new, empty message |
 | `compose-filled` | Chips in To and Cc, a subject, a body with each Markdown format, the signature |
 | `compose-chips` | Six chips on four lines in To, one with a long address that truncates, and an invalid address in red |
-| `compose-long` | A long body, scrolled to its end, between the fixed header and footer |
+| `compose-long-top` | A long body at the top of its scroll range. The signature is below the visible part |
+| `compose-long-middle` | A long body in the middle of its scroll range. The footer cuts the signature |
+| `compose-long` | A long body and the signature, scrolled to the end, between the fixed header and footer |
 | `compose-link` | The link field (`⌘K`) open below the body, with a URL typed |
+| `compose-markdown` | Markdown typed key by key, with `⌘I` and with `⌘K` and no selection |
 | `compose-suggestions` | `an` typed in To, with the suggestions open |
 | `compose-discard` | The prompt to discard the message |
 | `reply` | Text in the reply box of an open thread |
@@ -58,7 +61,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)` and `Body(markdown)`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)` and `Scroll(fraction)`. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
@@ -70,6 +73,6 @@ The test `plays_each_scene` plays each scene headless. Run `cargo test` after yo
 - The mouse pointer is never over the window, so an image shows no hover state.
 - GPUI does not draw a window outside the displays on its own. The capture draws a frame after each step and while it settles (`draw` in `src/ui/scenes.rs`).
 - The dates in the list are relative to today. The text of an older date changes each day.
-- When a scene opens an unread thread, the app tries to mark it as read in Gmail. Demo mode has no network, so the sidebar shows "Demo mode has no network". This is expected.
+- Before the first step, a scene waits until the snapshot of the signature is ready, so that the compose scenes show the signature as an image.
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".
 - If a scene does not finish in 20 seconds, the app prints the step where it stopped and exits with status 1.
