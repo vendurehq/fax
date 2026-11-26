@@ -84,7 +84,7 @@ In a new message:
 | `Tab` / `⇧Tab` | Next or previous field: To, Cc, Bcc, Subject, body. In the body, they indent list items |
 | `⌘⇧C` / `⌘⇧B` | Show Cc or Bcc |
 | `⌘B` / `⌘I` / `⌘E` | Bold, italic or inline code |
-| `⌘K` | Add, change or remove a link. Enter applies it |
+| `⌘K` | Add, change or remove a link. Enter applies it. With no selection, the URL becomes the link text |
 | `Esc` | Close the suggestions or the link field, then close the message |
 
 ## Limits
