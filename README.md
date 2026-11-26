@@ -104,3 +104,7 @@ cargo test
 ```
 
 The tests include headless UI tests of the inbox sections, the keyboard and the composer. The Inter font in `assets/fonts` has the SIL Open Font License (`assets/fonts/OFL.txt`).
+
+### Screenshots
+
+`cargo run -- --demo inbox` starts the app with invented fixture data and no network. `scripts/screenshot all --both` renders each scene to a PNG file in `screenshots/`, in dark and light. A change to the UI must be checked on these images. `AGENTS.md` gives the rule, the scenes and the limits.
