@@ -179,6 +179,13 @@ pub const SCENES: &[Scene] = &[
             Press("enter"),
             Type("."),
             Press("enter"),
+            // A step types all its keys in one update. The dialog converts
+            // an underscore span after the update, so the closing `_` ends
+            // its step.
+            Type("Use _italic_"),
+            Type(" or __bold__"),
+            Type(" with underscores, but snake_case_name stays."),
+            Press("enter"),
             Type("- Rooms"),
             Press("enter"),
             Type("Catering"),
