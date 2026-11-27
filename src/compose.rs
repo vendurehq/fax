@@ -1,6 +1,7 @@
 //! The dialog for a new message. It takes its contacts and the signature as
 //! plain inputs and reports the finished message as a `ComposerEvent`.
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::Icon;
@@ -10,7 +11,8 @@ use gpui_kit::component::input::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use markdown_editor::{
-    BlockEditor, BlockEditorEvent, BlockEditorState, BlockPosition, BlockSelection, SubmitPolicy,
+    BlockEditor, BlockEditorEvent, BlockEditorState, BlockKind, BlockPosition, BlockSelection,
+    EditOrigin, EditorCommand, MarkChange, MarkKind, MarkState, SubmitPolicy,
 };
 
 use crate::markdown;
@@ -167,7 +169,12 @@ impl Composer {
             &body,
             window,
             |this, _, event: &BlockEditorEvent, window, cx| match event {
-                BlockEditorEvent::Changed { .. } => cx.notify(),
+                BlockEditorEvent::Changed { origin, .. } => {
+                    if *origin == EditOrigin::Typing {
+                        this.body.update(cx, apply_underscore_rule);
+                    }
+                    cx.notify()
+                }
                 BlockEditorEvent::SubmitRequested => this.send(window, cx),
                 BlockEditorEvent::EditLinkRequested { url } => {
                     this.open_link(url.clone(), window, cx)
@@ -534,6 +541,92 @@ fn insert_link_text(
 
 /// Split at commas, semicolons and line breaks outside quotes and `<…>`.
 /// The last part is the text after the last separator.
+/// The editor has input rules for `*x*` and `**x**`, but not for `_x_` and
+/// `__x__`. This gives the underscore forms the same behavior. Each step is
+/// a separate edit, so three undo steps give back the typed text.
+fn apply_underscore_rule(body: &mut BlockEditorState, cx: &mut Context<BlockEditorState>) {
+    let Some(caret) = body.model().caret() else {
+        return;
+    };
+    if body.block_kind_at_caret() == Some(BlockKind::CodeBlock) {
+        return;
+    }
+    let document = body.model().document();
+    let Some(text) = document.block(caret.block).and_then(|block| block.text()) else {
+        return;
+    };
+    let Some((open, close, kind)) = underscore_span(text, caret.offset) else {
+        return;
+    };
+    let at = |offset| BlockPosition::new(caret.block, offset);
+    let select = |range: Range<usize>| BlockSelection::Text {
+        anchor: at(range.start),
+        head: at(range.end),
+    };
+    // Nothing happens in inline code.
+    let _ = body.set_selection(select(open.start..close.end), cx);
+    if body.model().mark_state(MarkKind::Code) != MarkState::Off {
+        let _ = body.set_selection(BlockSelection::caret(caret), cx);
+        return;
+    }
+    // The closing run goes first, so the offsets of the opening run stay
+    // correct.
+    for range in [close.clone(), open.clone()] {
+        let _ = body.set_selection(select(range.clone()), cx);
+        let Ok(mut delimiter) = body.capture_leaf_range(range) else {
+            return;
+        };
+        if body.replace_captured(&mut delimiter, "", cx).is_err() {
+            return;
+        }
+    }
+    let end = close.start - open.len();
+    let _ = body.set_selection(select(open.start..end), cx);
+    let _ = body.run(EditorCommand::ApplyMark(MarkChange::new().set(kind)), cx);
+    // Text typed next is outside the span.
+    let _ = body.set_selection(BlockSelection::caret(at(end)), cx);
+    let _ = body.run(EditorCommand::ApplyMark(MarkChange::new().clear(kind)), cx);
+}
+
+/// The underscore span that the run of `_` just before `caret` closes, by
+/// the CommonMark rules: an underscore in a word does not open or close a
+/// span, an opening run comes before a non-space, and a closing run comes
+/// after a non-space. After an unclosed backtick, the user writes inline
+/// code, so nothing happens. Return the opening run, the closing run and
+/// the mark.
+fn underscore_span(text: &str, caret: usize) -> Option<(Range<usize>, Range<usize>, MarkKind)> {
+    let before = text.get(..caret)?;
+    let run = before.len() - before.trim_end_matches('_').len();
+    let (delimiter, kind) = match run {
+        1 => ("_", MarkKind::Italic),
+        2 => ("__", MarkKind::Bold),
+        _ => return None,
+    };
+    let next = text[caret..].chars().next();
+    if next.is_some_and(|c| c == '_' || c.is_alphanumeric()) {
+        return None;
+    }
+    let close = caret - run..caret;
+    let content = &before[..close.start];
+    if content.chars().next_back().is_none_or(char::is_whitespace) {
+        return None;
+    }
+    let mut search = content;
+    while let Some(start) = search.rfind(delimiter) {
+        let open = start..start + run;
+        let previous = before[..start].chars().next_back();
+        let first = content[open.end..].chars().next();
+        if previous.is_none_or(|c| c != '_' && !c.is_alphanumeric())
+            && first.is_some_and(|c| c != '_' && !c.is_whitespace())
+        {
+            let in_code = before[..start].matches('`').count() % 2 == 1;
+            return (!in_code).then_some((open, close, kind));
+        }
+        search = &before[..start];
+    }
+    None
+}
+
 fn split_addresses(text: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let (mut quoted, mut angled) = (false, false);
@@ -1378,7 +1471,13 @@ mod tests {
         press(cx, window, "tab");
         for key in keys {
             match key {
-                Key::Type(text) => input(cx, window, text),
+                // Each key in its own update, as in the app, so that the
+                // dialog sees each change.
+                Key::Type(text) => {
+                    for key in text.chars() {
+                        input(cx, window, &key.to_string());
+                    }
+                }
                 Key::Press(key) => press(cx, window, key),
                 Key::Paste(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
@@ -1453,6 +1552,78 @@ mod tests {
                 vec![Type("un*believ*able")],
                 "un*believ*able",
                 "un<em>believ</em>able",
+            ),
+            (
+                "typed italic with underscores",
+                vec![Type("a _word_ b")],
+                "a *word* b",
+                "a <em>word</em> b",
+            ),
+            (
+                "typed bold with underscores",
+                vec![Type("a __word__ b")],
+                "a **word** b",
+                "a <strong>word</strong> b",
+            ),
+            (
+                "underscores around two words",
+                vec![Type("a _two words_ b")],
+                "a *two words* b",
+                "a <em>two words</em> b",
+            ),
+            (
+                "underscores around bold",
+                vec![Type("a _x **y** z_ b")],
+                "a *x **y** z* b",
+                "a <em>x <strong>y</strong> z</em> b",
+            ),
+            (
+                // Each step of the conversion is its own edit.
+                "three undo steps after underscores",
+                vec![
+                    Type("a _word_"),
+                    Press("cmd-z"),
+                    Press("cmd-z"),
+                    Press("cmd-z"),
+                ],
+                "a \\_word\\_",
+                ">a _word_</p>",
+            ),
+            (
+                "underscores in a word",
+                vec![Type("use snake_case_name and file_name.txt")],
+                "use snake_case_name and file_name.txt",
+                ">use snake_case_name and file_name.txt</p>",
+            ),
+            (
+                "underscores in a URL",
+                vec![Type("see https://example.com/a_b_c now")],
+                "see https://example.com/a_b_c now",
+                "see <a href=\"https://example.com/a_b_c\">https://example.com/a_b_c</a> now",
+            ),
+            (
+                "underscores in an address",
+                vec![Type("mail first_last_name@example.com now")],
+                "mail first_last_name@example.com now",
+                "mail <a href=\"mailto:first_last_name@example.com\">first_last_name@example.com</a> now",
+            ),
+            (
+                "underscores in inline code",
+                vec![Type("run `a _b_ c` now")],
+                "run `a _b_ c` now",
+                ">a _b_ c</code> now",
+            ),
+            (
+                "underscores in a code block",
+                vec![Type("```"), Press("enter"), Type("a _b_ c")],
+                "```\na _b_ c\n```",
+                ">a _b_ c</code></pre>",
+            ),
+            (
+                "underscores next to spaces",
+                vec![Type("a _ b_ and _c _ d")],
+                "a \\_ b\\_ and \\_c \\_ d",
+                ">a _ b_ and _c _ d</p>",
             ),
             (
                 "typed link",

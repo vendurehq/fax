@@ -135,6 +135,10 @@ fn document(html: &str) -> String {
 /// Render `html` in a web view outside the window and take a snapshot of
 /// it. Fails where no native web view exists, such as in headless tests.
 pub fn render(html: &str, window: &mut Window, cx: &mut App) -> Task<Result<Snapshot>> {
+    // A test must not depend on WebKit and the window server.
+    if cfg!(test) {
+        return Task::ready(Err(anyhow!("no web view in tests")));
+    }
     let loaded = Rc::new(Cell::new(false));
     let built = WebViewBuilder::new()
         .with_javascript_disabled()
