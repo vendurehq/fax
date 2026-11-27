@@ -509,7 +509,9 @@ mod tests {
                 })
                 .unwrap()
             });
-            for _ in 0..40 {
+            // Time for each step to play, so that the scene ends before
+            // the next one starts.
+            for _ in 0..scene.steps.len() * 2 + 10 {
                 cx.executor().advance_clock(Duration::from_millis(100));
                 cx.run_until_parked();
                 cx.update_window(window, |_, window, _| window.refresh())
@@ -531,6 +533,10 @@ mod tests {
                 "{}: selected {selected:?}, reply {reply}, shown {shown:?}",
                 scene.name
             );
+            // A window that stays open keeps its timers, and each later
+            // scene runs them too.
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
         }
     }
 }
