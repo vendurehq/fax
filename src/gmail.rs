@@ -47,6 +47,9 @@ const MESSAGE_METADATA: u32 = 20;
 const MESSAGE_FULL: u32 = 60;
 const LABELS_CREATE: u32 = 5;
 const THREAD_MODIFY: u32 = 10;
+const THREAD_TRASH: u32 = 20;
+const THREAD_UNTRASH: u32 = 10;
+const MESSAGE_MODIFY: u32 = 5;
 const SEND: u32 = 100;
 /// Background work stays under this many units per minute, the calls of the
 /// inbox and of an open thread included. That leaves 40% for them to burst.
@@ -93,6 +96,97 @@ impl Thread {
         self.messages
             .iter()
             .any(|m| m.label_ids.iter().any(|l| l == id))
+    }
+
+    /// Gmail shows a thread as starred when one of its messages has the star.
+    pub fn starred(&self) -> bool {
+        self.has_label(STARRED)
+    }
+
+    /// Make the change of `op` in the local data, as Gmail makes it.
+    pub fn apply(&mut self, op: &Op) {
+        let edit = |message: &mut Message, add: &[String], remove: &[String]| {
+            message.label_ids.retain(|label| !remove.contains(label));
+            for label in add {
+                if !message.label_ids.contains(label) {
+                    message.label_ids.push(label.clone());
+                }
+            }
+            // The list and the reply read `unread`, not the label.
+            if add.iter().any(|label| label == UNREAD) {
+                message.unread = true;
+            } else if remove.iter().any(|label| label == UNREAD) {
+                message.unread = false;
+            }
+        };
+        let trash = [TRASH.to_string()];
+        for message in &mut self.messages {
+            match op {
+                Op::Labels { add, remove } => edit(message, add, remove),
+                Op::Message { id, add, remove } if *id == message.id => edit(message, add, remove),
+                Op::Message { .. } => {}
+                Op::Trash => edit(message, &trash, &[]),
+                Op::Untrash => edit(message, &[], &trash),
+            }
+        }
+    }
+}
+
+pub const INBOX: &str = "INBOX";
+pub const UNREAD: &str = "UNREAD";
+pub const STARRED: &str = "STARRED";
+pub const SPAM: &str = "SPAM";
+pub const TRASH: &str = "TRASH";
+
+/// One request that changes a thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// `threads.modify`: the labels of each message of the thread.
+    Labels {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// `messages.modify`: the labels of one message of the thread.
+    Message {
+        id: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    /// `threads.trash`. Gmail deletes the thread after 30 days in the trash.
+    Trash,
+    /// `threads.untrash`.
+    Untrash,
+}
+
+impl Op {
+    pub fn labels(add: &[&str], remove: &[&str]) -> Self {
+        let owned = |labels: &[&str]| labels.iter().map(|l| l.to_string()).collect();
+        Op::Labels {
+            add: owned(add),
+            remove: owned(remove),
+        }
+    }
+
+    /// The quota units, the path and the body of the request.
+    fn request(&self, thread_id: &str) -> (u32, String, Value) {
+        match self {
+            Op::Labels { add, remove } => (
+                THREAD_MODIFY,
+                format!("/threads/{thread_id}/modify"),
+                json!({ "addLabelIds": add, "removeLabelIds": remove }),
+            ),
+            Op::Message { id, add, remove } => (
+                MESSAGE_MODIFY,
+                format!("/messages/{id}/modify"),
+                json!({ "addLabelIds": add, "removeLabelIds": remove }),
+            ),
+            Op::Trash => (THREAD_TRASH, format!("/threads/{thread_id}/trash"), json!({})),
+            Op::Untrash => (
+                THREAD_UNTRASH,
+                format!("/threads/{thread_id}/untrash"),
+                json!({}),
+            ),
+        }
     }
 }
 
@@ -264,6 +358,16 @@ fn parse_refs(list: &Value) -> Vec<ThreadRef> {
             })
         })
         .collect()
+}
+
+/// The query of `threads.list`. The list leaves out spam and trash unless
+/// `includeSpamTrash` is set, so the views of those two set it.
+fn list_query(label_id: &str) -> Vec<(&str, &str)> {
+    let mut query = vec![("labelIds", label_id), ("maxResults", PAGE_SIZE)];
+    if [SPAM, TRASH].contains(&label_id) {
+        query.push(("includeSpamTrash", "true"));
+    }
+    query
 }
 
 /// A thread as `threads.get` returned it.
@@ -658,11 +762,7 @@ impl Gmail {
 
     /// The newest threads with this label, newest first. Their data comes from `threads`.
     pub fn thread_refs(&self, label_id: &str) -> Result<Vec<ThreadRef>> {
-        let list: Value = self.get(
-            THREADS_LIST,
-            "/threads",
-            &[("labelIds", label_id), ("maxResults", PAGE_SIZE)],
-        )?;
+        let list: Value = self.get(THREADS_LIST, "/threads", &list_query(label_id))?;
         Ok(parse_refs(&list))
     }
 
@@ -750,11 +850,19 @@ impl Gmail {
         if add.is_empty() && remove.is_empty() {
             return Ok(());
         }
-        let _: Value = self.post(
-            THREAD_MODIFY,
-            &format!("/threads/{id}/modify"),
-            json!({ "addLabelIds": add, "removeLabelIds": remove }),
-        )?;
+        let op = Op::Labels {
+            add: add.to_vec(),
+            remove: remove.to_vec(),
+        };
+        self.change_thread(id, &[op])
+    }
+
+    /// Send the requests of `ops` in their order. It stops at the first that fails.
+    pub fn change_thread(&self, thread_id: &str, ops: &[Op]) -> Result<()> {
+        for op in ops {
+            let (units, path, body) = op.request(thread_id);
+            let _: Value = self.post(units, &path, body)?;
+        }
         Ok(())
     }
 
@@ -1372,6 +1480,75 @@ mod tests {
         // The covered time is after the start. A next call with it does not list these again.
         assert!(sent.until.unwrap() > second - 1);
         assert!(sent.until.unwrap() > second);
+    }
+
+    #[test]
+    fn builds_the_request_of_each_change() {
+        let request = |op: Op| op.request("t1");
+        assert_eq!(
+            request(Op::labels(&[SPAM], &[INBOX])),
+            (
+                10,
+                "/threads/t1/modify".into(),
+                json!({"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX"]})
+            )
+        );
+        let star = Op::Message {
+            id: "m2".into(),
+            add: vec![STARRED.into()],
+            remove: Vec::new(),
+        };
+        assert_eq!(
+            request(star),
+            (
+                5,
+                "/messages/m2/modify".into(),
+                json!({"addLabelIds": ["STARRED"], "removeLabelIds": []})
+            )
+        );
+        // Gmail wants an empty body. It is never a permanent delete.
+        assert_eq!(
+            request(Op::Trash),
+            (20, "/threads/t1/trash".into(), json!({}))
+        );
+        assert_eq!(
+            request(Op::Untrash),
+            (10, "/threads/t1/untrash".into(), json!({}))
+        );
+    }
+
+    #[test]
+    fn lists_spam_and_trash_only_in_their_views() {
+        assert!(!list_query(INBOX).contains(&("includeSpamTrash", "true")));
+        assert!(!list_query(STARRED).contains(&("includeSpamTrash", "true")));
+        for label in [SPAM, TRASH] {
+            let query = list_query(label);
+            assert!(query.contains(&("labelIds", label)));
+            assert!(query.contains(&("includeSpamTrash", "true")));
+        }
+    }
+
+    #[test]
+    fn applies_a_change_to_the_local_thread() {
+        let mut thread = dated("t", 1, "");
+        let mut second = thread.messages[0].clone();
+        second.id = "m2".into();
+        thread.messages.push(second);
+        thread.apply(&Op::Message {
+            id: "m2".into(),
+            add: vec![STARRED.into()],
+            remove: Vec::new(),
+        });
+        assert!(thread.starred());
+        assert!(!thread.messages[0].label_ids.contains(&STARRED.to_string()));
+        thread.apply(&Op::labels(&[], &[STARRED, UNREAD]));
+        assert!(!thread.starred() && !thread.unread());
+        thread.apply(&Op::labels(&[UNREAD], &[]));
+        assert!(thread.messages.iter().all(|m| m.unread));
+        thread.apply(&Op::Trash);
+        assert!(thread.has_label(TRASH) && thread.has_label(INBOX));
+        thread.apply(&Op::Untrash);
+        assert!(!thread.has_label(TRASH));
     }
 
     #[test]
