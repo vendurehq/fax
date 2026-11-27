@@ -40,6 +40,7 @@ pub const SIGNATURE: &str = r#"<div dir="ltr"><table cellpadding="0" cellspacing
 </table></div>"#;
 
 pub struct Fixture {
+    /// The threads of the inbox, of Trash and of Spam.
     pub threads: Vec<Thread>,
     pub triage: HashMap<String, Triage>,
     /// The Gmail labels, with the `Fax/*` labels and the user's own labels.
@@ -306,6 +307,31 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
             )],
         ),
     ];
+    // Trash and Spam. The inbox does not show them.
+    for (id, label, from, subject, days, body) in [
+        (
+            "trashed",
+            "TRASH",
+            ("Northwind Outfitters", "hello@example.com"),
+            "Last chance: free shipping ends tonight",
+            6,
+            "Free shipping on all orders until midnight.",
+        ),
+        (
+            "prize",
+            "SPAM",
+            ("Prize Desk", "prize-desk@example.com"),
+            "You have won a 500 EUR voucher",
+            2,
+            "Click here to claim your voucher before it expires.",
+        ),
+    ] {
+        let mut junk = thread(id, &[], vec![mail(from, subject, at(days, 12, 0), body)]);
+        for message in &mut junk.messages {
+            message.label_ids = vec![label.into()];
+        }
+        threads.push(junk);
+    }
     // Gmail lists the newest thread first.
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().date));
 

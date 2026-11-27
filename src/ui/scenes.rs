@@ -12,7 +12,8 @@ use std::time::Duration;
 use anyhow::Result;
 use gpui_kit::*;
 
-use super::Fax;
+use super::actions::in_view;
+use super::{Fax, INBOX};
 use crate::compose::Composer;
 use crate::demo;
 use crate::gmail::Gmail;
@@ -28,6 +29,10 @@ pub enum Step {
     Body(&'static str),
     /// Scroll the body of the open composer to this fraction of its range.
     Scroll(f32),
+    /// Show the hover actions of the row of this thread.
+    Hover(&'static str),
+    /// Open the view of this Gmail label id, as a click in the sidebar does.
+    View(&'static str),
 }
 
 pub struct Scene {
@@ -216,6 +221,34 @@ pub const SCENES: &[Scene] = &[
             Type("Yes, 12 January works for us. I will send the team plan by Wednesday."),
         ],
     },
+    Scene {
+        name: "thread-actions",
+        steps: &[Open("contract")],
+    },
+    Scene {
+        name: "row-hover",
+        steps: &[Open("roadmap"), Hover("standup")],
+    },
+    Scene {
+        name: "star",
+        steps: &[Open("contract"), Press("s")],
+    },
+    Scene {
+        name: "notice",
+        steps: &[Open("roadmap"), Press("e")],
+    },
+    Scene {
+        name: "labels",
+        steps: &[Open("contract"), Press("l"), Type("i")],
+    },
+    Scene {
+        name: "trash",
+        steps: &[Open("invoice"), Press("#"), View("TRASH"), Open("invoice")],
+    },
+    Scene {
+        name: "spam",
+        steps: &[View("SPAM"), Open("prize")],
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static Scene> {
@@ -244,7 +277,19 @@ impl Fax {
         fax.gmail = Some(Arc::new(Gmail::offline()));
         fax.me = demo::ME.into();
         fax.set_labels(fixture.labels);
-        fax.threads = fixture.threads;
+        fax.threads = fixture
+            .threads
+            .iter()
+            .filter(|thread| in_view(thread, INBOX))
+            .cloned()
+            .collect();
+        // A view change filters the fixture, and the triage comes from the cache.
+        for thread in &fax.threads {
+            if let Some(triage) = fixture.triage.get(&thread.id) {
+                fax.cache.insert(&thread.id, &thread.last().id, *triage);
+            }
+        }
+        fax.fixture = Some(fixture.threads);
         fax.triage = fixture.triage;
         fax.contacts = Rc::new(fixture.contacts.into());
         fax.set_signature(Some(demo::SIGNATURE.into()), window, cx);
@@ -333,6 +378,13 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
         Scroll(fraction) => {
             composer(this, cx)?.update(cx, |composer, cx| composer.scroll_body(*fraction, cx))
         }
+        Hover(id) => this.update(cx, |fax, cx| {
+            fax.hovered = Some(id.to_string());
+            cx.notify();
+        })?,
+        View(id) => this.update(cx, |fax, cx| {
+            fax.set_view(super::View::Label(id.to_string()), cx)
+        })?,
     }
     Ok(())
 }

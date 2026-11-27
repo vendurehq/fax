@@ -47,6 +47,13 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `compose-suggestions` | `an` typed in To, with the suggestions open |
 | `compose-discard` | The prompt to discard the message |
 | `reply` | Text in the reply box of an open thread |
+| `thread-actions` | An open thread, with the action buttons in its header |
+| `row-hover` | The hover actions of one row, with another thread open |
+| `star` | A thread starred with `s`: the star in its row and in the header, and the notice with Undo |
+| `notice` | A thread archived with `e`. The next thread is open, and the notice shows |
+| `labels` | The label picker (`l`) with `i` typed in the filter |
+| `trash` | A thread deleted with `#`, then the Trash view with that thread open |
+| `spam` | The Spam view with a spam thread open |
 
 `cargo run -- --scenes` lists them.
 
@@ -61,7 +68,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)` and `Scroll(fraction)`. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)` and `View(label id)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
