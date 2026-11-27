@@ -31,7 +31,7 @@ Fax ships with no credentials. You supply your own.
    cargo run --release
    ```
 
-Fax requests the `gmail.modify` scope: read, label, archive and send. It keeps the refresh token in the macOS keychain. If `typesafe_api_key` is absent, the mail stays in an "Unsorted" section.
+Fax requests the `gmail.modify` scope: read, label, archive, trash and send. This scope does not permit a permanent delete, so Fax never deletes mail. Gmail deletes a thread 30 days after it goes to the trash. It keeps the refresh token in the macOS keychain. If `typesafe_api_key` is absent, the mail stays in an "Unsorted" section.
 
 ## Triage
 
@@ -44,7 +44,7 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 
 ## Gmail labels
 
-The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync.
+The sidebar shows Starred, Sent, Trash and Spam below the inbox group. It lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync.
 
 ## Sync and Gmail quota
 
@@ -54,7 +54,8 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
 - **Open thread.** The header shows at once from the list data. The bodies load when you open the thread (120 units) and stay in memory until the thread changes or leaves the list.
 - **Jev.** For a thread that Jev must triage, Fax loads the newest message only (60 units).
 - **Pace.** Loads that nobody waits for (Jev and contacts) stay under 3,600 units per minute. They wait when the last minute is above that, the calls of the inbox included.
-- **Label changes.** After Jev, an archive under a label or a read mark changes the labels of a thread, the next sync loads that thread again. A message can arrive before the change, and Fax cannot tell that from the answer of Gmail.
+- **Label changes.** After Jev or an action changes the labels of a thread, the next sync loads that thread again.
+- **Actions.** A label change (`threads.modify`) costs 10 units, a star (`messages.modify`) 5, `threads.trash` 20 and `threads.untrash` 10. Undo sends the inverse request at the same cost. A message can arrive before the change, and Fax cannot tell that from the answer of Gmail.
 - **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. When Gmail sends `Retry-After`, a request that you wait for fails at once if the wait is longer than 10 seconds (`Gmail asks to wait 120 s`). Background work waits for up to 5 minutes. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
 - **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
 
@@ -89,12 +90,30 @@ Press `c` or click the pen icon to write a new message.
 - **Signature.** Fax reads your default Gmail signature and shows it below the body, as Gmail shows it, on a white card. Click the `×` next to it to leave it out of this message. The sent mail has the signature HTML unchanged. The plain-text part has the signature as lines of text, with each link as `text (url)`.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
 
+## Thread actions
+
+The header of an open thread has buttons for archive, spam, delete, the read mark, labels and the star. Their tooltips name the key. On a row, archive, delete and the read mark show when the pointer is on it. A click on them does not open the thread.
+
+- **Archive** removes `INBOX`. A thread that is not in the inbox has "Move to inbox" instead.
+- **Delete** moves the thread to the trash (`threads.trash`). In Trash, the button is "Move to inbox": it takes the thread out of the trash and adds `INBOX`.
+- **Report spam** adds `SPAM` and removes `INBOX`. In Spam, the button is "Not spam".
+- **Star** puts the star on the newest message, as Gmail does. Unstar removes the star from each message.
+- **Labels** (`l`) opens a list of your own labels. Type to filter it. Enter adds or removes the highlighted label, and Esc closes the list.
+
+Each change shows at once. If Gmail refuses it, the thread goes back as it was and the error shows in the status line. After each action, a notice at the bottom of the list offers "Undo" for 6 seconds. Jev does not label a thread again after you archive it, delete it or mark it as spam.
+
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | `j` / `k`, `↓` / `↑` | Next or previous thread |
 | `e` | Archive |
+| `#` | Delete. In Trash: move to inbox |
+| `!` | Report spam. In Spam: not spam |
+| `⇧U` / `⇧I` | Mark as unread or as read |
+| `s` | Star or unstar |
+| `l` | Labels |
+| `z` | Undo the last action while its notice shows |
 | `r` | Reply |
 | `c` | New message |
 | `⌘↵` | Send the message or the reply |
@@ -114,7 +133,7 @@ In a new message:
 ## Limits
 
 - Fax loads the 50 newest threads of the inbox or of a label. Their bodies load when you open them.
-- Fax does not add or remove your own labels.
+- Fax does not create or delete labels.
 - Fax does not show inline images that are attachments of the mail (`cid:` images).
 - Fax does not show or send attachments.
 - Fax does not search.
