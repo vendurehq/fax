@@ -1,7 +1,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use chrono::Datelike;
@@ -15,7 +15,7 @@ use wry::{NewWindowResponse, WebViewBuilder};
 use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
-use crate::gmail::{self, Draft, Fetched, Gmail, Label, Thread, ThreadRef};
+use crate::gmail::{self, Draft, Fetched, Gmail, Label, SPAM, Thread, ThreadRef, TRASH};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
 use crate::net;
@@ -24,7 +24,11 @@ use crate::signature::{self, Signature};
 use crate::store::TriageCache;
 use crate::theme::{self, Palette, palette};
 
+mod actions;
+mod labels;
 pub mod scenes;
+
+use actions::{Kind, Tip};
 
 const SIDEBAR_WIDTH: Pixels = px(244.);
 const LIST_WIDTH: Pixels = px(400.);
@@ -34,6 +38,14 @@ const REPLY_INSET: Pixels = px(11.);
 /// Jev requests that run at the same time.
 const TRIAGE_WORKERS: usize = 4;
 const INBOX: &str = "INBOX";
+/// Gmail's own views in the sidebar: label id, title and icon. They load as
+/// `View::Label`, as the user's labels do.
+const SYSTEM_VIEWS: [(&str, &str, &str); 4] = [
+    (gmail::STARRED, "Starred", "star"),
+    ("SENT", "Sent", "send"),
+    (TRASH, "Trash", "trash"),
+    (SPAM, "Spam", "octagon-alert"),
+];
 
 #[derive(Clone, PartialEq)]
 enum View {
@@ -41,7 +53,7 @@ enum View {
     Action,
     Rest,
     Category(Category),
-    /// A Gmail label of the user, by label id.
+    /// A Gmail label of the user, or one of `SYSTEM_VIEWS`, by label id.
     Label(String),
 }
 
@@ -151,6 +163,18 @@ pub struct Fax {
     web: Option<Entity<WebView>>,
     /// Remote images of the selected thread load.
     images: bool,
+    /// Threads that the user archived, deleted or marked as spam. Jev does not
+    /// label them again.
+    removed: Arc<Mutex<HashSet<String>>>,
+    /// The actions whose requests run, and the one that the notice can undo.
+    actions: HashMap<u64, actions::Done>,
+    next_action: u64,
+    notice: Option<actions::Notice>,
+    picker: Option<labels::Picker>,
+    /// Demo mode: all fixture threads. A view shows those that have its label.
+    fixture: Option<Vec<Thread>>,
+    /// A scene shows the hover actions of this row. A capture has no pointer.
+    hovered: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -209,6 +233,13 @@ impl Fax {
             window: window.window_handle(),
             web: None,
             images: false,
+            removed: Arc::default(),
+            actions: HashMap::new(),
+            next_action: 0,
+            notice: None,
+            picker: None,
+            fixture: None,
+            hovered: None,
             _subscriptions: subscriptions,
         };
         this.focus.focus(window, cx);
@@ -369,6 +400,10 @@ impl Fax {
         self.selected = None;
         self.contacts = Rc::default();
         self.signature = None;
+        self.actions.clear();
+        self.notice = None;
+        self.picker = None;
+        self.removed = Arc::default();
         self.set_status("", cx);
     }
 
@@ -380,6 +415,18 @@ impl Fax {
     // ---- sync and triage ----
 
     fn sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(fixture) = &self.fixture {
+            let source = self.view.source().to_string();
+            let threads = fixture
+                .iter()
+                .filter(|thread| actions::in_view(thread, &source))
+                .cloned()
+                .collect();
+            self.loaded = source;
+            self.epoch += 1;
+            self.set_threads(threads, cx);
+            return self.set_status("Demo data", cx);
+        }
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
@@ -518,6 +565,7 @@ impl Fax {
         // The label of the open view can vanish in Gmail.
         if let View::Label(id) = &self.view
             && !self.user_labels.iter().any(|label| &label.id == id)
+            && !SYSTEM_VIEWS.iter().any(|(system, ..)| system == id)
         {
             self.view = View::Inbox;
         }
@@ -546,9 +594,11 @@ impl Fax {
             View::Action => Group::Action.title().into(),
             View::Rest => Group::Rest.title().into(),
             View::Category(category) => category.name().into(),
-            View::Label(id) => self
-                .label(id)
-                .map(|label| label.name.clone().into())
+            View::Label(id) => SYSTEM_VIEWS
+                .iter()
+                .find(|(system, ..)| system == id)
+                .map(|(_, title, _)| (*title).into())
+                .or_else(|| self.label(id).map(|label| label.name.clone().into()))
                 .unwrap_or_default(),
         }
     }
@@ -600,10 +650,12 @@ impl Fax {
             return;
         };
         // Jev needs the body of the newest message. A thread without bodies fetches it.
+        let removed = self.removed.lock().unwrap().clone();
         let jobs: Vec<(Thread, bool)> = self
             .threads
             .iter()
             .filter(|t| !self.triage.contains_key(&t.id) && !self.queued.contains(&t.id))
+            .filter(|t| !removed.contains(&t.id))
             .map(|t| (t.clone(), self.partial(&t.id)))
             .collect();
         if jobs.is_empty() {
@@ -615,15 +667,17 @@ impl Fax {
             let chunk = chunk.to_vec();
             let (session, gmail, api_key) = (gmail.clone(), gmail.clone(), api_key.clone());
             let (me, labels) = (self.me.clone(), self.labels.clone());
+            let removed = self.removed.clone();
             cx.spawn(async move |this, cx| {
                 for (thread, partial) in chunk {
                     let (gmail, api_key) = (gmail.clone(), api_key.clone());
                     let (me, labels) = (me.clone(), labels.clone());
+                    let removed = removed.clone();
                     let job = thread.clone();
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            triage_thread(&gmail, &api_key, &me, &labels, &job, partial)
+                            triage_thread(&gmail, &api_key, &me, &labels, &job, partial, &removed)
                         })
                         .await;
                     let keep_going = this
@@ -653,7 +707,9 @@ impl Fax {
         self.queued.remove(&thread.id);
         match result {
             Ok((triage, change)) => {
-                self.changed(&thread.id, &change);
+                if !self.removed.lock().unwrap().contains(&thread.id) {
+                    self.changed(&thread.id, &change);
+                }
                 self.cache.insert(&thread.id, &thread.last().id, triage);
                 self.cache.save();
                 // The answer is for the newest message of the job. The thread can leave
@@ -893,34 +949,6 @@ impl Fax {
         self.select(&id, window, cx);
     }
 
-    fn archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        self.modify(&id, Vec::new(), vec![INBOX.into()], cx);
-        // Under a label, an archived thread keeps its place in the list.
-        if self.loaded != INBOX {
-            if let Some(thread) = self.threads.iter_mut().find(|t| t.id == id) {
-                for message in &mut thread.messages {
-                    message.label_ids.retain(|label| label != INBOX);
-                }
-            }
-            return cx.notify();
-        }
-        // Select the neighbour first, so that the list keeps its place.
-        self.step(1, window, cx);
-        if self.selected.as_ref() == Some(&id) {
-            self.step(-1, window, cx);
-        }
-        if self.selected.as_ref() == Some(&id) {
-            self.selected = None;
-        }
-        self.threads.retain(|thread| thread.id != id);
-        self.meta.remove(&id);
-        self.triage.remove(&id);
-        cx.notify();
-    }
-
     fn modify(&mut self, id: &str, add: Vec<String>, remove: Vec<String>, cx: &mut Context<Self>) {
         // Demo mode has no configuration. It keeps the change in the
         // fixture data and shows no network error.
@@ -1143,24 +1171,55 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
-        // Single letters are shortcuts only while no text field has the focus.
-        if !self.focus.is_focused(window) || modifiers.modified() || self.gmail.is_none() {
+        // Single letters are shortcuts only while no text field has the focus. GPUI
+        // reports a shifted symbol as the symbol without shift, on each layout: `#`
+        // is shift-3 on a US keyboard and a key of its own on a German one.
+        let other = modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
+        if !self.focus.is_focused(window) || other || self.gmail.is_none() {
             return;
         }
-        match key {
-            "j" | "down" => self.step(1, window, cx),
-            "k" | "up" => self.step(-1, window, cx),
-            "e" => self.archive(window, cx),
-            "c" => self.open_compose(window, cx),
-            "r" if self.selected.is_some() => {
+        let selected = self.selected.clone();
+        match (key, modifiers.shift, selected) {
+            ("j" | "down", false, _) => self.step(1, window, cx),
+            ("k" | "up", false, _) => self.step(-1, window, cx),
+            ("c", false, _) => self.open_compose(window, cx),
+            ("z", false, _) => self.undo(window, cx),
+            ("r", false, Some(_)) => {
                 self.reply.update(cx, |reply, cx| reply.focus(window, cx));
+            }
+            ("l", false, Some(_)) => self.open_labels(window, cx),
+            (key, shift, Some(id)) => {
+                let Some(kind) = self.key_action(key, shift) else {
+                    return;
+                };
+                self.act(&id, kind, window, cx);
             }
             _ => return,
         }
         cx.stop_propagation();
     }
 
+    /// The action of a key on the open thread. In Trash and in Spam, `#` and `!`
+    /// take the thread back out, as the buttons do.
+    fn key_action(&self, key: &str, shift: bool) -> Option<Kind> {
+        let thread = self.selected_thread()?;
+        Some(match (key, shift) {
+            ("e", false) => Kind::Archive,
+            ("#", false) if thread.has_label(TRASH) => Kind::Restore,
+            ("#", false) => Kind::Delete,
+            ("!", false) if thread.has_label(SPAM) => Kind::NotSpam,
+            ("!", false) => Kind::Spam,
+            ("u", true) => Kind::MarkUnread,
+            ("i", true) => Kind::MarkRead,
+            ("s", false) => Kind::Star,
+            _ => return None,
+        })
+    }
+
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return self.close_labels(window, cx);
+        }
         self.focus.focus(window, cx);
     }
 }
@@ -1191,6 +1250,7 @@ fn triage_thread(
     labels: &HashMap<String, String>,
     thread: &Thread,
     partial: bool,
+    removed: &Mutex<HashSet<String>>,
 ) -> Result<(Triage, Change)> {
     let triage = if partial {
         jev::triage(api_key, me, &gmail.message(&thread.last().id)?)?
@@ -1210,6 +1270,14 @@ fn triage_thread(
         .filter(|id| Some(*id) != wanted && thread.has_label(id))
         .cloned()
         .collect();
+    // The user took the thread out of the inbox while Jev read it.
+    if removed.lock().unwrap().contains(&thread.id) {
+        let none = Change {
+            add: Vec::new(),
+            remove: Vec::new(),
+        };
+        return Ok((triage, none));
+    }
     gmail.modify_thread(&thread.id, &add, &remove)?;
     Ok((triage, Change { add, remove }))
 }
@@ -1245,7 +1313,7 @@ fn icon(name: &str, color: Hsla) -> Icon {
         .text_color(color)
 }
 
-fn icon_button(id: &'static str, name: &str, p: Palette) -> Stateful<Div> {
+fn icon_button(id: impl Into<ElementId>, name: &str, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -1274,6 +1342,79 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .cursor_pointer()
         .hover(|style| style.bg(p.accent))
         .child(label)
+}
+
+/// A button of a thread action.
+struct ActionSpec {
+    kind: Kind,
+    icon: &'static str,
+    tip: &'static str,
+    key: &'static str,
+    /// The state is on, as for a starred thread.
+    on: bool,
+}
+
+fn spec(kind: Kind, icon: &'static str, tip: &'static str, key: &'static str) -> ActionSpec {
+    ActionSpec {
+        kind,
+        icon,
+        tip,
+        key,
+        on: false,
+    }
+}
+
+/// Archive, spam and delete, as Gmail groups them. In Trash and in Spam, the
+/// delete and the spam button take the thread back to the inbox.
+fn move_actions(thread: &Thread) -> Vec<ActionSpec> {
+    let (trash, spam) = (thread.has_label(TRASH), thread.has_label(SPAM));
+    let mut specs = Vec::new();
+    if !trash && !spam {
+        specs.push(if thread.has_label(INBOX) {
+            spec(Kind::Archive, "archive", "Archive", "E")
+        } else {
+            spec(Kind::MoveToInbox, "inbox", "Move to inbox", "")
+        });
+    }
+    specs.push(if spam {
+        spec(Kind::NotSpam, "shield-check", "Not spam", "!")
+    } else {
+        spec(Kind::Spam, "octagon-alert", "Report spam", "!")
+    });
+    specs.push(if trash {
+        spec(Kind::Restore, "inbox", "Move to inbox", "#")
+    } else {
+        spec(Kind::Delete, "trash", "Delete", "#")
+    });
+    specs
+}
+
+fn read_action(thread: &Thread) -> ActionSpec {
+    if thread.unread() {
+        spec(Kind::MarkRead, "mail-open", "Mark as read", "⇧I")
+    } else {
+        spec(Kind::MarkUnread, "mail", "Mark as unread", "⇧U")
+    }
+}
+
+fn star_action(thread: &Thread) -> ActionSpec {
+    if thread.starred() {
+        ActionSpec {
+            on: true,
+            ..spec(Kind::Star, "star-fill", "Remove star", "S")
+        }
+    } else {
+        spec(Kind::Star, "star", "Star", "S")
+    }
+}
+
+fn with_tip(button: Stateful<Div>, text: &'static str, key: &'static str) -> Stateful<Div> {
+    button.tooltip(move |_, cx| cx.new(|_| Tip { text, key }).into())
+}
+
+/// A thin rule between two groups of header buttons.
+fn separator(p: Palette) -> Div {
+    div().flex_none().w_px().h(px(16.)).mx(px(4.)).bg(p.border)
 }
 
 /// The column of the mail in the web view: the same width and side padding
@@ -1422,6 +1563,37 @@ fn empty_state(icon_name: &str, text: impl Into<SharedString>, p: Palette) -> Di
 }
 
 impl Fax {
+    /// The button of `spec` for the thread `id`. A click does not reach the row
+    /// below it, so it does not open the thread.
+    fn action_button(
+        &self,
+        scope: &str,
+        id: &str,
+        spec: ActionSpec,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let color = if spec.on { p.yellow } else { p.text_tertiary };
+        let element = SharedString::from(format!("{scope}-{}-{id}", spec.icon));
+        let (id, kind) = (id.to_string(), spec.kind);
+        let button = div()
+            .id(element)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size_7()
+            .rounded(theme::RADIUS_6)
+            .cursor_pointer()
+            .hover(|style| style.bg(p.hover))
+            .child(icon(spec.icon, color))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.act(&id, kind.clone(), window, cx);
+            }));
+        with_tip(button, spec.tip, spec.key).test_support()
+    }
+
     fn render_welcome(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let column = div()
             .flex()
@@ -1592,6 +1764,15 @@ impl Fax {
                     ))
                     .child(self.nav_item(View::Action, group_icon(Group::Action, p), p, cx))
                     .child(self.nav_item(View::Rest, group_icon(Group::Rest, p), p, cx))
+                    .child(div().flex_none().h_2())
+                    .children(SYSTEM_VIEWS.iter().map(|(id, _, icon_name)| {
+                        self.nav_item(
+                            View::Label(id.to_string()),
+                            icon(icon_name, p.text_tertiary).into_any_element(),
+                            p,
+                            cx,
+                        )
+                    }))
                     .child(section_title("Categories", p))
                     .children(Category::ALL.into_iter().map(|category| {
                         self.nav_item(
@@ -1651,7 +1832,14 @@ impl Fax {
                     .rounded(theme::RADIUS_6)
                     .bg(p.hover)
                     .font_weight(theme::WEIGHT_MEDIUM)
-                    .child(group_icon(*group, p))
+                    .child(match (&self.view, group) {
+                        (View::Label(id), Group::Label) => SYSTEM_VIEWS
+                            .iter()
+                            .find(|(system, ..)| system == id)
+                            .map(|(_, _, name)| icon(name, p.text_tertiary).into_any_element())
+                            .unwrap_or_else(|| group_icon(*group, p)),
+                        _ => group_icon(*group, p),
+                    })
                     .child(self.group_title(*group))
                     .child(
                         div()
@@ -1672,6 +1860,36 @@ impl Fax {
             last.from_name.clone()
         };
         let id = thread.id.clone();
+        let hovered = self.hovered.as_ref() == Some(&thread.id);
+        let mut hover_actions = move_actions(thread);
+        hover_actions.retain(|spec| matches!(spec.kind, Kind::Archive | Kind::Delete | Kind::Restore));
+        hover_actions.push(read_action(thread));
+        // Over the date and the pill, which hide while the pointer is on the row.
+        let hover_actions = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .when(!hovered, |actions| {
+                actions
+                    .invisible()
+                    .group_hover("row", |style| style.visible())
+            })
+            .children(
+                hover_actions
+                    .into_iter()
+                    .map(|spec| self.action_button("row", &thread.id, spec, p, cx)),
+            );
+        let hide_on_hover = move |element: Div| {
+            if hovered {
+                element.invisible()
+            } else {
+                element.group_hover("row", |style| style.invisible())
+            }
+        };
         // The pill repeats the group title, so show it for categories only.
         let category = self
             .triage
@@ -1690,7 +1908,10 @@ impl Fax {
             .py_2()
             .rounded(theme::RADIUS_6)
             .cursor_pointer()
+            .relative()
+            .group("row")
             .when(selected, |row| row.bg(p.selected))
+            .when(hovered && !selected, |row| row.bg(p.hover))
             .hover(|style| style.bg(if selected { p.selected } else { p.hover }))
             .on_click(cx.listener(move |this, _, window, cx| this.select(&id, window, cx)))
             .child(
@@ -1717,13 +1938,16 @@ impl Fax {
                             })
                             .child(sender),
                     )
-                    .child(
+                    .when(thread.starred(), |line| {
+                        line.child(icon("star-fill", p.yellow).size(px(12.)))
+                    })
+                    .child(hide_on_hover(
                         div()
                             .flex_none()
                             .text_size(theme::TEXT_MINI)
                             .text_color(p.text_tertiary)
                             .child(short_date(last.date)),
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -1743,8 +1967,9 @@ impl Fax {
                             })
                             .child(last.subject.clone()),
                     )
-                    .children(triage_pill(category, p)),
+                    .children(triage_pill(category, p).map(hide_on_hover)),
             )
+            .child(hover_actions)
             // Lets UI tests find the row. It does nothing in release builds.
             .test_support()
             .into_any_element()
@@ -1833,6 +2058,23 @@ impl Fax {
                             last.subject
                         )),
                 )
+                .children(
+                    move_actions(thread)
+                        .into_iter()
+                        .map(|spec| self.action_button("header", &thread.id, spec, p, cx)),
+                )
+                .child(separator(p))
+                .child(self.action_button("header", &thread.id, read_action(thread), p, cx))
+                .child(separator(p))
+                .child(with_tip(
+                    icon_button("header-labels", "tag", p).on_click(
+                        cx.listener(|this, _, window, cx| this.open_labels(window, cx)),
+                    ),
+                    "Labels",
+                    "L",
+                ))
+                .child(self.action_button("header", &thread.id, star_action(thread), p, cx))
+                .child(separator(p))
                 .child(
                     icon_button("images", if self.images { "image-off" } else { "image" }, p)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1847,10 +2089,6 @@ impl Fax {
                             this.reply.update(cx, |reply, cx| reply.focus(window, cx));
                         },
                     )),
-                )
-                .child(
-                    icon_button("archive", "archive", p)
-                        .on_click(cx.listener(|this, _, window, cx| this.archive(window, cx))),
                 ),
         )
         .child(mail_row(
@@ -1941,7 +2179,8 @@ impl Render for Fax {
         // The native web view draws above all GPUI content, so hide it
         // when no thread is open and while the composer covers the window.
         if let Some(web) = &self.web {
-            let visible = self.selected_thread().is_some() && self.compose.is_none();
+            let visible =
+                self.selected_thread().is_some() && self.compose.is_none() && self.picker.is_none();
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
         }
         let root = div()
@@ -1977,6 +2216,8 @@ impl Render for Fax {
                     .child(self.render_list(p, cx))
                     .child(self.render_detail(p, cx)),
             )
+            .children(self.render_notice(p, cx))
+            .children(self.render_labels(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
@@ -2465,6 +2706,321 @@ mod tests {
             assert!(!fax.partial("a"));
             assert!(fax.load_thread("a", cx));
         });
+    }
+
+    /// A window with the threads "a", "b" and "c" in the inbox, signed in to an
+    /// account whose requests fail without network. `demo` makes the requests stay local.
+    fn inbox(
+        cx: &mut TestAppContext,
+        demo: bool,
+    ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Fax>) {
+        let (window, fax) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            compose::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+            let configured = if demo { Err("Demo mode".into()) } else { Ok(config()) };
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| Fax::new(configured, None, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.gmail = Some(Arc::new(Gmail::offline()));
+                fax.set_labels(vec![label("L1", "Clients", true), label("L2", "Travel", true)]);
+                fax.set_listed(
+                    vec![listed("a", "1"), listed("b", "1"), listed("c", "1")],
+                    vec![fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true)],
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (window, fax)
+    }
+
+    fn ids(fax: &Fax) -> Vec<String> {
+        fax.threads.iter().map(|t| t.id.clone()).collect()
+    }
+
+    fn press(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
+        cx.update_window(window, |_, window, cx| window.press(key, cx))
+            .unwrap();
+    }
+
+    fn open(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) {
+        cx.update_window(window, |_, window, cx| {
+            window.click(SharedString::from(format!("thread-{id}")), cx)
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn each_key_does_its_action_on_the_open_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let thread = |cx: &mut TestAppContext, id: &str| {
+            cx.read(|cx| fax.read(cx).threads.iter().find(|t| t.id == id).cloned())
+        };
+        open(cx, window, "b");
+        press(cx, window, "s");
+        assert!(thread(cx, "b").unwrap().starred());
+        press(cx, window, "s");
+        assert!(!thread(cx, "b").unwrap().starred());
+        press(cx, window, "shift-u");
+        assert!(thread(cx, "b").unwrap().unread());
+        press(cx, window, "shift-i");
+        assert!(!thread(cx, "b").unwrap().unread());
+        // `#` and `!` arrive as the symbol without shift on each layout.
+        press(cx, window, "#");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx))), ["a", "c"]);
+        assert_eq!(cx.read(|cx| fax.read(cx).selected.clone()).as_deref(), Some("c"));
+        press(cx, window, "!");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx))), ["a"]);
+        press(cx, window, "e");
+        assert!(cx.read(|cx| fax.read(cx).threads.is_empty()));
+        // The fixture keeps the changes, so Trash and Spam show them.
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_view(View::Label("TRASH".into()), cx);
+                assert!(fax.threads.is_empty(), "no fixture outside of the scenes");
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn keys_do_nothing_while_a_text_field_has_the_focus(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "r");
+        for key in ["e", "#", "!", "s", "shift-u", "l", "z"] {
+            press(cx, window, key);
+        }
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(!fax.threads[0].starred() && !fax.threads[0].unread());
+            assert!(fax.picker.is_none() && fax.notice.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_row_action_does_not_open_the_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            window.hover(SharedString::from("thread-b"), cx);
+            window.click(SharedString::from("row-trash-b"), cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "c"]);
+            assert_eq!(fax.selected, None);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.hover(SharedString::from("thread-a"), cx);
+            window.click(SharedString::from("row-mail-a"), cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.threads[0].unread());
+            assert_eq!(fax.selected, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_action_puts_the_thread_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "b");
+        press(cx, window, "e");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // The change shows before Gmail answers.
+            assert_eq!(ids(fax), ["a", "c"]);
+            assert!(fax.removed.lock().unwrap().contains("b"));
+        });
+        // The offline account fails the request.
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads[1].has_label("INBOX"));
+            assert_eq!(fax.status, "Demo mode has no network");
+            assert!(fax.notice.is_none(), "nothing to undo");
+            assert!(!fax.removed.lock().unwrap().contains("b"));
+            // The thread loads again at the next sync.
+            assert_eq!(fax.meta["b"].history_id, "");
+            assert!(fax.meta["b"].bodies);
+        });
+        // Undo after the failure does nothing.
+        press(cx, window, "z");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx)).len()), 3);
+    }
+
+    #[gpui_kit::test]
+    fn a_failure_after_a_view_change_does_not_bring_the_thread_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "#");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| fax.set_view(View::Label("L1".into()), cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads.iter().any(|t| t.id == "a"));
+            assert!(fax.status.contains("no network"), "{}", fax.status);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_change_marks_the_thread_as_stale(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "c");
+        press(cx, window, "s");
+        cx.read(|cx| assert_eq!(fax.read(cx).meta["c"].history_id, ""));
+    }
+
+    #[gpui_kit::test]
+    fn undo_puts_the_thread_back_and_selects_it(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "e");
+        assert_eq!(cx.read(|cx| fax.read(cx).selected.clone()).as_deref(), Some("c"));
+        let notice = |cx: &mut TestAppContext| {
+            cx.read(|cx| fax.read(cx).notice.as_ref().map(|n| (n.text.clone(), n.undo.is_some())))
+        };
+        assert_eq!(notice(cx), Some(("Conversation archived".into(), true)));
+        press(cx, window, "z");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads[1].has_label("INBOX"));
+            assert_eq!(fax.selected.as_deref(), Some("b"));
+            assert!(fax.actions.is_empty());
+        });
+        assert_eq!(notice(cx), Some(("Action undone".into(), false)));
+        // The notice goes after 6 seconds.
+        cx.executor().advance_clock(std::time::Duration::from_secs(7));
+        cx.run_until_parked();
+        assert_eq!(notice(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn an_undo_waits_for_the_request_of_its_action(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "s");
+        // Undo before Gmail answers. The thread shows the old state at once.
+        press(cx, window, "z");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads[0].starred());
+            let done = fax.actions.values().next().unwrap();
+            assert_eq!(done.status, super::actions::Status::Running);
+        });
+        // The action fails, so no inverse request goes, and the thread stays as it is.
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads[0].starred());
+            assert!(fax.actions.is_empty());
+            assert!(!fax.status.starts_with("Not undone"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_late_result_after_a_sign_out_is_dropped(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "e");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let old = fax.gmail.clone().unwrap();
+                fax.gmail = Some(Arc::new(Gmail::offline()));
+                fax.finished(0, &old, Err(anyhow::anyhow!("late")), cx);
+                assert_ne!(fax.status, "late");
+                assert_eq!(fax.threads.len(), 2);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_undo_shows_the_action_again(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                // The undo of an archive put "a" back, and Gmail refused it.
+                let session = fax.gmail.clone().unwrap();
+                let undo = [crate::gmail::Op::labels(&["INBOX"], &[])];
+                fax.undo_finished("a", &session, &undo, Err(anyhow::anyhow!("HTTP 400")), cx);
+                assert_eq!(ids(fax), ["b", "c"]);
+                assert_eq!(fax.status, "Not undone: HTTP 400");
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_label_picker_toggles_a_label(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "l");
+        cx.update_window(window, |_, window, cx| {
+            window.input("tra", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("pick-L2")).is_some());
+            assert!(window.try_find(SharedString::from("pick-L1")).is_none());
+        })
+        .unwrap();
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.threads[0].has_label("L2"));
+            assert!(fax.picker.is_some(), "the picker stays open");
+        });
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| !fax.read(cx).threads[0].has_label("L2")));
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.picker.is_none());
+            assert_eq!(fax.notice.as_ref().unwrap().text, "Label Travel removed");
+        });
+        // The root has the focus again, so keys work.
+        press(cx, window, "s");
+        assert!(cx.read(|cx| fax.read(cx).threads[0].starred()));
+    }
+
+    #[gpui_kit::test]
+    fn jev_does_not_label_a_thread_that_the_user_archived(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                // Under a label, an archived thread stays in the list.
+                fax.threads[0].messages[0].label_ids.push("L1".into());
+                fax.loaded = "L1".into();
+                fax.act("a", super::Kind::Archive, window, cx);
+                assert_eq!(fax.threads[0].id, "a");
+                let session = fax.gmail.clone().unwrap();
+                let triage = Triage {
+                    action: 0.1,
+                    category: Category::Newsletter,
+                };
+                let change = super::Change {
+                    add: vec!["L-fax".into()],
+                    remove: Vec::new(),
+                };
+                fax.triaged(&session, &fax.threads[0].clone(), Ok((triage, change)), cx);
+                assert!(!fax.threads[0].has_label("L-fax"));
+            })
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

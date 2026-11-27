@@ -1,0 +1,669 @@
+//! The thread actions: archive, delete, spam, read marks, star and labels. Each one
+//! changes the local data at once and sends its requests in the background. The
+//! notice at the bottom of the window can undo the last one.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use super::{Fax, ThreadMeta};
+use crate::gmail::{INBOX, Op, SPAM, STARRED, TRASH, Thread, UNREAD};
+use crate::theme::{self, Palette};
+
+/// How long a notice shows.
+const NOTICE_TIME: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Kind {
+    Archive,
+    MoveToInbox,
+    Delete,
+    /// Out of the trash and into the inbox.
+    Restore,
+    Spam,
+    NotSpam,
+    MarkUnread,
+    MarkRead,
+    /// Star or unstar.
+    Star,
+    /// Add or remove this label.
+    Label(String),
+}
+
+/// The requests of an action, the requests that undo it, and its notice.
+struct Plan {
+    ops: Vec<Op>,
+    undo: Vec<Op>,
+    text: String,
+    /// The user took the thread out of the inbox. Jev must not label it again.
+    leaves_inbox: bool,
+}
+
+/// The plan of `kind` for `thread`. `None` when the action changes nothing.
+fn plan(kind: &Kind, thread: &Thread, label_name: &str) -> Option<Plan> {
+    let inbox = thread.has_label(INBOX);
+    let plan = |ops, undo, text: &str| Plan {
+        ops,
+        undo,
+        text: text.into(),
+        leaves_inbox: false,
+    };
+    let labels = |add: &[&str], remove: &[&str]| vec![Op::labels(add, remove)];
+    Some(match kind {
+        Kind::Archive if inbox => Plan {
+            leaves_inbox: true,
+            ..plan(labels(&[], &[INBOX]), labels(&[INBOX], &[]), "Conversation archived")
+        },
+        Kind::MoveToInbox if !inbox => plan(
+            labels(&[INBOX], &[]),
+            labels(&[], &[INBOX]),
+            "Conversation moved to Inbox",
+        ),
+        Kind::Delete => Plan {
+            leaves_inbox: true,
+            ..plan(vec![Op::Trash], vec![Op::Untrash], "Conversation moved to Trash")
+        },
+        Kind::Restore => {
+            let mut ops = vec![Op::Untrash];
+            let mut undo = vec![Op::Trash];
+            // Untrash gives the messages back the labels that they had. A thread
+            // that was not in the inbox goes there, as "Move to inbox" says.
+            if !inbox {
+                ops.push(Op::labels(&[INBOX], &[]));
+                undo.insert(0, Op::labels(&[], &[INBOX]));
+            }
+            plan(ops, undo, "Conversation moved to Inbox")
+        }
+        Kind::Spam => {
+            let had: &[&str] = if inbox { &[INBOX] } else { &[] };
+            Plan {
+                leaves_inbox: true,
+                ..plan(
+                    labels(&[SPAM], had),
+                    labels(had, &[SPAM]),
+                    "Conversation marked as spam",
+                )
+            }
+        }
+        Kind::NotSpam => plan(
+            labels(&[INBOX], &[SPAM]),
+            labels(&[SPAM], &[INBOX]),
+            "Conversation moved to Inbox",
+        ),
+        Kind::MarkUnread if !thread.unread() => plan(
+            labels(&[UNREAD], &[]),
+            labels(&[], &[UNREAD]),
+            "Conversation marked as unread",
+        ),
+        Kind::MarkRead if thread.unread() => plan(
+            labels(&[], &[UNREAD]),
+            labels(&[UNREAD], &[]),
+            "Conversation marked as read",
+        ),
+        // As in Gmail: a star goes on the newest message, and unstar removes
+        // the star from each message. Undo puts back each star that it removed.
+        Kind::Star if !thread.starred() => {
+            let star = |add: bool| {
+                let label = vec![STARRED.to_string()];
+                let (add, remove) = if add {
+                    (label, Vec::new())
+                } else {
+                    (Vec::new(), label)
+                };
+                Op::Message {
+                    id: thread.last().id.clone(),
+                    add,
+                    remove,
+                }
+            };
+            plan(vec![star(true)], vec![star(false)], "Conversation starred")
+        }
+        Kind::Star => {
+            let restars = thread
+                .messages
+                .iter()
+                .filter(|m| m.label_ids.iter().any(|l| l == STARRED))
+                .map(|m| Op::Message {
+                    id: m.id.clone(),
+                    add: vec![STARRED.into()],
+                    remove: Vec::new(),
+                })
+                .collect();
+            plan(labels(&[], &[STARRED]), restars, "Star removed")
+        }
+        Kind::Label(id) => {
+            let on = vec![Op::Labels {
+                add: vec![id.clone()],
+                remove: Vec::new(),
+            }];
+            let off = vec![Op::Labels {
+                add: Vec::new(),
+                remove: vec![id.clone()],
+            }];
+            if thread.has_label(id) {
+                plan(off, on, &format!("Label {label_name} removed"))
+            } else {
+                plan(on, off, &format!("Label {label_name} added"))
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The thread belongs in the list of the Gmail label `source`. `threads.list` leaves
+/// out spam and trash, except in their own views.
+pub(super) fn in_view(thread: &Thread, source: &str) -> bool {
+    thread.has_label(source)
+        && ([SPAM, TRASH].contains(&source) || !(thread.has_label(SPAM) || thread.has_label(TRASH)))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Status {
+    Running,
+    Done,
+}
+
+/// An action whose request runs, or the last action, which the notice can undo.
+#[derive(Clone)]
+pub(super) struct Done {
+    pub(super) thread: String,
+    undo: Vec<Op>,
+    /// The position and the data of the thread before the action.
+    index: usize,
+    before: Thread,
+    /// The meta entry before the action: `Some(bodies)`, or `None` for no entry.
+    bodies: Option<bool>,
+    epoch: u64,
+    pub(super) status: Status,
+    /// The user undid the action. The inverse requests go when the action is done.
+    undone: bool,
+    leaves_inbox: bool,
+    selected: bool,
+}
+
+pub(super) struct Notice {
+    id: u64,
+    pub(super) text: SharedString,
+    /// The action that "Undo" reverses.
+    pub(super) undo: Option<u64>,
+    _hide: Task<()>,
+}
+
+impl Fax {
+    /// Do `kind` on the thread `id`: the change shows at once, the requests run in
+    /// the background, and a notice offers to undo it.
+    pub(super) fn act(&mut self, id: &str, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.threads.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let name = match &kind {
+            Kind::Label(label) => self.label(label).map(|l| l.name.clone()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let Some(plan) = plan(&kind, &self.threads[index], &name) else {
+            return;
+        };
+        let action = self.next_action;
+        self.next_action += 1;
+        let done = Done {
+            thread: id.to_string(),
+            undo: plan.undo,
+            index,
+            before: self.threads[index].clone(),
+            bodies: self.meta.get(id).map(|meta| meta.bodies),
+            epoch: self.epoch,
+            status: Status::Running,
+            undone: false,
+            leaves_inbox: plan.leaves_inbox,
+            selected: self.selected.as_deref() == Some(id),
+        };
+        if plan.leaves_inbox {
+            self.removed.lock().unwrap().insert(id.to_string());
+        }
+        self.edit(id, &plan.ops);
+        if !in_view(&self.threads[index], &self.loaded) {
+            self.drop_thread(id, window, cx);
+        }
+        // A notice replaces the last one, and its action can no longer be undone.
+        self.actions.retain(|_, done| done.status == Status::Running);
+        self.actions.insert(action, done);
+        self.show_notice(plan.text, Some(action), cx);
+        self.send_ops(id, plan.ops, Some(action), cx);
+        cx.notify();
+    }
+
+    /// Change the local data of a thread, and mark it as stale so that the next sync
+    /// loads it again. In demo mode, the fixture takes the change too.
+    fn edit(&mut self, id: &str, ops: &[Op]) {
+        let threads = self.threads.iter_mut().chain(self.fixture.iter_mut().flatten());
+        for thread in threads.filter(|t| t.id == id) {
+            for op in ops {
+                thread.apply(op);
+            }
+        }
+        if let Some(meta) = self.meta.get_mut(id) {
+            meta.history_id.clear();
+        }
+    }
+
+    /// Take a thread out of the list. The selection moves to the next thread first,
+    /// so that the list keeps its place.
+    fn drop_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.as_deref() == Some(id) {
+            self.step(1, window, cx);
+            if self.selected.as_deref() == Some(id) {
+                self.step(-1, window, cx);
+            }
+            if self.selected.as_deref() == Some(id) {
+                self.selected = None;
+            }
+        }
+        self.threads.retain(|thread| thread.id != id);
+        self.meta.remove(id);
+    }
+
+    /// Send the requests. `action` is the action that they do, or `None` for an undo.
+    /// Demo mode sends nothing and keeps the change in the fixture data.
+    fn send_ops(&mut self, id: &str, ops: Vec<Op>, action: Option<u64>, cx: &mut Context<Self>) {
+        let (Some(gmail), false) = (self.gmail.clone(), self.config.is_err()) else {
+            if let Some(done) = action.and_then(|action| self.actions.get_mut(&action)) {
+                done.status = Status::Done;
+            }
+            return;
+        };
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let session = gmail.clone();
+            let (job, sent) = (id.clone(), ops.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.change_thread(&job, &sent) })
+                .await;
+            this.update(cx, |this, cx| match action {
+                Some(action) => this.finished(action, &session, result, cx),
+                None => this.undo_finished(&id, &session, &ops, result, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Take the result of the requests of an action.
+    pub(super) fn finished(
+        &mut self,
+        action: u64,
+        session: &Arc<crate::gmail::Gmail>,
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        // After a sign-out, the result belongs to the old account.
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return;
+        }
+        let Some(done) = self.actions.get_mut(&action) else {
+            return;
+        };
+        done.status = Status::Done;
+        let current = self.notice.as_ref().and_then(|n| n.undo) == Some(action);
+        match result {
+            Ok(()) => {
+                let (id, undo, undone) = (done.thread.clone(), done.undo.clone(), done.undone);
+                if undone {
+                    self.actions.remove(&action);
+                    self.send_ops(&id, undo, None, cx);
+                } else {
+                    // A sync can have loaded the thread before Gmail made the change.
+                    if let Some(meta) = self.meta.get_mut(&id) {
+                        meta.history_id.clear();
+                    }
+                    if !current {
+                        self.actions.remove(&action);
+                    }
+                }
+            }
+            Err(error) => {
+                let done = self.actions.remove(&action).expect("the action exists");
+                if !done.undone {
+                    self.revert(&done);
+                }
+                if current {
+                    self.notice = None;
+                }
+                self.set_status(error.to_string(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn undo_finished(
+        &mut self,
+        id: &str,
+        session: &Arc<crate::gmail::Gmail>,
+        ops: &[Op],
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return;
+        }
+        if let Some(meta) = self.meta.get_mut(id) {
+            meta.history_id.clear();
+        }
+        if let Err(error) = result {
+            // Gmail kept the action. Show it again as Gmail has it.
+            self.edit(id, &undo_of(ops));
+            let source = self.loaded.clone();
+            if !self.threads.iter().any(|t| t.id == id && in_view(t, &source)) {
+                self.threads.retain(|t| t.id != id);
+                self.meta.remove(id);
+                if self.selected.as_deref() == Some(id) {
+                    self.selected = None;
+                }
+            }
+            self.set_status(format!("Not undone: {error}"), cx);
+        }
+    }
+
+    /// Put the thread back as it was before the action. When it left the list, it goes
+    /// back to its place, unless a sync replaced the list since then.
+    fn revert(&mut self, done: &Done) {
+        if done.leaves_inbox {
+            self.removed.lock().unwrap().remove(&done.thread);
+        }
+        if self.threads.iter().any(|t| t.id == done.thread) {
+            self.edit(&done.thread, &done.undo);
+            return;
+        }
+        // The fixture is not a list that a sync replaces.
+        for thread in self.fixture.iter_mut().flatten().filter(|t| t.id == done.thread) {
+            for op in &done.undo {
+                thread.apply(op);
+            }
+        }
+        if done.epoch != self.epoch {
+            return;
+        }
+        let index = done.index.min(self.threads.len());
+        self.threads.insert(index, done.before.clone());
+        if let Some(bodies) = done.bodies {
+            let history_id = String::new();
+            self.meta
+                .insert(done.thread.clone(), ThreadMeta { history_id, bodies });
+        }
+    }
+
+    /// Undo the action of the notice.
+    pub(super) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.notice.as_ref().and_then(|notice| notice.undo) else {
+            return;
+        };
+        let Some(done) = self.actions.get_mut(&action) else {
+            return;
+        };
+        done.undone = true;
+        // A running action sends its inverse when Gmail has done it, so the two
+        // requests cannot arrive in the wrong order.
+        let done = match done.status {
+            Status::Running => done.clone(),
+            Status::Done => self.actions.remove(&action).expect("the action exists"),
+        };
+        self.revert(&done);
+        if done.status == Status::Done {
+            self.send_ops(&done.thread, done.undo.clone(), None, cx);
+        }
+        if done.selected && self.threads.iter().any(|t| t.id == done.thread) {
+            self.select(&done.thread, window, cx);
+        }
+        self.show_notice("Action undone".into(), None, cx);
+        cx.notify();
+    }
+
+    fn show_notice(&mut self, text: String, undo: Option<u64>, cx: &mut Context<Self>) {
+        let id = self.notice.as_ref().map_or(0, |notice| notice.id + 1);
+        let hide = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIME).await;
+            this.update(cx, |this, cx| {
+                if this.notice.as_ref().is_some_and(|notice| notice.id == id) {
+                    this.notice = None;
+                    this.actions.retain(|_, done| done.status == Status::Running);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.notice = Some(Notice {
+            id,
+            text: text.into(),
+            undo,
+            _hide: hide,
+        });
+    }
+
+    /// The notice at the bottom of the list column. The list is GPUI content, so the
+    /// web view of the mail never covers it.
+    pub(super) fn render_notice(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let notice = self.notice.as_ref()?;
+        let content = div()
+            .id("notice")
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(36.))
+            .pl(px(12.))
+            .pr(px(if notice.undo.is_some() { 4. } else { 12. }))
+            .rounded(theme::RADIUS_8)
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.menu)
+            .shadow_lg()
+            .child(notice.text.clone())
+            .when(notice.undo.is_some(), |notice| {
+                notice.child(
+                    div()
+                        .id("notice-undo")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(theme::RADIUS_6)
+                        .font_weight(theme::WEIGHT_MEDIUM)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
+                        .child("Undo")
+                        .child(kbd("Z", p)),
+                )
+            });
+        Some(
+            div()
+                .absolute()
+                .bottom(px(24.))
+                .left(super::SIDEBAR_WIDTH)
+                .w(super::LIST_WIDTH + px(2.))
+                .flex()
+                .justify_center()
+                .child(content),
+        )
+    }
+}
+
+/// The requests that reverse `ops`, as far as the local data needs it.
+fn undo_of(ops: &[Op]) -> Vec<Op> {
+    ops.iter()
+        .rev()
+        .map(|op| match op {
+            Op::Labels { add, remove } => Op::Labels {
+                add: remove.clone(),
+                remove: add.clone(),
+            },
+            Op::Message { id, add, remove } => Op::Message {
+                id: id.clone(),
+                add: remove.clone(),
+                remove: add.clone(),
+            },
+            Op::Trash => Op::Untrash,
+            Op::Untrash => Op::Trash,
+        })
+        .collect()
+}
+
+/// A key hint, as Linear shows it in menus and tooltips.
+pub(super) fn kbd(key: &'static str, p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .min_w(px(18.))
+        .h(px(18.))
+        .px(px(4.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(p.border_strong)
+        .text_size(theme::TEXT_MICRO)
+        .font_weight(theme::WEIGHT_MEDIUM)
+        .text_color(p.text_tertiary)
+        .child(key)
+}
+
+/// The tooltip of an action button: its name and its key.
+pub(super) struct Tip {
+    pub(super) text: &'static str,
+    pub(super) key: &'static str,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::palette(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(theme::RADIUS_6)
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.menu)
+            .shadow_md()
+            .font_family(theme::FONT)
+            .text_size(theme::TEXT_MINI)
+            .text_color(p.text)
+            .child(self.text)
+            .when(!self.key.is_empty(), |tip| tip.child(kbd(self.key, p)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, in_view, plan, undo_of};
+    use crate::gmail::{INBOX, Message, Op, SPAM, STARRED, TRASH, Thread};
+
+    fn thread(labels: &[&str]) -> Thread {
+        let message = |id: &str| Message {
+            id: id.into(),
+            from_name: String::new(),
+            from_email: "ann@example.com".into(),
+            to: String::new(),
+            subject: String::new(),
+            date: 0,
+            snippet: String::new(),
+            body: String::new(),
+            html: None,
+            unread: false,
+            label_ids: labels.iter().map(|l| l.to_string()).collect(),
+            rfc_id: String::new(),
+            references: String::new(),
+            reply_to: String::new(),
+        };
+        Thread {
+            id: "t".into(),
+            messages: vec![message("m1"), message("m2")],
+        }
+    }
+
+    /// Each action, then its undo, gives the thread back as it was.
+    #[test]
+    fn each_undo_reverses_its_action() {
+        let mut starred = thread(&[INBOX]);
+        starred.messages[0].label_ids.push(STARRED.into());
+        let cases = [
+            (Kind::Archive, thread(&[INBOX])),
+            (Kind::MoveToInbox, thread(&["L1"])),
+            (Kind::Delete, thread(&[INBOX])),
+            (Kind::Restore, thread(&[TRASH])),
+            (Kind::Spam, thread(&[INBOX])),
+            (Kind::NotSpam, thread(&[SPAM])),
+            (Kind::MarkUnread, thread(&[INBOX])),
+            (Kind::Star, thread(&[INBOX])),
+            (Kind::Star, starred),
+            (Kind::Label("L1".into()), thread(&[INBOX])),
+            (Kind::Label("L1".into()), thread(&[INBOX, "L1"])),
+        ];
+        for (kind, before) in cases {
+            let plan = plan(&kind, &before, "L").unwrap();
+            let mut after = before.clone();
+            plan.ops.iter().for_each(|op| after.apply(op));
+            assert_ne!(after, before, "{kind:?} changes the thread");
+            plan.undo.iter().for_each(|op| after.apply(op));
+            assert_eq!(after, before, "{kind:?} is undone");
+        }
+        // A read mark sets `unread` on each message. Undo makes all of them unread.
+        let mut unread = thread(&[INBOX]);
+        unread.messages.iter_mut().for_each(|m| m.unread = true);
+        let plan = plan(&Kind::MarkRead, &unread, "").unwrap();
+        let mut after = unread.clone();
+        plan.ops.iter().chain(&plan.undo).for_each(|op| after.apply(op));
+        assert!(after.messages.iter().all(|m| m.unread));
+    }
+
+    #[test]
+    fn a_star_goes_on_the_newest_message() {
+        let plan = plan(&Kind::Star, &thread(&[INBOX]), "").unwrap();
+        assert_eq!(
+            plan.ops,
+            [Op::Message {
+                id: "m2".into(),
+                add: vec![STARRED.into()],
+                remove: Vec::new()
+            }]
+        );
+        assert_eq!(plan.text, "Conversation starred");
+    }
+
+    #[test]
+    fn an_action_that_changes_nothing_has_no_plan() {
+        assert!(plan(&Kind::Archive, &thread(&["L1"]), "").is_none());
+        assert!(plan(&Kind::MoveToInbox, &thread(&[INBOX]), "").is_none());
+        assert!(plan(&Kind::MarkRead, &thread(&[INBOX]), "").is_none());
+    }
+
+    #[test]
+    fn only_archive_delete_and_spam_take_a_thread_out_of_the_inbox() {
+        for kind in [Kind::Archive, Kind::Delete, Kind::Spam] {
+            assert!(plan(&kind, &thread(&[INBOX]), "").unwrap().leaves_inbox);
+        }
+        for kind in [Kind::MarkUnread, Kind::Star, Kind::Label("L1".into())] {
+            assert!(!plan(&kind, &thread(&[INBOX]), "").unwrap().leaves_inbox);
+        }
+    }
+
+    #[test]
+    fn spam_and_trash_show_only_in_their_views() {
+        let trashed = thread(&[INBOX, TRASH]);
+        assert!(!in_view(&trashed, INBOX));
+        assert!(in_view(&trashed, TRASH));
+        assert!(in_view(&thread(&[INBOX, "L1"]), "L1"));
+        assert!(!in_view(&thread(&[SPAM, "L1"]), "L1"));
+        assert!(in_view(&thread(&[SPAM]), SPAM));
+    }
+
+    #[test]
+    fn undo_of_a_failed_undo_reverses_it() {
+        let ops = [Op::Untrash, Op::labels(&[INBOX], &[])];
+        assert_eq!(undo_of(&ops), [Op::labels(&[], &[INBOX]), Op::Trash]);
+    }
+}
