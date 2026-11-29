@@ -234,22 +234,26 @@ impl Fax {
         cx.notify();
     }
 
-    /// Change the local data of a thread, and mark it as stale so that the next sync
-    /// loads it again. In demo mode, the fixture takes the change too.
+    /// Change the local data of a thread, in the view and in the store, and mark it as
+    /// stale so that the next sync loads it again. In demo mode, the fixture takes the
+    /// change too.
     fn edit(&mut self, id: &str, ops: &[Op]) {
-        let threads = self.threads.iter_mut().chain(self.fixture.iter_mut().flatten());
+        let stored = self.store.values_mut().map(|stored| &mut stored.thread);
+        let threads = self
+            .threads
+            .iter_mut()
+            .chain(stored)
+            .chain(self.fixture.iter_mut().flatten());
         for thread in threads.filter(|t| t.id == id) {
             for op in ops {
                 thread.apply(op);
             }
         }
-        if let Some(meta) = self.meta.get_mut(id) {
-            meta.history_id.clear();
-        }
+        self.stale(id);
     }
 
-    /// Take a thread out of the list. The selection moves to the next thread first,
-    /// so that the list keeps its place.
+    /// Take a thread out of the list, into the store. The selection moves to the next
+    /// thread first, so that the list keeps its place.
     fn drop_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(id) {
             self.step(1, window, cx);
@@ -260,8 +264,7 @@ impl Fax {
                 self.selected = None;
             }
         }
-        self.threads.retain(|thread| thread.id != id);
-        self.meta.remove(id);
+        self.take_out(id);
     }
 
     /// Send the requests. `action` is the action that they do, or `None` for an undo.
@@ -315,9 +318,7 @@ impl Fax {
                     self.send_ops(&id, undo, None, cx);
                 } else {
                     // A sync can have loaded the thread before Gmail made the change.
-                    if let Some(meta) = self.meta.get_mut(&id) {
-                        meta.history_id.clear();
-                    }
+                    self.stale(&id);
                     if !current {
                         self.actions.remove(&action);
                     }
@@ -348,16 +349,13 @@ impl Fax {
         if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
             return;
         }
-        if let Some(meta) = self.meta.get_mut(id) {
-            meta.history_id.clear();
-        }
+        self.stale(id);
         if let Err(error) = result {
             // Gmail kept the action. Show it again as Gmail has it.
             self.edit(id, &undo_of(ops));
             let source = self.loaded.clone();
             if !self.threads.iter().any(|t| t.id == id && in_view(t, &source)) {
-                self.threads.retain(|t| t.id != id);
-                self.meta.remove(id);
+                self.take_out(id);
                 if self.selected.as_deref() == Some(id) {
                     self.selected = None;
                 }
@@ -372,19 +370,14 @@ impl Fax {
         if done.leaves_inbox {
             self.removed.lock().unwrap().remove(&done.thread);
         }
-        if self.threads.iter().any(|t| t.id == done.thread) {
-            self.edit(&done.thread, &done.undo);
+        let shown = self.threads.iter().any(|t| t.id == done.thread);
+        // The store and the fixture take the change too. They are not lists that a
+        // sync replaces.
+        self.edit(&done.thread, &done.undo);
+        if shown || done.epoch != self.epoch {
             return;
         }
-        // The fixture is not a list that a sync replaces.
-        for thread in self.fixture.iter_mut().flatten().filter(|t| t.id == done.thread) {
-            for op in &done.undo {
-                thread.apply(op);
-            }
-        }
-        if done.epoch != self.epoch {
-            return;
-        }
+        self.store.remove(&done.thread);
         let index = done.index.min(self.threads.len());
         self.threads.insert(index, done.before.clone());
         if let Some(bodies) = done.bodies {
