@@ -87,8 +87,10 @@ Press `c` or click the pen icon to write a new message.
 - **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
 - **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh, up to 500 messages, the oldest first. A refresh that has more to read continues the next day. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file. Arrow keys select a suggestion. Enter or Tab adds it.
 - **Markdown.** The body is a Markdown editor that shows the formatting as you type: `**bold**` or `__bold__`, `*italic*` or `_italic_`, `` `code` ``, links, `#` headings, `-` and `1.` lists, `>` quotes and fenced code blocks. Fax sends the body as HTML with a plain-text alternative. Raw HTML in the body is sent as text. An underscore in a word, as in `snake_case`, stays as text.
-- **Signature.** Fax reads your default Gmail signature and shows it below the body, as Gmail shows it, on a white card. Click the `×` next to it to leave it out of this message. The sent mail has the signature HTML unchanged. The plain-text part has the signature as lines of text, with each link as `text (url)`.
+- **Signature.** Fax reads your default Gmail signature and shows it below the body, as Gmail shows it, on a white card. Click the `×` next to it, or press `⌘⇧S`, to leave it out of this message. The sent mail has the signature HTML unchanged. The plain-text part has the signature as lines of text, with each link as `text (url)`.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
+
+The reply box below an open thread shows the same signature, cut to its first 96 points. Click the `×` or press `⌘⇧S` to leave it out of this reply. After a send, or when you open another thread, the signature shows again. The reply box is plain text, but Fax sends it as a new message is sent: Markdown becomes HTML, each line break stays a line break, and the signature follows the text. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
 ## Thread actions
 
@@ -117,6 +119,7 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `r` | Reply |
 | `c` | New message |
 | `⌘↵` | Send the message or the reply |
+| `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘R` | Sync |
 | `Esc` | Leave the text field |
 
@@ -138,7 +141,7 @@ In a new message:
 - Fax does not show or send attachments.
 - Fax does not search.
 - Fax does not save drafts. A closed message is gone.
-- Replies are plain text, without Markdown and without the signature.
+- The reply box has no Markdown editor, no reply all and no forward. A reply does not quote the original mail.
 
 ## Development
 
