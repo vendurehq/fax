@@ -21,7 +21,12 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The keychain entry of the refresh token. A test build has none, so that no test
+/// can read, write or delete the token of the user.
 fn keychain() -> Result<keyring::Entry> {
+    if cfg!(test) {
+        bail!("A test build has no keychain");
+    }
     Ok(keyring::Entry::new("fax", "google-refresh-token")?)
 }
 
@@ -188,5 +193,16 @@ impl Auth {
         let expires = Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60));
         *access = Some((tokens.access_token.clone(), expires));
         Ok(tokens.access_token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_test_build_has_no_keychain() {
+        assert!(super::keychain().is_err());
+        assert_eq!(super::stored_refresh_token(), None);
+        // This deletes nothing.
+        super::sign_out();
     }
 }

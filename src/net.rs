@@ -1,4 +1,5 @@
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -71,14 +72,65 @@ pub enum Wait {
     Short,
     /// Background work. It waits for up to 5 min.
     Long,
+    /// A view load. A rate limit ends the request at once with `Limited`, so that the
+    /// view can show the wait. Server errors get the retries of `Short`.
+    Shown,
 }
 
 impl Wait {
     fn limit(self) -> Duration {
         match self {
-            Wait::Short => Duration::from_secs(10),
+            Wait::Short | Wait::Shown => Duration::from_secs(10),
             Wait::Long => Duration::from_secs(300),
         }
+    }
+}
+
+/// Gmail limits the requests. The value is the `Retry-After` of the answer.
+#[derive(Debug)]
+pub struct Limited(pub Option<Duration>);
+
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gmail limits the requests")
+    }
+}
+
+impl std::error::Error for Limited {}
+
+/// Counts of the requests of one sync or thread load, for the line on stderr.
+#[derive(Default)]
+pub struct Tally {
+    requests: AtomicU32,
+    retries: AtomicU32,
+    retry_wait: AtomicU64,
+    budget_wait: AtomicU64,
+}
+
+impl Tally {
+    /// A retry that waits for `wait`.
+    pub fn retry(&self, wait: Duration) {
+        self.retries.fetch_add(1, Ordering::Relaxed);
+        self.retry_wait
+            .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// A wait for the quota budget of the app.
+    pub fn budget(&self, wait: Duration) {
+        self.budget_wait
+            .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Counts and times only. It never holds mail content.
+    pub fn line(&self) -> String {
+        let seconds = |ms: &AtomicU64| ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        format!(
+            "requests={} retries={} retry_wait={:.1}s budget_wait={:.1}s",
+            self.requests.load(Ordering::Relaxed),
+            self.retries.load(Ordering::Relaxed),
+            seconds(&self.retry_wait),
+            seconds(&self.budget_wait),
+        )
     }
 }
 
@@ -174,12 +226,14 @@ pub fn error_text(reply: &Reply) -> String {
 fn retry(
     repeatable: bool,
     wait: Wait,
+    tally: &Tally,
     mut attempt: impl FnMut() -> Result<Reply>,
     mut sleep: impl FnMut(Duration),
     mut jitter: impl FnMut() -> f64,
 ) -> Result<Reply> {
     let mut retries = 0;
     loop {
+        tally.requests.fetch_add(1, Ordering::Relaxed);
         let reply = match attempt() {
             Ok(reply) => reply,
             Err(error) if !repeatable => return Err(Unsure(error.to_string()).into()),
@@ -188,7 +242,23 @@ fn retry(
         if (200..300).contains(&reply.status) {
             return Ok(reply);
         }
-        let again = match classify(reply.status, &reply.body) {
+        let class = classify(reply.status, &reply.body);
+        if class == Retry::NotAccepted {
+            let reason = google_error(&reply.body)
+                .and_then(|(_, reason, _)| reason)
+                .unwrap_or_default();
+            let after = reply
+                .retry_after
+                .map_or("none".into(), |after| format!("{}s", after.as_secs()));
+            eprintln!(
+                "fax: gmail limit: HTTP {} {reason} retry_after={after} mode={wait:?}",
+                reply.status
+            );
+            if wait == Wait::Shown {
+                return Err(Limited(reply.retry_after).into());
+            }
+        }
+        let again = match class {
             Retry::NotAccepted => true,
             Retry::ServerError => repeatable,
             Retry::No => false,
@@ -209,14 +279,21 @@ fn retry(
                 delay.as_secs()
             );
         }
+        tally.retry(delay);
         sleep(delay);
     }
 }
 
-pub fn call(repeatable: bool, wait: Wait, attempt: impl FnMut() -> Result<Reply>) -> Result<Reply> {
+pub fn call(
+    repeatable: bool,
+    wait: Wait,
+    tally: &Tally,
+    attempt: impl FnMut() -> Result<Reply>,
+) -> Result<Reply> {
     retry(
         repeatable,
         wait,
+        tally,
         attempt,
         std::thread::sleep,
         rand::random::<f64>,
@@ -409,13 +486,21 @@ mod tests {
         let result = retry(
             false,
             Wait::Long,
+            &Tally::default(),
             || bail!("connection reset"),
             |_| {},
             || 0.0,
         );
         assert_eq!(unsure(result).unwrap().0, "connection reset");
         // A request that is safe to repeat shows the plain error.
-        let result = retry(true, Wait::Long, || bail!("timeout"), |_| {}, || 0.0);
+        let result = retry(
+            true,
+            Wait::Long,
+            &Tally::default(),
+            || bail!("timeout"),
+            |_| {},
+            || 0.0,
+        );
         assert!(unsure(result).is_none());
         // Gmail did not take a rejected post, so the dialog can say "not sent".
         let (result, _, _) = run(
@@ -447,6 +532,7 @@ mod tests {
         let result = retry(
             repeatable,
             wait,
+            &Tally::default(),
             || {
                 tries += 1;
                 Ok(replies.next().expect("more tries than replies"))
@@ -567,5 +653,53 @@ mod tests {
             None
         );
         assert_eq!(parse_retry_after("soon", now), None);
+    }
+
+    #[test]
+    fn a_view_load_gets_a_rate_limit_at_once() {
+        let limited = |result: Result<Reply>| result.err().unwrap().downcast::<Limited>().ok();
+        // The view says that Gmail limits the requests, and tries again itself.
+        let (result, waits, tries) = run_waiting(
+            vec![asking_to_wait(5), reply_with(200, "{}")],
+            true,
+            Wait::Shown,
+        );
+        assert_eq!(limited(result).unwrap().0, Some(Duration::from_secs(5)));
+        assert_eq!((tries, waits.len()), (1, 0));
+        let (result, _, _) = run_waiting(vec![reply_with(403, RATE_LIMIT)], true, Wait::Shown);
+        assert_eq!(limited(result).unwrap().0, None);
+        // A server error is not a limit. It gets the short retries.
+        let (result, waits, _) = run_waiting(
+            vec![reply_with(503, ""), reply_with(200, "{}")],
+            true,
+            Wait::Shown,
+        );
+        assert!(result.is_ok());
+        assert_eq!(waits, [Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn counts_the_requests_and_the_waits() {
+        let tally = Tally::default();
+        let mut replies = vec![
+            reply_with(503, ""),
+            asking_to_wait(3),
+            reply_with(200, "{}"),
+        ]
+        .into_iter();
+        let result = retry(
+            true,
+            Wait::Long,
+            &tally,
+            || Ok(replies.next().unwrap()),
+            |_| {},
+            || 0.0,
+        );
+        assert!(result.is_ok());
+        tally.budget(Duration::from_millis(1_500));
+        assert_eq!(
+            tally.line(),
+            "requests=3 retries=2 retry_wait=4.0s budget_wait=1.5s"
+        );
     }
 }

@@ -1,7 +1,9 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Datelike;
@@ -16,13 +18,13 @@ use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
 use crate::editor::{self, Editor, EditorEvent, Parts};
-use crate::gmail::{self, Draft, Fetched, Gmail, Label, SPAM, Thread, ThreadRef, TRASH};
+use crate::gmail::{self, Draft, Fetched, Gmail, Hold, Label, SPAM, TRASH, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
-use crate::net;
+use crate::net::{self, Tally};
 use crate::oauth::{self, Auth};
 use crate::signature::Signature;
-use crate::store::TriageCache;
+use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
 mod actions;
@@ -43,6 +45,14 @@ const REPLY_MAX_HEIGHT: Pixels = px(200.);
 const REPLY_MIN_HEIGHT: Pixels = px(72.);
 /// Jev requests that run at the same time.
 const TRIAGE_WORKERS: usize = 4;
+/// A sync fetches the threads of a view in pieces of this size, from the top of the
+/// list down. With the 6 fetch workers, the first rows show after two requests each.
+const PIECE: usize = 12;
+/// The store keeps the data of at most this many threads, about 10 views of 50.
+/// Above it, the views that the user saw longest ago go first.
+const STORED_THREADS: usize = 500;
+/// Rows that show while the threads of a view load.
+const LOADING_ROWS: usize = 8;
 const INBOX: &str = "INBOX";
 /// Gmail's own views in the sidebar: label id, title and icon. They load as
 /// `View::Label`, as the user's labels do.
@@ -109,10 +119,6 @@ struct Compose {
     _events: Subscription,
 }
 
-/// The answer of a sync: the own address on the first sync, the labels, the listed
-/// threads, and the data of those that changed.
-type Synced = (Option<String>, Vec<Label>, Vec<ThreadRef>, Vec<Fetched>);
-
 struct ThreadMeta {
     /// The history id that Gmail listed with the thread data. A new one means
     /// the thread changed. It is empty after a label change, so that the next
@@ -121,6 +127,49 @@ struct ThreadMeta {
     /// The bodies are loaded. A sync loads the headers only, which costs a
     /// third of the quota.
     bodies: bool,
+}
+
+/// A thread of the store: its data and what the app has of it.
+struct Stored {
+    thread: Thread,
+    meta: ThreadMeta,
+}
+
+/// The sync of the open view. A newer sync, or a sign-out, ends it.
+struct Run {
+    id: u64,
+    /// The Gmail label id of the view.
+    source: String,
+    started: Instant,
+    tally: Arc<Tally>,
+    /// The threads to fetch, top of the list first, with `full` for each. `None`
+    /// until the list arrives.
+    wanted: Option<Vec<(String, bool)>>,
+    listed: usize,
+    fetched: usize,
+    /// Rate limits in a row. Each one makes the next wait longer.
+    limits: u32,
+    /// Background work waits while the view loads.
+    _hold: Hold,
+}
+
+impl Run {
+    /// One line on stderr. It has counts, a label id and times only, never mail content.
+    fn report(&self, outcome: &str) {
+        eprintln!(
+            "fax: sync view={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
+            self.source,
+            self.listed,
+            self.fetched,
+            self.tally.line(),
+            self.started.elapsed().as_secs_f64(),
+        );
+    }
+}
+
+/// Whole seconds for the status line, at least 1.
+fn seconds(wait: Duration) -> u64 {
+    wait.as_secs_f64().ceil().max(1.) as u64
 }
 
 pub struct Fax {
@@ -134,6 +183,9 @@ pub struct Fax {
     user_labels: Vec<Label>,
     /// Gmail label id that `threads` came from.
     loaded: String,
+    /// The list of the loaded view, in the order of Gmail. `threads` has the listed
+    /// threads that have data, in the same order.
+    listed: Vec<ThreadRef>,
     threads: Vec<Thread>,
     /// What `threads` holds of each thread that came from Gmail. A thread
     /// without an entry is complete.
@@ -141,16 +193,25 @@ pub struct Fax {
     /// Counts each time that `threads` is replaced as a whole. A fetch that began
     /// in an earlier epoch can hold older data, so its result is dropped.
     epoch: u64,
+    /// Threads of the session that are not in `threads`, so that a view change
+    /// fetches only the threads that are new or changed. Sign-out clears it.
+    store: HashMap<String, Stored>,
+    /// The last list of each view that the user saw, except the open one, by label id.
+    /// The view seen last is at the end.
+    lists: Vec<(String, Vec<ThreadRef>)>,
     /// Threads whose bodies a fetch is loading. Each thread has one fetch at a time.
     loading: HashSet<String>,
     triage: HashMap<String, Triage>,
-    cache: TriageCache,
+    cache: TriageStore,
     /// Threads that wait for Jev.
     queued: HashSet<String>,
     view: View,
     selected: Option<String>,
     status: SharedString,
-    syncing: bool,
+    run: Option<Run>,
+    next_run: u64,
+    /// The id of the sync that runs. The fetch workers of an older one stop.
+    current_run: Arc<AtomicU64>,
     list_scroll: ScrollHandle,
     /// The reply box: the text and the signature.
     reply: Entity<Editor>,
@@ -214,18 +275,23 @@ impl Fax {
             labels: Arc::default(),
             user_labels: Vec::new(),
             loaded: INBOX.into(),
+            listed: Vec::new(),
             threads: Vec::new(),
             meta: HashMap::new(),
             epoch: 0,
+            store: HashMap::new(),
+            lists: Vec::new(),
             loading: HashSet::new(),
             triage: HashMap::new(),
             // `connect` loads it, so that demo mode does not read it.
-            cache: TriageCache::default(),
+            cache: TriageStore::default(),
             queued: HashSet::new(),
             view: View::Inbox,
             selected: None,
             status: SharedString::default(),
-            syncing: false,
+            run: None,
+            next_run: 0,
+            current_run: Arc::default(),
             list_scroll: ScrollHandle::new(),
             reply,
             compose: None,
@@ -279,7 +345,7 @@ impl Fax {
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
         let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
         self.gmail = Some(gmail.clone());
-        self.cache = TriageCache::load();
+        self.cache = TriageStore::load();
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
         }
@@ -372,13 +438,24 @@ impl Fax {
         if self.config.is_ok() {
             oauth::sign_out();
             Contacts::delete();
+            // The triage results belong to the account.
+            self.cache.delete();
         }
+        self.cache = TriageStore::default();
         self.gmail = None;
         self.me.clear();
         self.user_labels.clear();
         self.view = View::Inbox;
+        self.loaded = INBOX.into();
+        if let Some(run) = self.run.take() {
+            run.report("signed out");
+        }
+        self.current_run.store(0, Ordering::Relaxed);
+        self.listed.clear();
         self.threads.clear();
         self.meta.clear();
+        self.store.clear();
+        self.lists.clear();
         self.epoch += 1;
         self.queued.clear();
         self.triage.clear();
@@ -399,13 +476,21 @@ impl Fax {
 
     // ---- sync and triage ----
 
+    /// Sync the open view. A sync that runs ends, and this one starts at once.
     fn sync(&mut self, cx: &mut Context<Self>) {
         if let Some(fixture) = &self.fixture {
             let source = self.view.source().to_string();
-            let threads = fixture
+            let threads: Vec<Thread> = fixture
                 .iter()
                 .filter(|thread| actions::in_view(thread, &source))
                 .cloned()
+                .collect();
+            self.listed = threads
+                .iter()
+                .map(|t| ThreadRef {
+                    id: t.id.clone(),
+                    history_id: String::new(),
+                })
                 .collect();
             self.loaded = source;
             self.epoch += 1;
@@ -415,80 +500,72 @@ impl Fax {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
-        if self.syncing {
-            return;
+        if let Some(old) = self.run.take() {
+            old.report("replaced");
         }
-        self.syncing = true;
+        self.next_run += 1;
+        self.current_run.store(self.next_run, Ordering::Relaxed);
+        self.run = Some(Run {
+            id: self.next_run,
+            source: self.view.source().to_string(),
+            started: Instant::now(),
+            tally: Arc::default(),
+            wanted: None,
+            listed: 0,
+            fetched: 0,
+            limits: 0,
+            _hold: gmail.hold(),
+        });
         self.set_status("Syncing…", cx);
+        self.load_labels(gmail, cx);
+        self.list(cx);
+    }
+
+    /// Load the labels, and the own address on the first sync. The list does not wait
+    /// for them.
+    fn load_labels(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
         let first_sync = self.me.is_empty();
-        let source = self.view.source().to_string();
-        // A thread that Gmail lists with the same history id keeps its data. The open
-        // thread loads again with its bodies when it has none.
-        let selected = self.selected.clone();
-        let epoch = self.epoch;
-        let have: HashMap<String, String> = self
-            .meta
-            .iter()
-            .filter(|(id, meta)| meta.bodies || selected.as_ref() != Some(*id))
-            .map(|(id, meta)| (id.clone(), meta.history_id.clone()))
-            .collect();
-        let session = gmail.clone();
         cx.spawn(async move |this, cx| {
-            let fetch_source = source.clone();
+            let session = gmail.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let me = first_sync.then(|| gmail.profile_email()).transpose()?;
                     let fax_labels: Vec<String> = Category::ALL.iter().map(|c| c.label()).collect();
-                    let labels = gmail.labels(&fax_labels)?;
-                    let listed = gmail.thread_refs(&fetch_source)?;
-                    let wanted: Vec<(&str, bool)> = gmail::changed(&listed, &have)
-                        .into_iter()
-                        .map(|t| (t.id.as_str(), selected.as_ref() == Some(&t.id)))
-                        .collect();
-                    let fetched = gmail.threads(&wanted)?;
-                    anyhow::Ok((me, labels, listed, fetched))
+                    anyhow::Ok((me, gmail.labels(&fax_labels)?))
                 })
                 .await;
-            this.update(cx, |this, cx| {
-                this.synced(&session, epoch, source, result, cx)
-            })
-            .ok();
+            this.update(cx, |this, cx| this.take_labels(&session, result, cx))
+                .ok();
         })
         .detach();
     }
 
-    /// Take the answer of a sync. `epoch` is the one in which it began, when it took its
-    /// snapshot of the threads.
-    fn synced(
+    fn take_labels(
         &mut self,
         session: &Arc<Gmail>,
-        epoch: u64,
-        source: String,
-        result: Result<Synced>,
+        result: Result<(Option<String>, Vec<Label>)>,
         cx: &mut Context<Self>,
     ) {
-        self.syncing = false;
-        // The user signed out while the request ran. Its answer belongs to the
-        // old account. A new session, if there is one, syncs now.
+        // After a sign-out, the answer belongs to the old account.
         if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
-            return self.sync(cx);
+            return;
         }
         match result {
-            Ok((me, labels, listed, fetched)) => {
-                if let Some(me) = me {
+            Ok((me, labels)) => {
+                if let Some(me) = me.filter(|_| self.me.is_empty()) {
                     self.load_contacts(me.clone(), cx);
                     self.me = me;
+                    if self.loaded == INBOX {
+                        self.triage_unsorted(cx);
+                    }
                 }
                 self.set_labels(labels);
-                // The user changed the view while the request ran. The view can be the
-                // same again, but the threads are gone, and the request left out the
-                // threads that it saw as unchanged.
-                if self.view.source() != source || self.epoch != epoch {
-                    return self.sync(cx);
+                // The label of the open view vanished, so the view is the inbox now.
+                if self.view.source() != self.loaded {
+                    self.open_source(cx);
                 }
-                self.loaded = source;
-                self.set_listed(listed, fetched, cx);
+                cx.notify();
             }
             Err(error) if error.to_string().contains("Sign in again") => {
                 self.sign_out(cx);
@@ -498,45 +575,398 @@ impl Fax {
         }
     }
 
-    /// Take the answer of a sync: the listed threads, and the data of those that
-    /// changed. The other threads keep what the app has.
+    /// The sync `run` runs, for the account `session`.
+    fn current(&self, run: u64, session: &Arc<Gmail>) -> bool {
+        self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session))
+            && self.run.as_ref().is_some_and(|r| r.id == run)
+    }
+
+    /// Request the list of the view of the sync that runs.
+    fn list(&mut self, cx: &mut Context<Self>) {
+        let (Some(gmail), Some(run)) = (self.gmail.clone(), &self.run) else {
+            return;
+        };
+        let (id, source, tally) = (run.id, run.source.clone(), run.tally.clone());
+        cx.spawn(async move |this, cx| {
+            let session = gmail.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.thread_refs(&source, &tally) })
+                .await;
+            this.update(cx, |this, cx| this.take_list(id, &session, result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Take the list of the view. The threads that the app has show at once. The sync
+    /// then fetches the new and the changed ones, from the top down.
+    fn take_list(
+        &mut self,
+        run: u64,
+        session: &Arc<Gmail>,
+        result: Result<Vec<ThreadRef>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.current(run, session) {
+            return;
+        }
+        let listed = match result {
+            Ok(listed) => listed,
+            Err(error) => return self.run_failed(error, cx),
+        };
+        if self.loaded == INBOX {
+            let inbox: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+            self.cache.prune(&inbox);
+        }
+        self.set_listed(listed, Vec::new(), cx);
+        // A thread that Gmail lists with the same history id keeps its data. The open
+        // thread loads again with its bodies when it has none.
+        let selected = self.selected.clone();
+        let have: HashMap<String, String> = self
+            .meta
+            .iter()
+            .filter(|(id, meta)| meta.bodies || selected.as_ref() != Some(*id))
+            .map(|(id, meta)| (id.clone(), meta.history_id.clone()))
+            .collect();
+        let wanted = gmail::changed(&self.listed, &have)
+            .into_iter()
+            .map(|t| (t.id.clone(), selected.as_ref() == Some(&t.id)))
+            .collect();
+        let count = self.listed.len();
+        if let Some(run) = &mut self.run {
+            run.listed = count;
+            run.wanted = Some(wanted);
+        }
+        self.fetch_next(cx);
+    }
+
+    /// The next threads that the sync fetches.
+    fn piece(&self) -> Vec<(String, bool)> {
+        let wanted = self.run.as_ref().and_then(|run| run.wanted.as_ref());
+        wanted.into_iter().flatten().take(PIECE).cloned().collect()
+    }
+
+    /// Fetch the next piece, or end the sync when nothing is left. A piece that would
+    /// take the quota of the last minute above the limit waits first.
+    fn fetch_next(&mut self, cx: &mut Context<Self>) {
+        let piece = self.piece();
+        let (Some(gmail), Some(run)) = (self.gmail.clone(), &mut self.run) else {
+            return;
+        };
+        if piece.is_empty() {
+            return self.finish(None, cx);
+        }
+        let id = run.id;
+        let units = piece
+            .iter()
+            .map(|(_, full)| Gmail::thread_cost(*full))
+            .sum();
+        if let Some(wait) = gmail.view_wait(units) {
+            run.tally.budget(wait);
+            self.set_status(
+                format!(
+                    "Waiting for the Gmail quota. Next try in {} s",
+                    seconds(wait)
+                ),
+                cx,
+            );
+            return self.resume(id, wait, cx);
+        }
+        let (tally, current) = (run.tally.clone(), self.current_run.clone());
+        let asked = piece.len();
+        cx.spawn(async move |this, cx| {
+            let session = gmail.clone();
+            let (fetched, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let wanted: Vec<(&str, bool)> = piece
+                        .iter()
+                        .map(|(id, full)| (id.as_str(), *full))
+                        .collect();
+                    let current = || current.load(Ordering::Relaxed) == id;
+                    gmail.threads(&wanted, &current, &tally)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.take_piece(id, &session, asked, fetched, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Continue the sync `run` after `wait`, if it still runs.
+    fn resume(&mut self, run: u64, wait: Duration, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| match &this.run {
+                Some(active) if active.id == run && active.wanted.is_some() => this.fetch_next(cx),
+                Some(active) if active.id == run => this.list(cx),
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Take a piece of `asked` threads. A piece of an older sync can only fill gaps
+    /// of the store, so that it never replaces newer data.
+    fn take_piece(
+        &mut self,
+        run: u64,
+        session: &Arc<Gmail>,
+        asked: usize,
+        fetched: Vec<Fetched>,
+        result: Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return;
+        }
+        if !self.current(run, session) {
+            for Fetched {
+                thread,
+                history_id,
+                full,
+            } in fetched
+            {
+                if !self.store.contains_key(&thread.id)
+                    && !self.threads.iter().any(|t| t.id == thread.id)
+                {
+                    let meta = ThreadMeta {
+                        history_id,
+                        bodies: full,
+                    };
+                    self.stow(thread, Some(meta));
+                }
+            }
+            return;
+        }
+        if let Some(active) = &mut self.run {
+            let wanted = active.wanted.get_or_insert_default();
+            if result.is_ok() {
+                wanted.drain(..asked.min(wanted.len()));
+                active.limits = 0;
+            } else {
+                wanted.retain(|(id, _)| !fetched.iter().any(|f| &f.thread.id == id));
+            }
+            active.fetched += fetched.len();
+        }
+        // A body fetch that runs can hold older data than the piece.
+        if fetched.iter().any(|f| self.loading.contains(&f.thread.id)) {
+            self.epoch += 1;
+        }
+        self.place(fetched);
+        let threads = std::mem::take(&mut self.threads);
+        self.set_threads(threads, cx);
+        match result {
+            Ok(()) => self.fetch_next(cx),
+            Err(error) => self.run_failed(error, cx),
+        }
+    }
+
+    /// A request of the sync failed. After a rate limit, the list keeps what it has, the
+    /// status says how long the wait is, and the sync goes on after it.
+    fn run_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        if let (Some(limited), Some(run)) = (error.downcast_ref::<net::Limited>(), &mut self.run) {
+            let wait = net::backoff(run.limits.min(5), limited.0, rand::random::<f64>());
+            run.limits += 1;
+            run.tally.retry(wait);
+            let id = run.id;
+            self.set_status(
+                format!("Gmail limits the requests. Next try in {} s", seconds(wait)),
+                cx,
+            );
+            return self.resume(id, wait, cx);
+        }
+        let text = error.to_string();
+        self.finish(Some(&text), cx);
+        if text.contains("Sign in again") {
+            self.sign_out(cx);
+        }
+        self.set_status(text, cx);
+    }
+
+    /// End the sync that runs, with the error that ended it, if any.
+    fn finish(&mut self, error: Option<&str>, cx: &mut Context<Self>) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        run.report(if error.is_some() { "failed" } else { "done" });
+        if error.is_none() {
+            // A listed thread that Gmail gave no data for does not show.
+            let threads = &self.threads;
+            self.listed.retain(|r| threads.iter().any(|t| t.id == r.id));
+            let now = chrono::Local::now().format("%H:%M");
+            self.set_status(format!("Synced {now}"), cx);
+        }
+        cx.notify();
+    }
+
+    /// Take a new list of the open view, and the data of threads that were fetched. A
+    /// listed thread keeps the data that the view or the store has, until its own data
+    /// arrives. A thread that leaves the list goes into the store.
     fn set_listed(
         &mut self,
         listed: Vec<ThreadRef>,
         fetched: Vec<Fetched>,
         cx: &mut Context<Self>,
     ) {
-        // A thread that the sync saw as unchanged needs the data that the app had when it
-        // began. If the app has lost it, the sync starts again and loads the thread.
-        let lacking = gmail::lacking(&listed, &self.threads, &fetched);
-        if !lacking.is_empty() {
-            for thread in lacking {
-                self.meta.remove(&thread.id);
-            }
-            return self.sync(cx);
-        }
         let mut old_meta = std::mem::take(&mut self.meta);
-        let bodies: HashMap<&str, bool> = fetched
+        let mut known: HashMap<String, Thread> = HashMap::new();
+        for thread in std::mem::take(&mut self.threads) {
+            let meta = old_meta.remove(&thread.id);
+            if listed.iter().any(|r| r.id == thread.id) {
+                if let Some(meta) = meta {
+                    self.meta.insert(thread.id.clone(), meta);
+                }
+                known.insert(thread.id.clone(), thread);
+            } else {
+                self.stow(thread, meta);
+            }
+        }
+        let mut threads = Vec::new();
+        for r in &listed {
+            if let Some(thread) = known.remove(&r.id) {
+                threads.push(thread);
+            } else if let Some(stored) = self.store.remove(&r.id) {
+                self.meta.insert(r.id.clone(), stored.meta);
+                threads.push(stored.thread);
+            }
+        }
+        self.threads = threads;
+        self.listed = listed;
+        self.epoch += 1;
+        self.place(fetched);
+        let threads = std::mem::take(&mut self.threads);
+        self.set_threads(threads, cx);
+    }
+
+    /// Put fetched threads into the open view, where Gmail lists them.
+    fn place(&mut self, fetched: Vec<Fetched>) {
+        let rank = |listed: &[ThreadRef], id: &str| listed.iter().position(|r| r.id == id);
+        for Fetched {
+            thread,
+            history_id,
+            full,
+        } in fetched
+        {
+            let meta = ThreadMeta {
+                history_id,
+                bodies: full,
+            };
+            let Some(at) = rank(&self.listed, &thread.id) else {
+                self.stow(thread, Some(meta));
+                continue;
+            };
+            self.meta.insert(thread.id.clone(), meta);
+            if let Some(slot) = self.threads.iter_mut().find(|t| t.id == thread.id) {
+                *slot = thread;
+                continue;
+            }
+            let index = self
+                .threads
+                .iter()
+                .position(|t| rank(&self.listed, &t.id).is_some_and(|other| other > at))
+                .unwrap_or(self.threads.len());
+            self.threads.insert(index, thread);
+        }
+    }
+
+    /// The listed threads of the open view that have no data yet.
+    fn missing(&self) -> usize {
+        self.listed
             .iter()
-            .map(|f| (f.thread.id.as_str(), f.full))
-            .collect();
-        let mut meta: HashMap<String, ThreadMeta> = listed
+            .filter(|r| !self.threads.iter().any(|t| t.id == r.id))
+            .count()
+    }
+
+    /// Put a thread into the store. Without a meta entry, it is complete and stale.
+    fn stow(&mut self, thread: Thread, meta: Option<ThreadMeta>) {
+        let meta = meta.unwrap_or(ThreadMeta {
+            history_id: String::new(),
+            bodies: true,
+        });
+        self.store
+            .insert(thread.id.clone(), Stored { thread, meta });
+    }
+
+    /// Take a thread out of the open view, into the store. Another view can list it.
+    fn take_out(&mut self, id: &str) {
+        self.listed.retain(|r| r.id != id);
+        if let Some(index) = self.threads.iter().position(|t| t.id == id) {
+            let thread = self.threads.remove(index);
+            let meta = self.meta.remove(id);
+            self.stow(thread, meta);
+        }
+    }
+
+    /// Mark a thread as stale, in the view or in the store, so that the next sync
+    /// loads it again.
+    fn stale(&mut self, id: &str) {
+        if let Some(meta) = self.meta.get_mut(id) {
+            meta.history_id.clear();
+        }
+        if let Some(stored) = self.store.get_mut(id) {
+            stored.meta.history_id.clear();
+        }
+    }
+
+    /// Leave the open view: its list and its threads go into the store.
+    fn stash(&mut self) {
+        let listed = std::mem::take(&mut self.listed);
+        self.lists.retain(|(source, _)| *source != self.loaded);
+        self.lists.push((self.loaded.clone(), listed));
+        let mut meta = std::mem::take(&mut self.meta);
+        for thread in std::mem::take(&mut self.threads) {
+            let entry = meta.remove(&thread.id);
+            self.stow(thread, entry);
+        }
+        // Above the limit, forget the views seen longest ago, and their threads.
+        while self.store.len() > STORED_THREADS {
+            let kept: HashSet<String> = self
+                .lists
+                .iter()
+                .flat_map(|(_, list)| list.iter().map(|r| r.id.clone()))
+                .collect();
+            self.store.retain(|id, _| kept.contains(id));
+            if self.store.len() <= STORED_THREADS || self.lists.is_empty() {
+                break;
+            }
+            self.lists.remove(0);
+        }
+    }
+
+    /// Open the view of `self.view`: its last list shows at once, and a sync corrects it.
+    /// A thread that an action took out of the view since then does not show.
+    fn open_source(&mut self, cx: &mut Context<Self>) {
+        self.stash();
+        self.selected = None;
+        self.loaded = self.view.source().to_string();
+        let at = self
+            .lists
             .iter()
-            .map(|listed| {
-                let bodies = bodies
-                    .get(listed.id.as_str())
-                    .copied()
-                    .unwrap_or_else(|| old_meta.remove(&listed.id).is_some_and(|m| m.bodies));
-                let history_id = listed.history_id.clone();
-                (listed.id.clone(), ThreadMeta { history_id, bodies })
-            })
+            .position(|(source, _)| *source == self.loaded);
+        let listed = at.map(|at| self.lists.remove(at).1).unwrap_or_default();
+        let mut threads = Vec::new();
+        for r in &listed {
+            let shows = self
+                .store
+                .get(&r.id)
+                .is_some_and(|stored| actions::in_view(&stored.thread, &self.loaded));
+            if shows && let Some(stored) = self.store.remove(&r.id) {
+                self.meta.insert(r.id.clone(), stored.meta);
+                threads.push(stored.thread);
+            }
+        }
+        self.listed = listed
+            .into_iter()
+            .filter(|r| threads.iter().any(|t: &Thread| t.id == r.id))
             .collect();
-        let fetched = fetched.into_iter().map(|f| f.thread).collect();
-        let threads = gmail::merge(&listed, std::mem::take(&mut self.threads), fetched);
-        meta.retain(|id, _| threads.iter().any(|t| &t.id == id));
-        self.meta = meta;
         self.epoch += 1;
         self.set_threads(threads, cx);
+        self.sync(cx);
     }
 
     fn set_labels(&mut self, labels: Vec<Label>) {
@@ -559,12 +989,7 @@ impl Fax {
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
         if self.view.source() != self.loaded {
-            self.threads.clear();
-            self.meta.clear();
-            self.epoch += 1;
-            self.triage.clear();
-            self.selected = None;
-            self.sync(cx);
+            self.open_source(cx);
         }
         cx.notify();
     }
@@ -596,10 +1021,6 @@ impl Fax {
     }
 
     fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
-        if self.loaded == INBOX {
-            let inbox: Vec<&str> = threads.iter().map(|t| t.id.as_str()).collect();
-            self.cache.prune(&inbox);
-        }
         self.triage = threads
             .iter()
             .filter_map(|t| Some((t.id.clone(), self.cache.get(&t.id, &t.last().id)?)))
@@ -619,8 +1040,7 @@ impl Fax {
         {
             self.load_thread(&id, cx);
         }
-        let now = chrono::Local::now().format("%H:%M");
-        self.set_status(format!("Synced {now}"), cx);
+        cx.notify();
         // Jev sorts the inbox only. Mail under a label is often archived.
         if self.loaded == INBOX {
             self.triage_unsorted(cx);
@@ -634,6 +1054,10 @@ impl Fax {
         let Some(api_key) = config.typesafe_api_key.clone() else {
             return;
         };
+        // Jev needs the own address. The first sync loads it next to the list.
+        if self.me.is_empty() {
+            return;
+        }
         // Jev needs the body of the newest message. A thread without bodies fetches it.
         let removed = self.removed.lock().unwrap().clone();
         let jobs: Vec<(Thread, bool)> = self
@@ -830,7 +1254,17 @@ impl Fax {
             let job = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { gmail.thread(&job, true) })
+                .spawn(async move {
+                    let (started, tally) = (Instant::now(), Tally::default());
+                    let result = gmail.thread(&job, true, &tally);
+                    eprintln!(
+                        "fax: thread load {} total={:.2}s outcome={}",
+                        tally.line(),
+                        started.elapsed().as_secs_f64(),
+                        if result.is_ok() { "done" } else { "failed" },
+                    );
+                    result
+                })
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(Some(fetched)) => this.thread_loaded(fetched, epoch, cx),
@@ -963,7 +1397,8 @@ impl Fax {
     /// Gmail changed the labels of a thread. Show the change at once. A message can
     /// have arrived before it, so the next sync loads the thread again.
     fn changed(&mut self, id: &str, change: &Change) {
-        let Some(thread) = self.threads.iter_mut().find(|t| t.id == id) else {
+        let stored = self.store.values_mut().map(|stored| &mut stored.thread);
+        let Some(thread) = self.threads.iter_mut().chain(stored).find(|t| t.id == id) else {
             return;
         };
         for message in &mut thread.messages {
@@ -976,9 +1411,7 @@ impl Fax {
                 }
             }
         }
-        if let Some(meta) = self.meta.get_mut(id) {
-            meta.history_id.clear();
-        }
+        self.stale(id);
     }
 
     // ---- sending ----
@@ -1549,6 +1982,40 @@ fn short_date(millis: i64) -> String {
     }
 }
 
+/// A row of the list whose thread loads: grey bars where the sender, the date and
+/// the subject go. It has the height of a thread row.
+fn loading_row(index: usize, p: Palette) -> Div {
+    const SENDERS: [f32; 4] = [128., 96., 152., 112.];
+    const SUBJECTS: [f32; 4] = [236., 280., 200., 256.];
+    // A space gives the line the height of a line of text.
+    let bar = |width: f32| {
+        div()
+            .flex()
+            .items_center()
+            .child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.hover))
+            .child(div().w_0().overflow_hidden().child("\u{a0}"))
+    };
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .gap_1()
+        .mx_2()
+        .my_px()
+        .px_2()
+        .py_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(dot(gpui_kit::transparent_black()))
+                .child(div().flex_1().child(bar(SENDERS[index % 4])))
+                .child(bar(32.)),
+        )
+        .child(div().pl_4().child(bar(SUBJECTS[index % 4])))
+}
+
 fn empty_state(icon_name: &str, text: impl Into<SharedString>, p: Palette) -> Div {
     div()
         .flex()
@@ -2006,13 +2473,15 @@ impl Fax {
                             .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
                     ),
             );
-        if rows.is_empty() {
-            let text = if self.syncing {
-                "Loading…"
-            } else {
-                "No mail here"
-            };
-            return column.child(empty_state("inbox", text, p));
+        // While a sync runs, a row that has no data yet shows as a loading row. Before
+        // the list arrives, an empty view shows loading rows too.
+        let loading = match &self.run {
+            Some(run) if run.wanted.is_none() && rows.is_empty() => LOADING_ROWS,
+            Some(_) => self.missing().min(LOADING_ROWS),
+            None => 0,
+        };
+        if rows.is_empty() && loading == 0 {
+            return column.child(empty_state("inbox", "No mail here", p));
         }
         column.child(
             div()
@@ -2024,7 +2493,8 @@ impl Fax {
                 .pb_2()
                 .overflow_y_scroll()
                 .track_scroll(&self.list_scroll)
-                .children(rows.iter().map(|row| self.render_row(row, p, cx))),
+                .children(rows.iter().map(|row| self.render_row(row, p, cx)))
+                .children((0..loading).map(|index| loading_row(index, p))),
         )
     }
 
@@ -2661,40 +3131,191 @@ mod tests {
         );
     }
 
+    /// The id of the sync that runs.
+    fn run(fax: &Fax) -> u64 {
+        fax.run.as_ref().expect("a sync runs").id
+    }
+
+    /// The threads that the sync that runs must still fetch.
+    fn wanted(fax: &Fax) -> Vec<(String, bool)> {
+        fax.run.as_ref().unwrap().wanted.clone().unwrap_or_default()
+    }
+
+    fn refs(ids: &[&str]) -> Vec<ThreadRef> {
+        ids.iter().map(|id| listed(id, "1")).collect()
+    }
+
     #[gpui_kit::test]
-    fn a_sync_that_began_before_a_view_change_is_not_merged(cx: &mut TestAppContext) {
+    fn a_listed_thread_without_data_is_fetched_and_not_dropped(cx: &mut TestAppContext) {
         with_fax(cx, |fax, cx| {
             let session = Arc::new(Gmail::offline());
             fax.gmail = Some(session.clone());
-            fax.set_listed(vec![listed("a", "1")], vec![fetched("a", "1", true)], cx);
-            // A sync begins. It sees "a" as unchanged, so it fetches nothing.
-            fax.syncing = true;
-            let began = fax.epoch;
-            // The user opens a label and goes back. The label did not load, so the inbox
-            // is still the loaded list, and its threads are gone.
-            fax.set_view(View::Label("L1".into()), cx);
-            fax.set_view(View::Inbox, cx);
-            assert!(fax.threads.is_empty());
-            let answer = (None, Vec::new(), vec![listed("a", "1")], Vec::new());
-            fax.synced(&session, began, "INBOX".into(), Ok(answer), cx);
-            // The answer left out "a", so it is not merged. Another sync loads the inbox.
-            assert!(fax.syncing, "a new sync began");
-            assert_eq!(fax.status, "Syncing…");
+            fax.set_listed(vec![listed("b", "1")], vec![fetched("b", "1", true)], cx);
+            fax.sync(cx);
+            // Gmail lists "a" too. The app has no data for it, so the sync fetches it.
+            fax.take_list(run(fax), &session, Ok(refs(&["a", "b"])), cx);
+            assert_eq!(ids(fax), ["b"]);
+            assert_eq!(fax.missing(), 1);
+            assert_eq!(wanted(fax), [("a".to_string(), false)]);
+            assert!(fax.meta.contains_key("b") && !fax.meta.contains_key("a"));
         });
     }
 
     #[gpui_kit::test]
-    fn a_listed_thread_without_data_is_loaded_and_not_dropped(cx: &mut TestAppContext) {
+    fn a_view_change_keeps_the_stored_threads(cx: &mut TestAppContext) {
         with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            fax.set_listed(
+                refs(&["a", "b", "c"]),
+                vec![
+                    fetched("a", "1", true),
+                    fetched("b", "1", false),
+                    fetched("c", "1", false),
+                ],
+                cx,
+            );
+            let triage = Triage {
+                action: 0.1,
+                category: Category::Update,
+            };
+            fax.cache.insert("a", "a-1", triage);
+            // A label that was never open has no list yet.
+            fax.set_view(View::Label("L1".into()), cx);
+            assert!(fax.threads.is_empty());
+            assert_eq!(fax.run.as_ref().unwrap().source, "L1");
+            // Its list shows the threads that the app has at once, in the order of
+            // Gmail. It fetches only the new thread and the changed one.
+            let list = vec![listed("b", "1"), listed("d", "1"), listed("c", "2")];
+            fax.take_list(run(fax), &session, Ok(list), cx);
+            assert_eq!(ids(fax), ["b", "c"]);
+            assert_eq!(fax.missing(), 1);
+            assert_eq!(
+                wanted(fax),
+                [("d".to_string(), false), ("c".to_string(), false)]
+            );
+            // The inbox, seen before, shows its last list at once.
+            fax.set_view(View::Inbox, cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(!fax.partial("a"), "a keeps its bodies");
+            assert!(
+                fax.triage.contains_key("a"),
+                "the triage comes from the cache"
+            );
+            // The sync of the inbox finds no change, so it fetches nothing and ends.
+            fax.take_list(run(fax), &session, Ok(refs(&["a", "b", "c"])), cx);
+            assert!(fax.run.is_none());
+            assert!(fax.status.starts_with("Synced"), "{}", fax.status);
+            // A sign-out forgets all of it. Without a configuration, it leaves the
+            // keychain and the files of the user alone.
+            fax.config = Err("Demo mode".into());
+            fax.sign_out(cx);
+            assert!(fax.store.is_empty() && fax.lists.is_empty() && fax.listed.is_empty());
+        });
+    }
+
+    /// A sign-out with a configuration. In a test build, the keychain, the contacts file
+    /// and the triage file are out of reach, so the test can only check the state in
+    /// memory.
+    #[gpui_kit::test]
+    fn a_sign_out_forgets_the_session(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            assert!(fax.config.is_ok());
             fax.gmail = Some(Arc::new(Gmail::offline()));
-            fax.set_listed(vec![listed("b", "1")], vec![fetched("b", "1", true)], cx);
-            fax.syncing = false;
-            // Gmail lists "a" too, and the sync did not fetch it.
-            fax.set_listed(vec![listed("a", "1"), listed("b", "1")], Vec::new(), cx);
-            assert!(fax.syncing, "a new sync loads the thread");
-            // The threads and what the app knows of them stay as they were.
-            assert_eq!(fax.threads.len(), 1);
-            assert!(fax.meta.contains_key("b") && !fax.meta.contains_key("a"));
+            fax.cache = crate::store::TriageStore::load();
+            fax.set_listed(refs(&["a"]), vec![fetched("a", "1", true)], cx);
+            fax.set_view(View::Label("L1".into()), cx);
+            fax.sign_out(cx);
+            assert!(fax.gmail.is_none() && fax.run.is_none());
+            assert!(fax.threads.is_empty() && fax.store.is_empty() && fax.lists.is_empty());
+            assert_eq!(fax.loaded, "INBOX");
+            assert_eq!(crate::oauth::stored_refresh_token(), None);
+            assert!(crate::contacts::Contacts::load().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_view_change_during_a_sync_starts_the_new_sync_at_once(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            fax.set_listed(refs(&["a"]), vec![fetched("a", "1", true)], cx);
+            fax.sync(cx);
+            let old = run(fax);
+            fax.set_view(View::Label("L1".into()), cx);
+            let new = run(fax);
+            assert_ne!(old, new);
+            assert_eq!(fax.status, "Syncing…");
+            // The list of the old sync arrives late. It does not change the new view.
+            fax.take_list(old, &session, Ok(refs(&["a", "x"])), cx);
+            assert!(fax.threads.is_empty());
+            assert_eq!(run(fax), new);
+            // Its thread data goes into the store, but never over data that the store has.
+            fax.take_piece(old, &session, 2, vec![fetched("x", "1", false)], Ok(()), cx);
+            fax.take_piece(old, &session, 2, vec![fetched("a", "0", false)], Ok(()), cx);
+            assert!(fax.threads.is_empty());
+            assert!(fax.store.contains_key("x"));
+            assert!(fax.store["a"].meta.bodies, "the newer data stays");
+            // The new list shows "x" from the store and fetches nothing.
+            fax.take_list(new, &session, Ok(refs(&["x"])), cx);
+            assert_eq!(ids(fax), ["x"]);
+            assert!(fax.run.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rows_show_in_pieces_in_the_order_of_gmail(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            let names: Vec<String> = (0..15).map(|n| format!("t{n:02}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            // The inbox has "t05" already.
+            fax.set_listed(refs(&["t05"]), vec![fetched("t05", "1", false)], cx);
+            fax.set_view(View::Label("L1".into()), cx);
+            fax.take_list(run(fax), &session, Ok(refs(&names)), cx);
+            assert_eq!(ids(fax), ["t05"]);
+            assert_eq!(fax.missing(), 14);
+            // The first piece is the top of the list.
+            let piece: Vec<String> = fax.piece().into_iter().map(|(id, _)| id).collect();
+            let top: Vec<&str> = names.iter().copied().filter(|id| *id != "t05").collect();
+            assert_eq!(piece, top[..super::PIECE]);
+            // The threads of a piece arrive in any order. They show in the order of Gmail.
+            let mut arrived: Vec<Fetched> =
+                piece.iter().map(|id| fetched(id, "1", false)).collect();
+            arrived.reverse();
+            fax.take_piece(run(fax), &session, piece.len(), arrived, Ok(()), cx);
+            assert_eq!(ids(fax), names[..13]);
+            assert_eq!(fax.missing(), 2);
+            let rest = fax.piece();
+            assert_eq!(rest.len(), 2);
+            let arrived = rest.iter().map(|(id, _)| fetched(id, "1", false)).collect();
+            fax.take_piece(run(fax), &session, 2, arrived, Ok(()), cx);
+            assert_eq!(ids(fax), names);
+            assert!(fax.run.is_none(), "the sync is done");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_rate_limit_keeps_the_list_and_says_how_long(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            fax.set_view(View::Label("L1".into()), cx);
+            fax.take_list(run(fax), &session, Ok(refs(&["a", "b"])), cx);
+            let limited = anyhow::Error::new(net::Limited(Some(std::time::Duration::from_secs(5))));
+            fax.take_piece(
+                run(fax),
+                &session,
+                2,
+                vec![fetched("a", "1", false)],
+                Err(limited),
+                cx,
+            );
+            assert_eq!(ids(fax), ["a"]);
+            assert_eq!(fax.status, "Gmail limits the requests. Next try in 5 s");
+            assert_eq!(wanted(fax), [("b".to_string(), false)]);
+            assert!(fax.run.is_some(), "the sync goes on after the wait");
         });
     }
 
@@ -3160,5 +3781,29 @@ mod tests {
             assert_eq!(fax.meta["a"].history_id, "2");
             assert!(fax.loading.contains("a"), "a new fetch began");
         });
+    }
+
+    #[gpui_kit::test]
+    fn an_archived_thread_leaves_the_stored_inbox_list(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.threads[0].messages[0].label_ids.push("L1".into());
+                fax.set_view(View::Label("L1".into()), cx);
+                fax.take_list(run(fax), &session, Ok(refs(&["a"])), cx);
+                // Under the label, the archived thread stays in the list.
+                fax.act("a", super::Kind::Archive, window, cx);
+                assert_eq!(ids(fax), ["a"]);
+                // The inbox shows its last list without it.
+                fax.set_view(View::Inbox, cx);
+                assert_eq!(ids(fax), ["b", "c"]);
+                // Archived from the inbox, a thread keeps its new state in the store.
+                fax.act("b", super::Kind::Archive, window, cx);
+                assert!(!fax.store["b"].thread.has_label("INBOX"));
+                assert_eq!(fax.store["b"].meta.history_id, "", "it loads again");
+            })
+        })
+        .unwrap();
     }
 }

@@ -40,23 +40,33 @@ For each inbox thread, Fax sends the newest message to Jev (`POST /v1/systemone`
 - `action` (`noul`): the probability that you must act. At 0.5 or higher, the thread goes to "Action required".
 - `category` (`choice`): Newsletter, Promotion, Receipt, Notification, Social, Calendar or Update.
 
-A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread that needs action gets no `Fax/*` label. Fax caches each answer in `~/Library/Caches/fax/triage.json` and asks Jev again only when a thread gets a new message.
+A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread that needs action gets no `Fax/*` label. Fax keeps each answer in `~/Library/Application Support/fax/triage.json` and asks Jev again only when a thread gets a new message. A start moves the file of older versions from `~/Library/Caches/fax/` to this place once. Sign-out deletes the file, because the answers belong to the account.
 
 ## Gmail labels
 
-The sidebar shows Starred, Sent, Trash and Spam below the inbox group. It lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync.
+The sidebar shows Starred, Sent, Trash and Spam below the inbox group. It lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
 
 ## Sync and Gmail quota
 
 Gmail allows 6,000 quota units per minute for one user. A thread with bodies costs 120 units, a thread with headers only costs 40, and a thread list costs 10.
 
 - **Sync.** A sync lists the 50 threads with their history ids. It loads the headers only of the threads that are new or that changed, so a sync that finds no change costs about 11 units. The first start costs about 2,010.
+- **Views.** Fax keeps the threads that it loaded for the session, up to 500. A view that you opened before shows its last list at once, and its sync then fetches only the new and changed threads. A view change starts its sync at once, also while another sync runs. The rows show in the order of Gmail, in pieces of 12 from the top down. A row whose thread loads shows grey bars.
 - **Open thread.** The header shows at once from the list data. The bodies load when you open the thread (120 units) and stay in memory until the thread changes or leaves the list.
 - **Jev.** For a thread that Jev must triage, Fax loads the newest message only (60 units).
-- **Pace.** Loads that nobody waits for (Jev and contacts) stay under 3,600 units per minute. They wait when the last minute is above that, the calls of the inbox included.
+- **Pace.** Loads that nobody waits for (Jev and contacts) stay under 3,600 units per minute. They wait when the last minute is above that, the calls of the inbox included. They also wait while a view loads. A view waits for the quota when a piece would take the last minute above 5,700 units, and the status line says how long.
 - **Label changes.** After Jev or an action changes the labels of a thread, the next sync loads that thread again.
 - **Actions.** A label change (`threads.modify`) costs 10 units, a star (`messages.modify`) 5, `threads.trash` 20 and `threads.untrash` 10. Undo sends the inverse request at the same cost. A message can arrive before the change, and Fax cannot tell that from the answer of Gmail.
-- **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. When Gmail sends `Retry-After`, a request that you wait for fails at once if the wait is longer than 10 seconds (`Gmail asks to wait 120 s`). Background work waits for up to 5 minutes. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
+- **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. When Gmail sends `Retry-After`, a request that you wait for fails at once if the wait is longer than 10 seconds (`Gmail asks to wait 120 s`). When Gmail limits the requests of a view, the list keeps its rows, the status line says `Gmail limits the requests. Next try in 5 s`, and the sync goes on after the wait. Background work waits for up to 5 minutes. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
+- **Log.** Fax writes one line to stderr at the end of each sync and each thread load, and one line for each rate limit. The lines have counts, label ids and times only:
+
+  ```
+  fax: sync view=INBOX listed=50 fetched=3 requests=4 retries=0 retry_wait=0.0s budget_wait=0.0s total=0.71s outcome=done
+  fax: thread load requests=1 retries=0 retry_wait=0.0s budget_wait=0.0s total=0.38s outcome=done
+  fax: gmail limit: HTTP 429 rateLimitExceeded retry_after=none mode=Shown
+  ```
+
+  `outcome` is `done`, `failed`, `replaced` (a newer sync began) or `signed out`. Start Fax from a terminal to see them.
 - **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
 
 ## Mail rendering

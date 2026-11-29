@@ -1,7 +1,7 @@
 //! Gmail REST API client. All calls block; run them on a background thread.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::net;
+use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -54,6 +54,12 @@ const SEND: u32 = 100;
 /// Background work stays under this many units per minute, the calls of the
 /// inbox and of an open thread included. That leaves 40% for them to burst.
 const BACKGROUND_UNITS: u32 = 3_600;
+/// A view load waits for the quota when it would take the last minute above this.
+/// Gmail allows 6,000. The rest is a margin for the actions of the user, which never
+/// wait, and for a clock of Gmail that counts the minute in a different way.
+const VIEW_UNITS: u32 = 5_700;
+/// How often background work looks again while a view loads.
+const HOLD_POLL: Duration = Duration::from_millis(200);
 const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -390,35 +396,6 @@ pub fn changed<'a>(listed: &'a [ThreadRef], have: &HashMap<String, String>) -> V
         .collect()
 }
 
-/// The listed threads that have no data: the fetch did not bring them, and the app
-/// does not have them. `merge` would drop them, so the caller loads them first.
-pub fn lacking<'a>(
-    listed: &'a [ThreadRef],
-    old: &[Thread],
-    fetched: &[Fetched],
-) -> Vec<&'a ThreadRef> {
-    listed
-        .iter()
-        .filter(|thread| {
-            !old.iter().any(|t| t.id == thread.id)
-                && !fetched.iter().any(|f| f.thread.id == thread.id)
-        })
-        .collect()
-}
-
-/// The threads in the order of `listed`, newest first. A listed thread takes
-/// the fetched data, or else the data of `old`. A thread that has neither is dropped.
-pub fn merge(listed: &[ThreadRef], old: Vec<Thread>, fetched: Vec<Thread>) -> Vec<Thread> {
-    let mut known: HashMap<String, Thread> = old.into_iter().map(|t| (t.id.clone(), t)).collect();
-    known.extend(fetched.into_iter().map(|t| (t.id.clone(), t)));
-    let mut threads: Vec<Thread> = listed
-        .iter()
-        .filter_map(|thread| known.remove(&thread.id))
-        .collect();
-    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last().date));
-    threads
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label {
     pub id: String,
@@ -524,13 +501,33 @@ impl Draft<'_> {
 #[derive(Default)]
 struct Budget {
     spent: VecDeque<(Instant, u32)>,
+    /// View loads that run. Background work waits while there is one.
+    held: usize,
 }
 
 impl Budget {
-    /// Record `units` spent at `now`. A background call waits instead, when it would
-    /// take the last minute above the limit. The result is how long it must wait,
-    /// and nothing is recorded then.
+    /// Record `units` spent at `now`. A background call waits instead, while a view
+    /// loads, or when it would take the last minute above the limit. The result is how
+    /// long it must wait, and nothing is recorded then.
     fn reserve(&mut self, now: Instant, units: u32, background: bool) -> Option<Duration> {
+        self.forget(now);
+        if background && self.held > 0 {
+            return Some(HOLD_POLL);
+        }
+        if background && let Some(wait) = self.wait(now, units, BACKGROUND_UNITS) {
+            return Some(wait);
+        }
+        self.spent.push_back((now, units));
+        None
+    }
+
+    /// How long a view load must wait before it spends `units`. It records nothing.
+    fn room(&mut self, now: Instant, units: u32) -> Option<Duration> {
+        self.forget(now);
+        self.wait(now, units, VIEW_UNITS)
+    }
+
+    fn forget(&mut self, now: Instant) {
         while self
             .spent
             .front()
@@ -538,18 +535,31 @@ impl Budget {
         {
             self.spent.pop_front();
         }
+    }
+
+    /// The wait until `units` more keep the last minute at `limit` or below.
+    fn wait(&self, now: Instant, units: u32, limit: u32) -> Option<Duration> {
         let mut total: u32 = self.spent.iter().map(|(_, units)| units).sum();
-        if background && total > 0 && total + units > BACKGROUND_UNITS {
-            // Wait until enough of the oldest spending has left the window.
-            for (at, old) in &self.spent {
-                total -= old;
-                if total == 0 || total + units <= BACKGROUND_UNITS {
-                    return Some((*at + WINDOW).saturating_duration_since(now));
-                }
+        if total == 0 || total + units <= limit {
+            return None;
+        }
+        // Wait until enough of the oldest spending has left the window.
+        for (at, old) in &self.spent {
+            total -= old;
+            if total == 0 || total + units <= limit {
+                return Some((*at + WINDOW).saturating_duration_since(now));
             }
         }
-        self.spent.push_back((now, units));
         None
+    }
+}
+
+/// Background work waits while this lives. A view load holds it.
+pub struct Hold(Arc<Gmail>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.budget.lock().unwrap().held -= 1;
     }
 }
 
@@ -637,11 +647,12 @@ fn read_sent(
     Ok(Sent { headers, until })
 }
 
-/// What a request costs, and whether it can wait for the quota.
+/// What a request costs, whether it can wait for the quota, and how it waits for Gmail.
 #[derive(Clone, Copy)]
 struct Call {
     units: u32,
     background: bool,
+    wait: net::Wait,
 }
 
 impl Call {
@@ -650,6 +661,7 @@ impl Call {
         Self {
             units,
             background: false,
+            wait: net::Wait::Short,
         }
     }
 
@@ -657,6 +669,15 @@ impl Call {
         Self {
             units,
             background: true,
+            wait: net::Wait::Long,
+        }
+    }
+
+    /// A request of a view load. The view shows a rate limit and tries again itself.
+    fn view(units: u32) -> Self {
+        Self {
+            wait: net::Wait::Shown,
+            ..Self::now(units)
         }
     }
 }
@@ -689,8 +710,9 @@ impl Gmail {
             .access_token()
     }
 
-    /// The token for a request that costs `call`. Waits first when background work is over budget.
-    fn start(&self, call: Call) -> Result<String> {
+    /// The token for a request that costs `call`. Waits first when background work is
+    /// over budget, or while a view loads.
+    fn start(&self, call: Call, tally: &Tally) -> Result<String> {
         let token = self.access_token()?;
         loop {
             let wait =
@@ -699,10 +721,29 @@ impl Gmail {
                     .unwrap()
                     .reserve(Instant::now(), call.units, call.background);
             match wait {
-                Some(wait) => std::thread::sleep(wait),
+                Some(wait) => {
+                    tally.budget(wait);
+                    std::thread::sleep(wait);
+                }
                 None => return Ok(token),
             }
         }
+    }
+
+    /// Background work waits until the result is dropped. A view load holds it.
+    pub fn hold(self: &Arc<Self>) -> Hold {
+        self.budget.lock().unwrap().held += 1;
+        Hold(self.clone())
+    }
+
+    /// How long a view load must wait before it fetches threads that cost `units`.
+    pub fn view_wait(&self, units: u32) -> Option<Duration> {
+        self.budget.lock().unwrap().room(Instant::now(), units)
+    }
+
+    /// The quota units of a `threads.get`.
+    pub fn thread_cost(full: bool) -> u32 {
+        if full { THREAD_FULL } else { THREAD_METADATA }
     }
 
     fn get_with<T: DeserializeOwned>(
@@ -710,14 +751,10 @@ impl Gmail {
         call: Call,
         path: &str,
         query: &[(&str, &str)],
+        tally: &Tally,
     ) -> Result<T> {
-        let token = self.start(call)?;
-        let wait = if call.background {
-            net::Wait::Long
-        } else {
-            net::Wait::Short
-        };
-        let reply = net::call(true, wait, || {
+        let token = self.start(call, tally)?;
+        let reply = net::call(true, call.wait, tally, || {
             let mut request = net::agent()
                 .get(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
@@ -735,13 +772,14 @@ impl Gmail {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T> {
-        self.get_with(Call::now(units), path, query)
+        self.get_with(Call::now(units), path, query, &Tally::default())
     }
 
     /// A post is not repeated after a server error, because Gmail may have done it.
     fn post<T: DeserializeOwned>(&self, units: u32, path: &str, body: Value) -> Result<T> {
-        let token = self.start(Call::now(units))?;
-        let reply = net::call(false, net::Wait::Short, || {
+        let tally = Tally::default();
+        let token = self.start(Call::now(units), &tally)?;
+        let reply = net::call(false, net::Wait::Short, &tally, || {
             let request = net::agent()
                 .post(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
@@ -761,20 +799,25 @@ impl Gmail {
     }
 
     /// The newest threads with this label, newest first. Their data comes from `threads`.
-    pub fn thread_refs(&self, label_id: &str) -> Result<Vec<ThreadRef>> {
-        let list: Value = self.get(THREADS_LIST, "/threads", &list_query(label_id))?;
+    pub fn thread_refs(&self, label_id: &str, tally: &Tally) -> Result<Vec<ThreadRef>> {
+        let call = Call::view(THREADS_LIST);
+        let list: Value = self.get_with(call, "/threads", &list_query(label_id), tally)?;
         Ok(parse_refs(&list))
     }
 
     /// One thread. With `full`, it has the bodies and costs three times as much quota.
-    pub fn thread(&self, id: &str, full: bool) -> Result<Option<Fetched>> {
+    pub fn thread(&self, id: &str, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
+        self.fetch(id, Call::now(Self::thread_cost(full)), full, tally)
+    }
+
+    fn fetch(&self, id: &str, call: Call, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
         let path = format!("/threads/{id}");
         let raw: RawThread = if full {
-            self.get(THREAD_FULL, &path, &[("format", "full")])?
+            self.get_with(call, &path, &[("format", "full")], tally)?
         } else {
             let mut query = vec![("format", "metadata")];
             query.extend(LIST_HEADERS.iter().map(|name| ("metadataHeaders", *name)));
-            self.get(THREAD_METADATA, &path, &query)?
+            self.get_with(call, &path, &query, tally)?
         };
         let history_id = raw.history_id.clone();
         Ok(parse_thread(raw).map(|thread| Fetched {
@@ -784,21 +827,33 @@ impl Gmail {
         }))
     }
 
-    /// Several threads at once. Each one is `(id, full)`.
-    pub fn threads(&self, wanted: &[(&str, bool)]) -> Result<Vec<Fetched>> {
+    /// Several threads of a view load at once. Each one is `(id, full)`. The workers
+    /// stop at the first error, and when `current` is false. The result has the threads
+    /// that arrived, and the first error.
+    pub fn threads(
+        &self,
+        wanted: &[(&str, bool)],
+        current: &(dyn Fn() -> bool + Sync),
+        tally: &Tally,
+    ) -> (Vec<Fetched>, Result<()>) {
         if wanted.is_empty() {
-            return Ok(Vec::new());
+            return (Vec::new(), Ok(()));
         }
         let chunk_size = wanted.len().div_ceil(FETCH_THREADS);
-        let fetched: Result<Vec<Vec<Option<Fetched>>>> = std::thread::scope(|scope| {
+        let results: Vec<(Vec<Fetched>, Result<()>)> = std::thread::scope(|scope| {
             let workers: Vec<_> = wanted
                 .chunks(chunk_size)
                 .map(|chunk| {
                     scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|(id, full)| self.thread(id, *full))
-                            .collect::<Result<Vec<_>>>()
+                        let mut fetched = Vec::new();
+                        for (id, full) in chunk.iter().take_while(|_| current()) {
+                            let call = Call::view(Self::thread_cost(*full));
+                            match self.fetch(id, call, *full, tally) {
+                                Ok(thread) => fetched.extend(thread),
+                                Err(error) => return (fetched, Err(error)),
+                            }
+                        }
+                        (fetched, Ok(()))
                     })
                 })
                 .collect();
@@ -807,7 +862,15 @@ impl Gmail {
                 .map(|worker| worker.join().expect("fetch worker panicked"))
                 .collect()
         });
-        Ok(fetched?.into_iter().flatten().flatten().collect())
+        let mut fetched = Vec::new();
+        let mut result = Ok(());
+        for (threads, outcome) in results {
+            fetched.extend(threads);
+            if result.is_ok() {
+                result = outcome;
+            }
+        }
+        (fetched, result)
     }
 
     /// One message with its body, for Jev. It can wait for the quota.
@@ -816,6 +879,7 @@ impl Gmail {
             Call::later(MESSAGE_FULL),
             &format!("/messages/{id}"),
             &[("format", "full")],
+            &Tally::default(),
         )?;
         Ok(parse_message(raw))
     }
@@ -885,7 +949,12 @@ impl Gmail {
                 let mut params = vec![("labelIds", "SENT"), ("maxResults", size)];
                 params.extend(query.as_deref().map(|q| ("q", q)));
                 params.extend(token.map(|token| ("pageToken", token)));
-                self.get_with(Call::later(MESSAGES_LIST), "/messages", &params)
+                self.get_with(
+                    Call::later(MESSAGES_LIST),
+                    "/messages",
+                    &params,
+                    &Tally::default(),
+                )
             },
             pages,
         )?;
@@ -902,6 +971,7 @@ impl Gmail {
                     ("metadataHeaders", "Cc"),
                     ("metadataHeaders", "Bcc"),
                 ],
+                &Tally::default(),
             )?;
             let sent = raw.internal_date.parse().unwrap_or_default();
             let headers = raw
@@ -1299,37 +1369,6 @@ mod tests {
     }
 
     #[test]
-    fn merges_old_and_new_threads() {
-        let listed = [
-            reference("kept", "1"),
-            reference("edited", "3"),
-            reference("new", "4"),
-            reference("lost", "5"),
-        ];
-        let old = vec![
-            dated("kept", 3_000, "old body"),
-            dated("edited", 1_000, "old body"),
-            dated("archived", 9_000, "old body"),
-        ];
-        let fetched = vec![dated("edited", 5_000, ""), dated("new", 4_000, "")];
-        let merged = merge(&listed, old, fetched);
-        let summary: Vec<(&str, i64, &str)> = merged
-            .iter()
-            .map(|t| (t.id.as_str(), t.last().date, t.last().body.as_str()))
-            .collect();
-        // The fetched data replaces the old data. A thread that Gmail no longer
-        // lists goes, and so does a listed thread that has no data.
-        assert_eq!(
-            summary,
-            [
-                ("edited", 5_000, ""),
-                ("new", 4_000, ""),
-                ("kept", 3_000, "old body")
-            ]
-        );
-    }
-
-    #[test]
     fn background_calls_wait_for_the_quota() {
         let start = Instant::now();
         let second = Duration::from_secs(1);
@@ -1365,6 +1404,39 @@ mod tests {
         // A call that alone is above the limit runs when the window is empty.
         let mut empty = Budget::default();
         assert_eq!(empty.reserve(start, BACKGROUND_UNITS + 1, true), None);
+    }
+
+    #[test]
+    fn background_calls_give_way_to_a_view_load() {
+        let start = Instant::now();
+        let mut budget = Budget {
+            held: 1,
+            ..Budget::default()
+        };
+        // The window is empty, and still the background call waits.
+        assert_eq!(budget.reserve(start, 60, true), Some(HOLD_POLL));
+        assert_eq!(budget.reserve(start, 40, false), None);
+        budget.held = 0;
+        assert_eq!(budget.reserve(start, 60, true), None);
+    }
+
+    #[test]
+    fn a_view_load_waits_when_it_would_go_over_the_limit() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut budget = Budget::default();
+        // The background work spent its share. A cold view of 50 threads still fits.
+        assert_eq!(budget.reserve(start, BACKGROUND_UNITS, true), None);
+        let view = THREADS_LIST + 50 * THREAD_METADATA;
+        assert_eq!(budget.room(start + second, view), None);
+        assert_eq!(budget.reserve(start + second, view, false), None);
+        // A second cold view in the same minute waits until the background spending
+        // leaves the window. Nothing is recorded while it waits.
+        assert_eq!(
+            budget.room(start + 2 * second, 12 * THREAD_METADATA),
+            Some(WINDOW - 2 * second)
+        );
+        assert_eq!(budget.room(start + WINDOW, 12 * THREAD_METADATA), None);
     }
 
     #[test]
@@ -1549,26 +1621,5 @@ mod tests {
         assert!(thread.has_label(TRASH) && thread.has_label(INBOX));
         thread.apply(&Op::Untrash);
         assert!(!thread.has_label(TRASH));
-    }
-
-    #[test]
-    fn lists_the_threads_that_have_no_data() {
-        let listed = [
-            reference("old", "1"),
-            reference("new", "2"),
-            reference("lost", "1"),
-        ];
-        let old = [dated("old", 1_000, "")];
-        let fetched = [Fetched {
-            thread: dated("new", 2_000, ""),
-            history_id: "2".into(),
-            full: false,
-        }];
-        let ids: Vec<&str> = lacking(&listed, &old, &fetched)
-            .into_iter()
-            .map(|t| t.id.as_str())
-            .collect();
-        assert_eq!(ids, ["lost"]);
-        assert!(lacking(&listed[..2], &old, &fetched).is_empty());
     }
 }

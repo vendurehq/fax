@@ -45,10 +45,17 @@ struct Saved {
     entries: Vec<Entry>,
 }
 
-fn path() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_default()
-        .join("fax/contacts.json")
+/// The file of the address book. A test build has none, so that no test can read,
+/// write or delete the file of the user.
+fn path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(
+        dirs::cache_dir()
+            .unwrap_or_default()
+            .join("fax/contacts.json"),
+    )
 }
 
 pub fn now() -> u64 {
@@ -147,7 +154,7 @@ impl Contacts {
     }
 
     pub fn load() -> Option<Contacts> {
-        Self::load_from(&path())
+        Self::load_from(&path()?)
     }
 
     fn load_from(path: &Path) -> Option<Contacts> {
@@ -160,7 +167,9 @@ impl Contacts {
     }
 
     pub fn save(&self) {
-        self.save_to(&path());
+        if let Some(path) = path() {
+            self.save_to(&path);
+        }
     }
 
     fn save_to(&self, path: &Path) {
@@ -178,7 +187,9 @@ impl Contacts {
     }
 
     pub fn delete() {
-        let _ = std::fs::remove_file(path());
+        if let Some(path) = path() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Contacts whose email, email domain or a word of the name starts with `query`.
