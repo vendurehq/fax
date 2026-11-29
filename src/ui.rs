@@ -23,7 +23,7 @@ use crate::mail_html;
 use crate::net::{self, Tally};
 use crate::oauth::{self, Auth};
 use crate::signature::{self, Signature};
-use crate::store::TriageCache;
+use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
 mod actions;
@@ -199,7 +199,7 @@ pub struct Fax {
     /// Threads whose bodies a fetch is loading. Each thread has one fetch at a time.
     loading: HashSet<String>,
     triage: HashMap<String, Triage>,
-    cache: TriageCache,
+    cache: TriageStore,
     /// Threads that wait for Jev.
     queued: HashSet<String>,
     view: View,
@@ -286,7 +286,7 @@ impl Fax {
             loading: HashSet::new(),
             triage: HashMap::new(),
             // `connect` loads it, so that demo mode does not read it.
-            cache: TriageCache::default(),
+            cache: TriageStore::default(),
             queued: HashSet::new(),
             view: View::Inbox,
             selected: None,
@@ -351,7 +351,7 @@ impl Fax {
     fn connect(&mut self, config: Config, refresh_token: String, cx: &mut Context<Self>) {
         let gmail = Arc::new(Gmail::new(Auth::new(config, refresh_token)));
         self.gmail = Some(gmail.clone());
-        self.cache = TriageCache::load();
+        self.cache = TriageStore::load();
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
         }
@@ -459,7 +459,10 @@ impl Fax {
         if self.config.is_ok() {
             oauth::sign_out();
             Contacts::delete();
+            // The triage results belong to the account.
+            self.cache.delete();
         }
+        self.cache = TriageStore::default();
         self.gmail = None;
         self.me.clear();
         self.user_labels.clear();
