@@ -222,6 +222,15 @@ pub const SCENES: &[Scene] = &[
         ],
     },
     Scene {
+        name: "reply-no-signature",
+        steps: &[
+            Open("contract"),
+            Press("r"),
+            Type("Yes, 12 January works for us. I will send the team plan by Wednesday."),
+            Press("cmd-shift-s"),
+        ],
+    },
+    Scene {
         name: "thread-actions",
         steps: &[Open("contract")],
     },
@@ -538,12 +547,13 @@ mod tests {
     use crate::ui::Fax;
     use crate::{compose, theme};
 
-    const IDS: [&str; 5] = [
+    const IDS: [&str; 6] = [
         "compose-send",
         "compose-show-cc",
         "compose-suggestion-list",
         "compose-discard",
         "compose-remove-signature",
+        "reply-remove-signature",
     ];
 
     #[gpui_kit::test]

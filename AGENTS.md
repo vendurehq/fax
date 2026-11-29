@@ -46,7 +46,8 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `compose-markdown` | Markdown typed key by key, with `⌘I`, with `⌘K` and no selection, and with `_italic_` and `__bold__` |
 | `compose-suggestions` | `an` typed in To, with the suggestions open |
 | `compose-discard` | The prompt to discard the message |
-| `reply` | Text in the reply box of an open thread |
+| `reply` | Text in the reply box of an open thread, with the signature below it |
+| `reply-no-signature` | The `reply` scene after `⌘⇧S` removed the signature |
 | `thread-actions` | An open thread, with the action buttons in its header |
 | `row-hover` | The hover actions of one row, with another thread open |
 | `star` | A thread starred with `s`: the star in its row and in the header, and the notice with Undo |
