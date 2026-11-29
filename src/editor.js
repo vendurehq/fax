@@ -376,10 +376,25 @@
       range.setEnd(node, sel.anchorOffset);
       sel.removeAllRanges();
       sel.addRange(range);
-      const html = tag === 'a'
-        ? `<a href="${esc(m[3])}">${esc(m[2])}</a>`
-        : tag.split(' ').reduceRight((inner, t) => `<${t}>${inner}</${t}>`, esc(m[2]));
-      document.execCommand('insertHTML', false, html + '\u200b');
+      if (tag === 'code') {
+        document.execCommand('insertHTML', false, `<code>${esc(m[2])}</code>\u200b`);
+        return true;
+      }
+      // `insertHTML` splits a quote and copies its color into the text, so
+      // the other rules use the format commands.
+      document.execCommand('insertText', false, m[2] + '\u200b');
+      const end = sel.anchorOffset - 1;
+      range.setStart(sel.anchorNode, end - m[2].length);
+      range.setEnd(sel.anchorNode, end);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (tag === 'a') {
+        if (SAFE_HREF.test(href(m[3]))) document.execCommand('createLink', false, href(m[3]));
+      } else {
+        for (const t of tag.split(' ')) document.execCommand(t === 'em' ? 'italic' : 'bold');
+      }
+      sel.collapseToEnd();
+      sel.modify('move', 'forward', 'character');
       return true;
     }
     return false;

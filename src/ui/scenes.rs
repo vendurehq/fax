@@ -370,7 +370,7 @@ pub const CHECKS: &[Scene] = &[
             Type("five"),
             Press("enter"),
             Press("enter"),
-            Type("> quoted"),
+            Type("> quoted **text** here"),
             Press("enter"),
             Press("enter"),
             Type("``` let a = 1;"),
@@ -378,7 +378,7 @@ pub const CHECKS: &[Scene] = &[
                 "# One\n\n## Two\n\n### Three\n\n\
                  A **b** and **c**, *d* and *e*, ***g***, `f_g` and [h](https://example.com/h).\n\n\
                  snake_case_name and a_b stay.\n\n\
-                 - one\n- two\n\n* three\n\n1. four\n2. five\n\n> quoted\n\n\
+                 - one\n- two\n\n* three\n\n1. four\n2. five\n\n> quoted **text** here\n\n\
                  ```\nlet a = 1;\n```",
                 Sig::Default,
             ),
