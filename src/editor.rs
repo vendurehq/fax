@@ -366,11 +366,13 @@ impl Editor {
             Message::Ready => {}
             Message::Changed { empty } => self.empty = empty,
             Message::Height { px: height } => self.height = px(height),
+            // A click in the page. The GPUI inputs lose the focus. A blur
+            // of the page changes nothing: GPUI's blur gives back the keys,
+            // and WebKit also blurs the page of an inactive window.
             Message::Focus { on } => {
-                self.focused = on;
-                // A click in the page. The GPUI inputs lose the focus.
                 if on && !self.focus.is_focused(window) {
                     self.focus.focus(window, cx);
+                    self.take_keys(cx);
                 }
             }
             Message::Key { key } => match key.as_str() {
