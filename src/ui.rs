@@ -3254,6 +3254,26 @@ mod tests {
         });
     }
 
+    /// A sign-out with a configuration. In a test build, the keychain, the contacts file
+    /// and the triage file are out of reach, so the test can only check the state in
+    /// memory.
+    #[gpui_kit::test]
+    fn a_sign_out_forgets_the_session(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            assert!(fax.config.is_ok());
+            fax.gmail = Some(Arc::new(Gmail::offline()));
+            fax.cache = crate::store::TriageStore::load();
+            fax.set_listed(refs(&["a"]), vec![fetched("a", "1", true)], cx);
+            fax.set_view(View::Label("L1".into()), cx);
+            fax.sign_out(cx);
+            assert!(fax.gmail.is_none() && fax.run.is_none());
+            assert!(fax.threads.is_empty() && fax.store.is_empty() && fax.lists.is_empty());
+            assert_eq!(fax.loaded, "INBOX");
+            assert_eq!(crate::oauth::stored_refresh_token(), None);
+            assert!(crate::contacts::Contacts::load().is_none());
+        });
+    }
+
     #[gpui_kit::test]
     fn a_view_change_during_a_sync_starts_the_new_sync_at_once(cx: &mut TestAppContext) {
         with_fax(cx, |fax, cx| {

@@ -46,7 +46,12 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl TriageStore {
+    /// The results of the user. A test build gets a store without a path, so that no
+    /// test can read, move, write or delete the files of the user.
     pub fn load() -> Self {
+        if cfg!(test) {
+            return Self::default();
+        }
         Self::load_from(path(), &old_path())
     }
 
