@@ -35,6 +35,9 @@ const LIST_WIDTH: Pixels = px(400.);
 const HEADER_HEIGHT: Pixels = px(44.);
 /// The border of the reply box and the side padding of its text area.
 const REPLY_INSET: Pixels = px(11.);
+/// The reply box shows the top of the signature, so that the mail keeps
+/// most of the pane.
+const REPLY_SIGNATURE_HEIGHT: Pixels = px(96.);
 /// Jev requests that run at the same time.
 const TRIAGE_WORKERS: usize = 4;
 const INBOX: &str = "INBOX";
@@ -155,6 +158,8 @@ pub struct Fax {
     signature: Option<Signature>,
     /// Set while the snapshot of the signature renders.
     signature_rendering: bool,
+    /// The reply shows the signature. The user can remove it from one reply.
+    reply_signature: bool,
     _signature_task: Task<()>,
     /// The window of the app. The signature renders in it.
     window: AnyWindowHandle,
@@ -229,6 +234,7 @@ impl Fax {
             contacts: Rc::default(),
             signature: None,
             signature_rendering: false,
+            reply_signature: true,
             _signature_task: Task::ready(()),
             window: window.window_handle(),
             web: None,
@@ -803,6 +809,7 @@ impl Fax {
         self.images = false;
         self.reply
             .update(cx, |reply, cx| reply.set_value("", window, cx));
+        self.reply_signature = true;
         if self.web.is_none() {
             self.web = WebView::build(mail_web_view(), window, cx)
                 .ok()
@@ -998,10 +1005,22 @@ impl Fax {
     // ---- sending ----
 
     fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((reply, thread)) = self.take_reply(window, cx) {
+            self.send(reply, thread, cx);
+        }
+    }
+
+    /// Take the reply out of the reply box, as the message to send and the
+    /// thread that it answers. An empty reply gives `None`.
+    fn take_reply(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Outgoing, Thread)> {
         let body = self.reply.read(cx).value().to_string();
         let (Some(thread), false) = (self.selected_thread().cloned(), body.trim().is_empty())
         else {
-            return;
+            return None;
         };
         let last = thread.last();
         let to = if last.from_email == self.me {
@@ -1016,10 +1035,23 @@ impl Fax {
         } else {
             format!("Re: {}", last.subject)
         };
+        // The reply box is plain text. A Markdown hard break keeps each
+        // line break in the HTML part.
+        let signature = self.signature.as_ref().filter(|_| self.reply_signature);
+        let (text, html) = signature::parts(&body.replace('\n', "  \n"), signature);
         self.reply
             .update(cx, |reply, cx| reply.set_value("", window, cx));
+        self.reply_signature = true;
         self.focus.focus(window, cx);
-        self.send(to, subject, body, Some(thread), cx);
+        let reply = Outgoing {
+            to: vec![to],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject,
+            text,
+            html,
+        };
+        Some((reply, thread))
     }
 
     fn open_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1120,14 +1152,7 @@ impl Fax {
         .detach();
     }
 
-    fn send(
-        &mut self,
-        to: String,
-        subject: String,
-        body: String,
-        reply_to: Option<Thread>,
-        cx: &mut Context<Self>,
-    ) {
+    fn send(&mut self, reply: Outgoing, thread: Thread, cx: &mut Context<Self>) {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
@@ -1137,15 +1162,15 @@ impl Fax {
                 .background_executor()
                 .spawn(async move {
                     let draft = Draft {
-                        to: std::slice::from_ref(&to),
-                        cc: &[],
-                        bcc: &[],
-                        subject: &subject,
-                        body: &body,
-                        html: None,
-                        reply_to: reply_to.as_ref().map(|thread| thread.last()),
+                        to: &reply.to,
+                        cc: &reply.cc,
+                        bcc: &reply.bcc,
+                        subject: &reply.subject,
+                        body: &reply.text,
+                        html: Some(&reply.html),
+                        reply_to: Some(thread.last()),
                     };
-                    gmail.send(&draft, reply_to.as_ref().map(|thread| thread.id.as_str()))
+                    gmail.send(&draft, Some(&thread.id))
                 })
                 .await;
             this.update(cx, |this, cx| match result {
@@ -1167,6 +1192,12 @@ impl Fax {
         let modifiers = event.keystroke.modifiers;
         if modifiers.platform && key == "r" {
             return self.sync(cx);
+        }
+        let reply = self.reply.focus_handle(cx).is_focused(window);
+        if modifiers.platform && modifiers.shift && key == "s" && reply {
+            self.reply_signature = false;
+            cx.notify();
+            return cx.stop_propagation();
         }
         if key == "escape" {
             return self.escape(window, cx);
@@ -2034,6 +2065,23 @@ impl Fax {
             return pane.child(empty_state("mail", "No conversation selected", p));
         };
         let last = thread.last();
+        let signature = self
+            .signature
+            .as_ref()
+            .filter(|_| self.reply_signature)
+            .map(|signature| {
+                signature::view(
+                    signature,
+                    "reply-remove-signature",
+                    Some(REPLY_SIGNATURE_HEIGHT),
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.reply_signature = false;
+                        cx.notify();
+                    }),
+                )
+                .px(px(10.))
+            });
 
         pane.child(
             div()
@@ -2148,6 +2196,7 @@ impl Fax {
                                     .appearance(false)
                                     .text_size(theme::TEXT_REGULAR),
                             )
+                            .children(signature)
                             .child(
                                 div()
                                     .flex()
@@ -2240,6 +2289,7 @@ mod tests {
     use crate::jev::{Category, Triage};
     use crate::net;
     use crate::oauth::Auth;
+    use crate::signature::Signature;
     use crate::theme;
 
     fn thread(id: &str) -> Thread {
@@ -2804,6 +2854,109 @@ mod tests {
             assert!(!fax.threads[0].starred() && !fax.threads[0].unread());
             assert!(fax.picker.is_none() && fax.notice.is_none());
         });
+    }
+
+    /// The reply to the open thread, as `send_reply` would send it.
+    fn take_reply(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        fax: &gpui_kit::Entity<Fax>,
+    ) -> Option<(compose::Outgoing, Thread)> {
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.take_reply(window, cx))
+        })
+        .unwrap()
+    }
+
+    fn input(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, text: &str) {
+        cx.update_window(window, |_, window, cx| window.input(text, cx))
+            .unwrap();
+    }
+
+    fn shown(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(SharedString::from(id)).is_some()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_has_the_signature_until_the_user_removes_it(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                fax.signature = Some(Signature::new("<p>Ann Lee</p>".into()));
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        assert!(shown(cx, window, "reply-remove-signature"));
+
+        // An empty reply sends nothing, also with the signature.
+        assert!(take_reply(cx, window, &fax).is_none());
+        input(cx, window, "  ");
+        assert!(take_reply(cx, window, &fax).is_none());
+
+        // The text is Markdown. Each line break stays a line break.
+        press(cx, window, "cmd-a");
+        input(cx, window, "Thanks, **Ann**.");
+        press(cx, window, "shift-enter");
+        input(cx, window, "See you");
+        let (reply, thread) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(
+            reply,
+            compose::Outgoing {
+                to: vec!["ann@example.com".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Re: Subject a".into(),
+                text: "Thanks, Ann.\nSee you\n\n-- \nAnn Lee".into(),
+                html: "<p style=\"margin:0 0 12px\">Thanks, <strong>Ann</strong>.<br>See you</p>\
+                       <br><div><p>Ann Lee</p></div>"
+                    .into(),
+            }
+        );
+        // The send uses the thread id and the last message for In-Reply-To
+        // and References.
+        assert_eq!(thread, cx.read(|cx| fax.read(cx).threads[0].clone()));
+        assert_eq!(cx.read(|cx| fax.read(cx).reply.read(cx).value().len()), 0);
+
+        // The key removes the signature from this reply only.
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        press(cx, window, "cmd-shift-s");
+        assert!(!shown(cx, window, "reply-remove-signature"));
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.text, "Hi");
+        assert_eq!(reply.html, "<p style=\"margin:0 0 12px\">Hi</p>");
+        assert!(shown(cx, window, "reply-remove-signature"));
+
+        // A click removes it too, and the next thread shows it again.
+        cx.update_window(window, |_, window, cx| {
+            window.click(SharedString::from("reply-remove-signature"), cx)
+        })
+        .unwrap();
+        assert!(!shown(cx, window, "reply-remove-signature"));
+        open(cx, window, "b");
+        assert!(shown(cx, window, "reply-remove-signature"));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, thread) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.text, "Hi\n\n-- \nAnn Lee");
+        assert_eq!(thread.id, "b");
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_without_a_signature_has_none(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        assert!(!shown(cx, window, "reply-remove-signature"));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.text, "Hi");
+        assert_eq!(reply.html, "<p style=\"margin:0 0 12px\">Hi</p>");
     }
 
     #[gpui_kit::test]
