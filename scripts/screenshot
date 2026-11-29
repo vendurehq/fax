@@ -6,7 +6,7 @@
 #
 # Each image is <dir>/<scene>-<dark|light>.png. The default <dir> is
 # screenshots/ in the repository. The exit status is 1 when an image
-# is missing.
+# is missing or when the app exits with an error.
 
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -52,11 +52,16 @@ for scene in $scenes; do
         done
         kill "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
-        if [ -s "$file" ]; then
-            echo "$file"
-        else
+        status=$?
+        if [ ! -s "$file" ]; then
             echo "no image for $scene ($mode)" >&2
             failed=1
+        elif [ "$status" -ne 0 ]; then
+            # A check of the scene failed. The app printed why.
+            echo "$file: status $status" >&2
+            failed=1
+        else
+            echo "$file"
         fi
     done
 done

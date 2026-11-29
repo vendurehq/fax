@@ -1,0 +1,31 @@
+#!/bin/sh
+# Run the check scenes of the editor script. See AGENTS.md.
+#
+#   scripts/check-editor [<scene>...]
+#
+# Without a scene, it runs each scene whose name starts with `check-`.
+# A check scene exits with status 1 when a check fails. This script
+# then exits with status 1. It must run outside the agent sandbox.
+
+set -u
+root=$(cd "$(dirname "$0")/.." && pwd)
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --offline --quiet --manifest-path "$root/Cargo.toml" || exit 1
+bin="$root/target/debug/fax-mail"
+scenes="$*"
+[ -z "$scenes" ] && scenes=$("$bin" --scenes | grep '^check-')
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+
+failed=0
+for scene in $scenes; do
+    # The scene has a watchdog, so it always exits.
+    if "$bin" --demo "$scene" --screenshot "$out/$scene.png" 2>"$out/log"; then
+        echo "ok   $scene"
+    else
+        echo "FAIL $scene"
+        grep -v 'body ready' "$out/log" >&2
+        failed=1
+    fi
+done
+exit $failed
