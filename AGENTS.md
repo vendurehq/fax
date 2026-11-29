@@ -71,7 +71,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)` and `View(label id)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)` and `View(label id)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
