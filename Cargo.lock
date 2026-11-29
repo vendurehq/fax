@@ -1981,11 +1981,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
- "block2 0.6.2",
  "chrono",
  "dirs 7.0.0",
  "gpui-kit",
- "gpui-kit-markdown-editor",
  "gpui-webview",
  "html2text",
  "keyring",
@@ -3147,17 +3145,6 @@ dependencies = [
  "rust-embed",
  "wasm-bindgen",
  "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "gpui-kit-markdown-editor"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "274c50fbbdb3bcb86f6f84d9add24bb94b29309cf15e2f1ec6de8b37916dedf1"
-dependencies = [
- "gpui-kit",
- "markdown",
- "unicode-segmentation",
 ]
 
 [[package]]

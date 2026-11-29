@@ -1,0 +1,671 @@
+// The editor of the composer body and of the reply box. The app injects
+// this file as a user script. The page has no script of its own: its
+// Content-Security-Policy blocks all page script, also script in a
+// signature or in pasted content.
+//
+// Messages to the app go through `window.ipc.postMessage` as JSON. See
+// `Message` in `editor.rs`. The app calls the functions on `window.fax`.
+(() => {
+  'use strict';
+  const post = (message) => window.ipc.postMessage(JSON.stringify(message));
+  let doc = null;
+  // The range of the selection when the user pressed cmd-k.
+  let saved = null;
+  // The HTML of the signature as the app gave it, after the clean step.
+  // When the signature has this HTML at send, the app sends its own copy.
+  let original = null;
+  // The document got a signature, or the user removed it. A signature
+  // that arrives after that does not go in.
+  let settled = false;
+  let lastEmpty = null;
+  let lastHeight = 0;
+
+  const signature = () => doc.querySelector('[data-fax-signature]');
+  const bodyNodes = () => [...doc.childNodes].filter((n) => n !== signature());
+  const esc = (s) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  // ---- clean ----
+
+  // Elements that go away with their content.
+  const DROP = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'FRAME', 'FRAMESET', 'OBJECT', 'EMBED',
+    'APPLET', 'FORM', 'INPUT', 'BUTTON', 'TEXTAREA', 'SELECT', 'LINK', 'META', 'BASE', 'TITLE',
+    'HEAD', 'TEMPLATE', 'NOSCRIPT', 'SVG', 'MATH', 'AUDIO', 'VIDEO', 'SOURCE', 'TRACK', 'PORTAL',
+    'DIALOG']);
+  const SAFE_HREF = /^(https?:|mailto:|tel:|#)/i;
+  const SAFE_SRC = /^(https:|data:image\/)/i;
+
+  // Remove script, event attributes and unsafe URLs. Keep `style`, because
+  // a signature needs it. The CSP blocks script also if this step fails.
+  function clean(root) {
+    for (const el of [...root.querySelectorAll('*')]) {
+      if (DROP.has(el.tagName.toUpperCase())) {
+        el.remove();
+        continue;
+      }
+      for (const attr of [...el.attributes]) {
+        const name = attr.name.toLowerCase();
+        const value = attr.value.trim();
+        const bad =
+          name.startsWith('on') ||
+          ['srcdoc', 'formaction', 'contenteditable', 'id', 'class', 'srcset', 'ping',
+            'data-fax-signature', 'http-equiv'].includes(name) ||
+          ((name === 'href' || name === 'xlink:href') && !SAFE_HREF.test(value)) ||
+          (name === 'src' && !SAFE_SRC.test(value)) ||
+          (name === 'background' && !SAFE_SRC.test(value)) ||
+          (name === 'style' && /url\s*\(|expression\s*\(/i.test(value));
+        if (bad) el.removeAttribute(attr.name);
+      }
+    }
+    return root;
+  }
+
+  // A parsed document runs no script and loads nothing.
+  const parse = (html) => new DOMParser().parseFromString(html, 'text/html').body;
+
+  // ---- serializer ----
+  // Two forms of HTML: `mail` gives the HTML part with the inline styles of
+  // `markdown.rs`. The other form gives plain tags for the editor.
+
+  const BLOCK = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI',
+    'BLOCKQUOTE', 'PRE', 'HR', 'TABLE', 'TBODY', 'THEAD', 'TR', 'TD', 'TH', 'SECTION',
+    'ARTICLE', 'HEADER', 'FOOTER', 'ADDRESS', 'CENTER']);
+  const CODE_FONT = 'font-family:Menlo,Consolas,monospace;font-size:90%';
+  const STYLE = {
+    p: 'margin:0 0 12px',
+    h1: 'margin:16px 0 8px;font-size:22px',
+    h2: 'margin:16px 0 8px;font-size:18px',
+    h3: 'margin:16px 0 8px;font-size:16px',
+    list: 'margin:0 0 12px;padding-left:24px',
+    quote: 'margin:0 0 12px;padding-left:12px;border-left:3px solid #d0d0d0;color:#555555',
+    pre: 'margin:0 0 12px;padding:8px 12px;background:#f4f4f5;border-radius:4px;white-space:pre-wrap',
+    code: CODE_FONT + ';background:#f4f4f5;padding:1px 4px;border-radius:3px',
+  };
+
+  // As `href` in `markdown.rs`.
+  function href(url) {
+    const scheme = /^[A-Za-z0-9+.-]+:/.test(url);
+    if (scheme || !url || url.startsWith('#') || url.startsWith('/')) return url;
+    return url.includes('@') ? 'mailto:' + url : 'https://' + url;
+  }
+
+  // The zero-width space after a new inline mark, and no-break spaces.
+  const text = (s) => s.replace(/\u200b/g, '').replace(/\u00a0/g, ' ');
+  const isBlock = (n) => n.nodeType === 1 && BLOCK.has(n.tagName);
+  const blank = (n) => !text(n.textContent).trim() && !(n.querySelector && n.querySelector('img'));
+
+  function inline(nodes, mail) {
+    let out = '';
+    for (const n of nodes) {
+      if (n.nodeType === 3) {
+        out += esc(text(n.data));
+        continue;
+      }
+      if (n.nodeType !== 1) continue;
+      const inner = () => inline(n.childNodes, mail);
+      switch (n.tagName) {
+        case 'STRONG': case 'B': out += `<strong>${inner()}</strong>`; break;
+        case 'EM': case 'I': out += `<em>${inner()}</em>`; break;
+        case 'DEL': case 'S': case 'STRIKE': out += `<del>${inner()}</del>`; break;
+        case 'CODE':
+          out += mail ? `<code style="${STYLE.code}">${esc(text(n.textContent))}</code>`
+            : `<code>${esc(text(n.textContent))}</code>`;
+          break;
+        case 'A': {
+          const url = n.getAttribute('href') || '';
+          // The editor form keeps the URL as typed. The text part needs it.
+          out += url && SAFE_HREF.test(href(url))
+            ? `<a href="${esc(mail ? href(url) : url)}">${inner()}</a>` : inner();
+          break;
+        }
+        case 'BR': out += '<br>'; break;
+        case 'IMG': {
+          const src = n.getAttribute('src') || '';
+          if (SAFE_SRC.test(src)) {
+            out += `<img src="${esc(src)}" alt="${esc(n.getAttribute('alt') || '')}"` +
+              (mail ? ' style="max-width:100%">' : '>');
+          }
+          break;
+        }
+        // WebKit wraps styled text in spans and fonts. Keep the text.
+        default:
+          if (isBlock(n)) out += inline(n.childNodes, mail) + ' ';
+          else out += inner();
+      }
+    }
+    return out;
+  }
+
+  // A trailing `<br>` in a block is a WebKit placeholder.
+  const trim = (html) => html.replace(/(<br>)+$/, '');
+
+  function blocks(nodes, mail, tight) {
+    let out = '';
+    let run = [];
+    const flush = () => {
+      if (run.length && run.some((n) => !blank(n))) {
+        const html = trim(inline(run, mail));
+        if (tight) out += html;
+        else out += mail ? `<p style="${STYLE.p}">${html}</p>` : `<p>${html}</p>`;
+      }
+      run = [];
+    };
+    for (const n of nodes) {
+      if (!isBlock(n)) {
+        run.push(n);
+        continue;
+      }
+      flush();
+      out += block(n, mail, tight);
+    }
+    flush();
+    return out;
+  }
+
+  function block(n, mail, tight) {
+    const tag = n.tagName;
+    switch (tag) {
+      case 'H1': case 'H2': case 'H3': case 'H4': case 'H5': case 'H6': {
+        if (blank(n)) return '';
+        const level = Math.min(3, Number(tag[1]));
+        const style = mail ? ` style="${STYLE['h' + level]}"` : '';
+        return `<h${level}${style}>${trim(inline(n.childNodes, mail))}</h${level}>`;
+      }
+      case 'UL': case 'OL': {
+        const items = [...n.children].filter((c) => c.tagName === 'LI' && !blank(c));
+        if (!items.length) return '';
+        const start = tag === 'OL' && n.getAttribute('start') && n.getAttribute('start') !== '1'
+          ? ` start="${esc(n.getAttribute('start'))}"` : '';
+        const style = mail ? ` style="${STYLE.list}"` : '';
+        const lis = items.map((li) => `<li>${blocks(li.childNodes, mail, true)}</li>`).join('');
+        return `<${tag.toLowerCase()}${start}${style}>${lis}</${tag.toLowerCase()}>`;
+      }
+      case 'BLOCKQUOTE': {
+        const inner = blocks(n.childNodes, mail, false);
+        if (!inner) return '';
+        return mail ? `<blockquote style="${STYLE.quote}">${inner}</blockquote>`
+          : `<blockquote>${inner}</blockquote>`;
+      }
+      case 'PRE': {
+        const code = esc(text(n.textContent).replace(/\n$/, ''));
+        if (!code.trim()) return '';
+        return mail ? `<pre style="${STYLE.pre}"><code style="${CODE_FONT}">${code}</code></pre>`
+          : `<pre><code>${code}</code></pre>`;
+      }
+      case 'HR':
+        return mail ? '<hr style="border:none;border-top:1px solid #dddddd;margin:16px 0">' : '<hr>';
+      default:
+        // P, DIV and the other containers. A container with blocks in it
+        // gives its blocks.
+        if ([...n.childNodes].some(isBlock)) return blocks(n.childNodes, mail, tight);
+        if (blank(n)) return '';
+        {
+          const html = trim(inline(n.childNodes, mail));
+          if (tight) return html;
+          return mail ? `<p style="${STYLE.p}">${html}</p>` : `<p>${html}</p>`;
+        }
+    }
+  }
+
+  // ---- plain text, as `markdown::to_text` ----
+
+  function inlineText(nodes) {
+    let out = '';
+    for (const n of nodes) {
+      if (n.nodeType === 3) out += text(n.data);
+      else if (n.nodeType !== 1) continue;
+      else if (n.tagName === 'BR') out += '\n';
+      else if (n.tagName === 'IMG') out += n.getAttribute('alt') || '';
+      else if (n.tagName === 'A') {
+        const label = inlineText(n.childNodes);
+        const url = href(n.getAttribute('href') || '');
+        const bare = url.replace(/^mailto:/, '');
+        out += label === bare || label === n.getAttribute('href') || !url ? label : `${label} (${url})`;
+      } else out += inlineText(n.childNodes);
+    }
+    return out;
+  }
+
+  // The text of the blocks of the editor form. It reads that HTML again,
+  // so that the two parts always have the same content.
+  function textBlocks(nodes) {
+    const out = [];
+    for (const n of nodes) {
+      if (n.nodeType !== 1) {
+        if (text(n.textContent || '').trim()) out.push(text(n.textContent));
+        continue;
+      }
+      switch (n.tagName) {
+        case 'BLOCKQUOTE':
+          out.push(textBlocks(n.childNodes).join('\n\n').split('\n')
+            .map((l) => (l ? '> ' + l : '>')).join('\n'));
+          break;
+        case 'UL': case 'OL': {
+          const start = Number(n.getAttribute('start') || 1);
+          out.push([...n.children].map((li, i) => {
+            const marker = n.tagName === 'OL' ? `${start + i}. ` : '- ';
+            const parts = [];
+            let run = [];
+            for (const c of li.childNodes) {
+              if (c.nodeType === 1 && (c.tagName === 'UL' || c.tagName === 'OL' || c.tagName === 'P')) {
+                if (run.length) parts.push(inlineText(run));
+                run = [];
+                parts.push(...textBlocks([c]));
+              } else run.push(c);
+            }
+            if (run.length) parts.push(inlineText(run));
+            const indent = ' '.repeat(marker.length);
+            const lines = parts.join('\n').split('\n');
+            return marker + lines[0] + lines.slice(1).map((l) => '\n' + (l ? indent + l : '')).join('');
+          }).join('\n'));
+          break;
+        }
+        case 'PRE': out.push(text(n.textContent)); break;
+        case 'HR': out.push('---'); break;
+        default: out.push(inlineText(n.childNodes));
+      }
+    }
+    return out;
+  }
+
+  // The parts of the message. `signature` is null without a signature,
+  // 'original' when it is as the app gave it, or the edited HTML.
+  function output() {
+    const holder = document.createElement('div');
+    bodyNodes().forEach((n) => holder.appendChild(n.cloneNode(true)));
+    const html = blocks(holder.childNodes, true, false);
+    const parsed = parse(blocks(holder.childNodes, false, false));
+    const sig = signature();
+    let state = null;
+    if (sig && !blank(sig)) {
+      state = sig.innerHTML === original ? 'original' : { edited: sig.innerHTML };
+    }
+    return {
+      t: 'output',
+      html,
+      text: textBlocks(parsed.childNodes).join('\n\n'),
+      empty: !html,
+      signature: state,
+    };
+  }
+
+  // ---- state ----
+
+  // The height of the content, without the free space below it.
+  function height() {
+    const range = document.createRange();
+    range.selectNodeContents(doc);
+    const pad = parseFloat(getComputedStyle(doc).paddingBottom) || 0;
+    return Math.ceil(range.getBoundingClientRect().bottom + scrollY + pad);
+  }
+
+  function changed() {
+    const empty = bodyNodes().every(blank);
+    doc.classList.toggle('empty', empty);
+    if (empty !== lastEmpty) {
+      lastEmpty = empty;
+      post({ t: 'changed', empty });
+    }
+    const h = height();
+    if (h !== lastHeight) {
+      lastHeight = h;
+      post({ t: 'height', px: h });
+    }
+  }
+
+  // The body starts with a paragraph above the signature, so that the
+  // caret has a place for the text.
+  function ensureParagraph() {
+    const first = doc.firstChild;
+    if (!first || first === signature()) {
+      const p = document.createElement('p');
+      p.appendChild(document.createElement('br'));
+      doc.insertBefore(p, first);
+    }
+  }
+
+  function caretTo(node, offset) {
+    const range = document.createRange();
+    range.setStart(node, offset);
+    range.collapse(true);
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function addSignature(html) {
+    const sig = document.createElement('div');
+    sig.setAttribute('data-fax-signature', '');
+    const parsed = clean(parse(html));
+    while (parsed.firstChild) sig.appendChild(parsed.firstChild);
+    doc.appendChild(sig);
+    original = sig.innerHTML;
+  }
+
+  // ---- Markdown input rules ----
+
+  // Inline rules on the text before the caret, in one text node. Each rule
+  // replaces the match in one edit, so one undo gives back the typed text.
+  // The zero-width space after the new element keeps the next typed text
+  // outside of it. The serializer removes it.
+  const INLINE = [
+    [/(^|[^*])\*\*\*([^*\s](?:[^*]*[^*\s])?)\*\*\*$/, 'em strong'],
+    [/(^|[^*])\*\*([^*\s](?:[^*]*[^*\s])?)\*\*$/, 'strong'],
+    [/(^|[^_\p{L}\p{N}])__([^_\s](?:[^_]*[^_\s])?)__$/u, 'strong'],
+    [/(^|[^*])\*([^*\s](?:[^*]*[^*\s])?)\*$/, 'em'],
+    [/(^|[^_\p{L}\p{N}])_([^_\s](?:[^_]*[^_\s])?)_$/u, 'em'],
+    [/(^|[^`])`([^`]+)`$/, 'code'],
+    [/(^|[^!])\[([^\]]+)\]\(([^)\s]+)\)$/, 'a'],
+  ];
+
+  function inlineRule() {
+    const sel = getSelection();
+    if (!sel.isCollapsed || sel.anchorNode.nodeType !== 3) return false;
+    const node = sel.anchorNode;
+    if (node.parentElement.closest('code, pre')) return false;
+    const before = node.data.slice(0, sel.anchorOffset);
+    const after = node.data.slice(sel.anchorOffset);
+    for (const [re, tag] of INLINE) {
+      const m = before.match(re);
+      if (!m) continue;
+      // A run of `_` in a word does not close, as in CommonMark.
+      if (tag !== 'a' && /^[_\p{L}\p{N}]/u.test(after) && m[0].endsWith('_')) continue;
+      const start = m.index + m[1].length;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, sel.anchorOffset);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const html = tag === 'a'
+        ? `<a href="${esc(m[3])}">${esc(m[2])}</a>`
+        : tag.split(' ').reduceRight((inner, t) => `<${t}>${inner}</${t}>`, esc(m[2]));
+      document.execCommand('insertHTML', false, html + '\u200b');
+      return true;
+    }
+    return false;
+  }
+
+  // Block rules: a marker and a space at the start of a paragraph. A tag
+  // name changes the paragraph with `formatBlock`. A list or a quote
+  // replaces the paragraph with `insertHTML`: `insertUnorderedList` puts the
+  // list inside the `<p>`, and the next paragraph then is inside it too.
+  const BLOCKS = [
+    ['#', 'h1'], ['##', 'h2'], ['###', 'h3'], ['```', 'pre'],
+    ['-', ['<ul><li data-fax-caret>', '</li></ul>']],
+    ['*', ['<ul><li data-fax-caret>', '</li></ul>']],
+    ['1.', ['<ol><li data-fax-caret>', '</li></ol>']],
+    ['>', ['<blockquote><p data-fax-caret>', '</p></blockquote>']],
+  ];
+
+  function blockRule() {
+    const sel = getSelection();
+    if (!sel.isCollapsed || sel.anchorNode.nodeType !== 3) return false;
+    const node = sel.anchorNode;
+    const blockEl = node.parentElement.closest('p, div:not(#doc)');
+    if (!blockEl || blockEl.parentElement !== doc || blockEl.firstChild !== node) return false;
+    const before = text(node.data.slice(0, sel.anchorOffset));
+    const rule = BLOCKS.find(([marker]) => before === marker + ' ');
+    if (!rule) return false;
+    const range = document.createRange();
+    if (typeof rule[1] === 'string') {
+      range.setStart(node, 0);
+      range.setEnd(node, sel.anchorOffset);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('delete');
+      document.execCommand('formatBlock', false, rule[1]);
+      return true;
+    }
+    // The text after the marker goes into the new block.
+    const rest = blockEl.cloneNode(true);
+    rest.firstChild.data = rest.firstChild.data.slice(sel.anchorOffset);
+    const inner = blocks([rest], false, true) || '<br>';
+    range.selectNodeContents(blockEl);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand('insertHTML', false, rule[1][0] + inner + rule[1][1]);
+    const target = doc.querySelector('[data-fax-caret]');
+    if (target) {
+      target.removeAttribute('data-fax-caret');
+      caretTo(target, 0);
+    }
+    return true;
+  }
+
+  // Enter in an empty list item or quote paragraph ends the list or the
+  // quote, with a new paragraph below it. WebKit only splits the block.
+  function exitBlock(e) {
+    const sel = getSelection();
+    if (!sel.isCollapsed) return;
+    const el = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+    const item = el.closest('li, blockquote > p');
+    if (!item || !blank(item)) return;
+    const outer = item.tagName === 'LI' ? item.closest('ul, ol') : item.parentElement;
+    if (outer.parentElement !== doc) return;
+    e.preventDefault();
+    item.remove();
+    const p = document.createElement('p');
+    p.appendChild(document.createElement('br'));
+    outer.after(p);
+    if (!outer.children.length) outer.remove();
+    caretTo(p, 0);
+    changed();
+  }
+
+  // ---- links ----
+
+  function linkAt(range) {
+    const node = range.startContainer;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    return el && el.closest('a');
+  }
+
+  function setLink(url) {
+    if (!saved) return;
+    doc.focus();
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(saved);
+    const link = linkAt(saved);
+    url = url.trim();
+    if (link && saved.collapsed) {
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    if (!url) {
+      document.execCommand('unlink');
+    } else if (!SAFE_HREF.test(href(url))) {
+      // Not a link that a mail can have, such as `javascript:`.
+    } else if (sel.isCollapsed) {
+      // No selection and no link: the URL is the text of the link.
+      document.execCommand('insertHTML', false, `<a href="${esc(url)}">${esc(url)}</a>\u200b`);
+    } else {
+      document.execCommand('createLink', false, url);
+    }
+    saved = null;
+    changed();
+  }
+
+  // ---- keys ----
+
+  // The app takes cmd-enter and cmd-shift-s before the page. The app has no
+  // Edit menu, so WebKit gets no copy:, paste: or undo: from a menu. The
+  // script does these commands itself.
+  function onKey(e) {
+    const cmd = e.metaKey;
+    const key = e.key.toLowerCase();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      post({ t: 'key', key: 'escape' });
+      return;
+    }
+    if (cmd && key === 'k') {
+      e.preventDefault();
+      const sel = getSelection();
+      saved = sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+      const link = saved && linkAt(saved);
+      post({ t: 'link', url: link ? link.getAttribute('href') : null });
+      return;
+    }
+    const commands = { b: 'bold', i: 'italic', a: 'selectAll', c: 'copy', x: 'cut' };
+    if (cmd && !e.shiftKey && commands[key]) {
+      e.preventDefault();
+      document.execCommand(commands[key]);
+      return;
+    }
+    if (cmd && key === 'z') {
+      e.preventDefault();
+      document.execCommand(e.shiftKey ? 'redo' : 'undo');
+      return;
+    }
+    if (cmd && key === 'v') {
+      e.preventDefault();
+      post({ t: 'key', key: 'paste' });
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !cmd) return exitBlock(e);
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const sel = getSelection();
+      const el = sel.rangeCount &&
+        (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
+      if (el && el.closest('li')) document.execCommand(e.shiftKey ? 'outdent' : 'indent');
+      else post({ t: 'tab', delta: e.shiftKey ? -1 : 1 });
+    }
+  }
+
+  function onInput(e) {
+    if (e.inputType === 'insertText') {
+      if (e.data === ' ') blockRule() || inlineRule();
+      else inlineRule();
+    }
+    ensureParagraph();
+    changed();
+  }
+
+  // Pasted HTML keeps its structure and loses its styles. Plain text keeps
+  // its line breaks.
+  function paste(html, plain) {
+    if (html) {
+      const clean_ = blocks(clean(parse(html)).childNodes, false, false);
+      if (clean_) document.execCommand('insertHTML', false, clean_);
+    } else if (plain) {
+      document.execCommand('insertText', false, plain);
+    }
+    ensureParagraph();
+    changed();
+  }
+
+  // A paste or a drop that WebKit starts itself, such as from the context
+  // menu, goes through the same clean step.
+  function onTransfer(data, e) {
+    e.preventDefault();
+    if (data) paste(data.getData('text/html'), data.getData('text/plain'));
+  }
+
+  // ---- start ----
+
+  document.addEventListener('DOMContentLoaded', () => {
+    doc = document.getElementById('doc');
+    document.execCommand('defaultParagraphSeparator', false, 'p');
+    ensureParagraph();
+    doc.addEventListener('keydown', onKey);
+    doc.addEventListener('input', onInput);
+    doc.addEventListener('paste', (e) => onTransfer(e.clipboardData, e));
+    doc.addEventListener('drop', (e) => onTransfer(e.dataTransfer, e));
+    doc.addEventListener('focus', () => post({ t: 'focus', on: true }));
+    doc.addEventListener('blur', () => post({ t: 'focus', on: false }));
+    new ResizeObserver(changed).observe(doc);
+    changed();
+    post({ t: 'ready' });
+  });
+
+  const style = document.createElement('style');
+  window.fax = {
+    // The colors and sizes of the app: custom properties on `:root`.
+    style(css, dark) {
+      style.textContent = css;
+      if (!style.isConnected) document.head.appendChild(style);
+      document.documentElement.classList.toggle('dark', dark);
+      changed();
+    },
+    // A signature that arrives after the editor opened. It goes at the end
+    // of the document, but not after the user removed it.
+    setSignature(html) {
+      if (settled) return;
+      settled = true;
+      addSignature(html);
+      changed();
+    },
+    removeSignature() {
+      settled = true;
+      const sig = signature();
+      if (sig) sig.remove();
+      ensureParagraph();
+      changed();
+    },
+    // An empty document, with the signature if `html` is not null.
+    reset(html) {
+      doc.replaceChildren();
+      settled = false;
+      original = null;
+      saved = null;
+      if (html !== null) this.setSignature(html);
+      ensureParagraph();
+      changed();
+    },
+    focus() {
+      doc.focus();
+      const sel = getSelection();
+      if (!sel.rangeCount || !doc.contains(sel.anchorNode)) caretTo(bodyNodes()[0], 0);
+    },
+    setLink,
+    paste,
+    output,
+    send() { post(output()); },
+    // The scenes use the functions below.
+    setBody(html) {
+      bodyNodes().forEach((n) => n.remove());
+      const parsed = parse(blocks(clean(parse(html)).childNodes, false, false));
+      const sig = signature();
+      [...parsed.childNodes].forEach((n) => doc.insertBefore(n, sig));
+      ensureParagraph();
+      changed();
+    },
+    typeText(s) {
+      for (const ch of s) document.execCommand('insertText', false, ch);
+    },
+    // A key as GPUI names it, such as `cmd-shift-z` or `enter`. The page
+    // handles it as a real key, and does the default action of the keys
+    // that the scenes use.
+    key(mods, key) {
+      const names = { enter: 'Enter', escape: 'Escape', tab: 'Tab', backspace: 'Backspace',
+        left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown' };
+      const e = new KeyboardEvent('keydown', {
+        key: names[key] || key, metaKey: mods.includes('cmd'), shiftKey: mods.includes('shift'),
+        altKey: mods.includes('alt'), cancelable: true,
+      });
+      onKey(e);
+      if (e.defaultPrevented) return;
+      const sel = getSelection();
+      const extend = e.shiftKey ? 'extend' : 'move';
+      const unit = e.metaKey ? 'lineboundary' : e.altKey ? 'word' : 'character';
+      switch (key) {
+        case 'enter':
+          document.execCommand(e.shiftKey ? 'insertLineBreak' : 'insertParagraph');
+          break;
+        case 'backspace': document.execCommand('delete'); break;
+        case 'left': sel.modify(extend, 'backward', unit); break;
+        case 'right': sel.modify(extend, 'forward', unit); break;
+        case 'up': sel.modify(extend, 'backward', e.metaKey ? 'documentboundary' : 'line'); break;
+        case 'down': sel.modify(extend, 'forward', e.metaKey ? 'documentboundary' : 'line'); break;
+      }
+    },
+    scroll(fraction) {
+      const max = document.scrollingElement.scrollHeight - innerHeight;
+      document.scrollingElement.scrollTop = max * fraction;
+    },
+  };
+})();

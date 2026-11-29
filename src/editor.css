@@ -1,0 +1,37 @@
+/* The page of the editor. `editor.rs` sets the custom properties from the
+   Linear tokens in `theme.rs`. The spacing of the blocks is the spacing
+   of the HTML part that `markdown.rs` and the serializer write. */
+html, body { margin: 0; background: var(--bg); }
+::-webkit-scrollbar { width: 10px; background: transparent; }
+::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
+  background: var(--scrollbar) padding-box; }
+::selection { background: var(--selection); }
+#doc { min-height: 100vh; box-sizing: border-box; padding: var(--padding); outline: none;
+  color: var(--text); font: var(--size)/var(--line) Inter, -apple-system, sans-serif;
+  overflow-wrap: anywhere; caret-color: var(--text); }
+#doc p, #doc ul, #doc ol, #doc blockquote, #doc pre { margin: 0 0 12px; }
+#doc h1, #doc h2, #doc h3 { margin: 16px 0 8px; font-weight: 600; }
+#doc h1 { font-size: 22px; line-height: 30px; }
+#doc h2 { font-size: 18px; line-height: 26px; }
+#doc h3 { font-size: 16px; line-height: 24px; }
+#doc > :first-child { margin-top: 0; }
+#doc ul, #doc ol { padding-left: 24px; }
+#doc blockquote { padding-left: 12px; border-left: 3px solid var(--border);
+  color: var(--secondary); }
+#doc code, #doc pre { font-family: Menlo, monospace; font-size: 90%; background: var(--code);
+  border-radius: 4px; }
+#doc code { padding: 1px 4px; }
+#doc pre { padding: 8px 12px; white-space: pre-wrap; }
+#doc pre code { padding: 0; background: none; }
+#doc hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+#doc a { color: var(--link); }
+#doc.empty > p:first-child::before { content: var(--placeholder); position: absolute;
+  color: var(--tertiary); pointer-events: none; }
+/* The gap of the `<br>` that the sent mail has before the signature. A
+   signature expects the font of a mail client. */
+[data-fax-signature] { margin-top: 24px; width: fit-content; max-width: 100%;
+  box-sizing: border-box; font: 13px/1.4 -apple-system, Helvetica, sans-serif; }
+/* Most signatures expect a white page. On a dark page, the signature has a
+   white card, as in the mail view. */
+.dark [data-fax-signature] { background: #fff; color: #000; color-scheme: light;
+  padding: 12px 16px; border-radius: 8px; caret-color: #000; }

@@ -1,7 +1,6 @@
 //! The dialog for a new message. It takes its contacts and the signature as
 //! plain inputs and reports the finished message as a `ComposerEvent`.
 
-use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{
@@ -9,12 +8,9 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use markdown_editor::{
-    BlockEditor, BlockEditorEvent, BlockEditorState, BlockKind, BlockPosition, BlockSelection,
-    EditOrigin, EditorCommand, MarkChange, MarkKind, MarkState, SubmitPolicy,
-};
 
-use crate::signature::{self, Signature};
+use crate::editor::{self, Editor, EditorEvent, Parts};
+use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
 const SUGGESTIONS: usize = 6;
@@ -51,12 +47,6 @@ pub enum ComposerEvent {
 
 /// Contacts that match the typed text, best match first.
 pub type Suggest = Rc<dyn Fn(&str) -> Vec<Recipient>>;
-
-/// Registers the key bindings of the body editor. Call once after
-/// `gpui_kit::init`.
-pub fn init(cx: &mut App) {
-    markdown_editor::init(cx);
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
@@ -106,9 +96,8 @@ pub struct Composer {
     suggest: Suggest,
     fields: [AddressField; 3],
     subject: Entity<InputState>,
-    body: Entity<BlockEditorState>,
-    body_scroll: ScrollHandle,
-    signature: Option<Signature>,
+    /// The body and the signature.
+    editor: Entity<Editor>,
     popup: Option<Popup>,
     link: Option<LinkPrompt>,
     /// Set while the dialog asks whether to discard the message.
@@ -132,13 +121,7 @@ impl Composer {
             shown: field == Field::To,
         });
         let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Subject"));
-        let body_scroll = ScrollHandle::new();
-        let body = cx.new(|cx| {
-            let mut body =
-                BlockEditorState::new(window, cx).with_submit_policy(SubmitPolicy::ModifiedEnter);
-            body.set_scroll_handle(body_scroll.clone());
-            body
-        });
+        let editor = cx.new(|cx| Editor::new(editor::Kind::Compose, signature, window, cx));
 
         let mut subscriptions = Vec::new();
         for (field, state) in FIELDS.into_iter().zip(&fields) {
@@ -158,28 +141,24 @@ impl Composer {
                     secondary: true, ..
                 } => this.send(window, cx),
                 InputEvent::PressEnter { .. } => {
-                    this.body.update(cx, |body, cx| body.focus(window, cx));
+                    this.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
                 }
                 _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
-            &body,
+            &editor,
             window,
-            |this, _, event: &BlockEditorEvent, window, cx| match event {
-                BlockEditorEvent::Changed { origin, .. } => {
-                    if *origin == EditOrigin::Typing {
-                        this.body.update(cx, apply_underscore_rule);
-                    }
-                    cx.notify()
-                }
-                BlockEditorEvent::SubmitRequested => this.send(window, cx),
-                BlockEditorEvent::EditLinkRequested { url } => {
-                    this.open_link(url.clone(), window, cx)
-                }
-                _ => {}
+            |this, _, event: &EditorEvent, window, cx| match event {
+                EditorEvent::Send => this.send(window, cx),
+                EditorEvent::Escape => this.escape(window, cx),
+                EditorEvent::Tab(delta) => this.tab(*delta, window, cx),
+                EditorEvent::Link(url) => this.open_link(url.clone().map(Into::into), window, cx),
+                EditorEvent::Output(parts) => this.finish_send(parts.clone(), cx),
             },
         ));
+        subscriptions.push(cx.observe(&editor, |_, _, cx| cx.notify()));
 
         fields[0]
             .input
@@ -188,9 +167,7 @@ impl Composer {
             suggest,
             fields,
             subject,
-            body,
-            body_scroll,
-            signature,
+            editor,
             popup: None,
             link: None,
             confirm: None,
@@ -202,11 +179,15 @@ impl Composer {
         &mut self.fields[field as usize]
     }
 
-    /// Scroll the body to `fraction` of its range. The demo scenes use it.
-    pub fn scroll_body(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let max = self.body_scroll.max_offset().y;
-        self.body_scroll.set_offset(point(px(0.), -max * fraction));
-        cx.notify();
+    /// The body editor. The demo scenes use it.
+    pub fn editor(&self) -> &Entity<Editor> {
+        &self.editor
+    }
+
+    /// The signature arrived after the dialog opened.
+    pub fn set_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_signature(signature, cx));
     }
 
     fn address_event(
@@ -367,7 +348,9 @@ impl Composer {
         let next = (current as isize + delta).rem_euclid(inputs.len() as isize + 1) as usize;
         match inputs.get(next) {
             Some(input) => input.update(cx, |input, cx| input.focus(window, cx)),
-            None => self.body.update(cx, |body, cx| body.focus(window, cx)),
+            None => self
+                .editor
+                .update(cx, |editor, cx| editor.focus(window, cx)),
         }
     }
 
@@ -386,14 +369,9 @@ impl Composer {
             if let InputEvent::PressEnter { .. } = event {
                 let url = input.read(cx).value().to_string();
                 this.link = None;
-                this.body.update(cx, |body, cx| {
-                    let end = insert_link_text(body, url.trim(), cx);
-                    // An empty URL removes the link.
-                    body.set_link(Some(&url), cx);
-                    if let Some(end) = end {
-                        let _ = body.set_selection(BlockSelection::caret(end), cx);
-                    }
-                    body.focus(window, cx);
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_link(&url, cx);
+                    editor.focus(window, cx);
                 });
                 cx.notify();
             }
@@ -406,21 +384,12 @@ impl Composer {
         cx.notify();
     }
 
-    /// Replace the body with Markdown. The demo scenes use it.
-    pub fn set_body(&mut self, markdown: &str, cx: &mut Context<Self>) {
-        self.body.update(cx, |body, cx| {
-            body.set_source(markdown, cx)
-                .expect("the scene body is valid Markdown")
-        });
-        cx.notify();
-    }
-
     fn has_content(&self, cx: &App) -> bool {
         self.fields
             .iter()
             .any(|field| !field.chips.is_empty() || !field.input.read(cx).value().trim().is_empty())
             || !self.subject.read(cx).value().trim().is_empty()
-            || !self.body.read(cx).source().trim().is_empty()
+            || !self.editor.read(cx).is_empty(cx)
     }
 
     fn has_recipient(&self, cx: &App) -> bool {
@@ -437,7 +406,8 @@ impl Composer {
         if self.popup.take().is_some() {
             // The popup is closed.
         } else if self.link.take().is_some() {
-            self.body.update(cx, |body, cx| body.focus(window, cx));
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
         } else if let Some(confirm) = self.confirm.take() {
             if let Some(previous) = confirm.previous {
                 previous.focus(window, cx);
@@ -467,9 +437,13 @@ impl Composer {
         if !self.has_recipient(cx) || self.fields.iter().any(|field| field.invalid) {
             return;
         }
+        // The editor gives the parts as `EditorEvent::Output`.
+        self.editor.update(cx, |editor, cx| editor.send(cx));
+    }
+
+    fn finish_send(&mut self, parts: Parts, cx: &mut Context<Self>) {
         let addresses = |field: &AddressField| field.chips.iter().map(address).collect();
-        let source = self.body.read(cx).source();
-        let (text, html) = signature::parts(&source, self.signature.as_ref());
+        let Parts { text, html, .. } = parts;
         cx.emit(ComposerEvent::Send(Outgoing {
             to: addresses(&self.fields[0]),
             cc: addresses(&self.fields[1]),
@@ -480,11 +454,6 @@ impl Composer {
         }));
     }
 
-    fn remove_signature(&mut self, cx: &mut Context<Self>) {
-        self.signature = None;
-        cx.notify();
-    }
-
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let shortcut = keystroke.modifiers.platform && keystroke.modifiers.shift;
@@ -492,7 +461,6 @@ impl Composer {
             "escape" => self.escape(window, cx),
             "c" if shortcut => self.show(Field::Cc, window, cx),
             "b" if shortcut => self.show(Field::Bcc, window, cx),
-            "s" if shortcut => self.remove_signature(cx),
             "enter"
                 if self
                     .confirm
@@ -507,122 +475,8 @@ impl Composer {
     }
 }
 
-/// With no selection and no link at the caret, a link has no text. Then
-/// insert the URL as its text and select it, so that `set_link` links it.
-/// Return the end of the inserted text.
-fn insert_link_text(
-    body: &mut BlockEditorState,
-    url: &str,
-    cx: &mut Context<BlockEditorState>,
-) -> Option<BlockPosition> {
-    let BlockSelection::Text { anchor, head } = body.selection().clone() else {
-        return None;
-    };
-    if url.is_empty() || anchor != head || body.link_at_caret().is_some() {
-        return None;
-    }
-    let mut caret = body.capture_caret().ok()?;
-    body.replace_captured(&mut caret, url, cx).ok()?;
-    let end = BlockPosition::new(head.block, head.offset + url.len());
-    body.set_selection(
-        BlockSelection::Text {
-            anchor: BlockPosition::new(head.block, head.offset),
-            head: end,
-        },
-        cx,
-    )
-    .ok()?;
-    Some(end)
-}
-
 /// Split at commas, semicolons and line breaks outside quotes and `<…>`.
 /// The last part is the text after the last separator.
-/// The editor has input rules for `*x*` and `**x**`, but not for `_x_` and
-/// `__x__`. This gives the underscore forms the same behavior. Each step is
-/// a separate edit, so three undo steps give back the typed text.
-fn apply_underscore_rule(body: &mut BlockEditorState, cx: &mut Context<BlockEditorState>) {
-    let Some(caret) = body.model().caret() else {
-        return;
-    };
-    if body.block_kind_at_caret() == Some(BlockKind::CodeBlock) {
-        return;
-    }
-    let document = body.model().document();
-    let Some(text) = document.block(caret.block).and_then(|block| block.text()) else {
-        return;
-    };
-    let Some((open, close, kind)) = underscore_span(text, caret.offset) else {
-        return;
-    };
-    let at = |offset| BlockPosition::new(caret.block, offset);
-    let select = |range: Range<usize>| BlockSelection::Text {
-        anchor: at(range.start),
-        head: at(range.end),
-    };
-    // Nothing happens in inline code.
-    let _ = body.set_selection(select(open.start..close.end), cx);
-    if body.model().mark_state(MarkKind::Code) != MarkState::Off {
-        let _ = body.set_selection(BlockSelection::caret(caret), cx);
-        return;
-    }
-    // The closing run goes first, so the offsets of the opening run stay
-    // correct.
-    for range in [close.clone(), open.clone()] {
-        let _ = body.set_selection(select(range.clone()), cx);
-        let Ok(mut delimiter) = body.capture_leaf_range(range) else {
-            return;
-        };
-        if body.replace_captured(&mut delimiter, "", cx).is_err() {
-            return;
-        }
-    }
-    let end = close.start - open.len();
-    let _ = body.set_selection(select(open.start..end), cx);
-    let _ = body.run(EditorCommand::ApplyMark(MarkChange::new().set(kind)), cx);
-    // Text typed next is outside the span.
-    let _ = body.set_selection(BlockSelection::caret(at(end)), cx);
-    let _ = body.run(EditorCommand::ApplyMark(MarkChange::new().clear(kind)), cx);
-}
-
-/// The underscore span that the run of `_` just before `caret` closes, by
-/// the CommonMark rules: an underscore in a word does not open or close a
-/// span, an opening run comes before a non-space, and a closing run comes
-/// after a non-space. After an unclosed backtick, the user writes inline
-/// code, so nothing happens. Return the opening run, the closing run and
-/// the mark.
-fn underscore_span(text: &str, caret: usize) -> Option<(Range<usize>, Range<usize>, MarkKind)> {
-    let before = text.get(..caret)?;
-    let run = before.len() - before.trim_end_matches('_').len();
-    let (delimiter, kind) = match run {
-        1 => ("_", MarkKind::Italic),
-        2 => ("__", MarkKind::Bold),
-        _ => return None,
-    };
-    let next = text[caret..].chars().next();
-    if next.is_some_and(|c| c == '_' || c.is_alphanumeric()) {
-        return None;
-    }
-    let close = caret - run..caret;
-    let content = &before[..close.start];
-    if content.chars().next_back().is_none_or(char::is_whitespace) {
-        return None;
-    }
-    let mut search = content;
-    while let Some(start) = search.rfind(delimiter) {
-        let open = start..start + run;
-        let previous = before[..start].chars().next_back();
-        let first = content[open.end..].chars().next();
-        if previous.is_none_or(|c| c != '_' && !c.is_alphanumeric())
-            && first.is_some_and(|c| c != '_' && !c.is_whitespace())
-        {
-            let in_code = before[..start].matches('`').count() % 2 == 1;
-            return (!in_code).then_some((open, close, kind));
-        }
-        search = &before[..start];
-    }
-    None
-}
-
 fn split_addresses(text: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let (mut quoted, mut angled) = (false, false);
@@ -779,8 +633,7 @@ impl Composer {
                         )
                     })
             });
-        div()
-            .relative()
+        let row = div()
             .flex()
             .items_start()
             .px(PADDING_X)
@@ -845,19 +698,22 @@ impl Composer {
                         ),
                     ),
             )
-            .children(toggles)
-            .children(popup)
+            .children(toggles);
+        // The native web view of the body covers all GPUI content in its
+        // bounds, also a deferred popup. So the list is in the flow of the
+        // header and pushes the body down.
+        match popup {
+            Some(popup) => div().flex().flex_col().child(row).child(popup),
+            None => row,
+        }
     }
 
-    fn render_popup(&self, popup: &Popup, p: Palette, cx: &mut Context<Self>) -> Deferred {
+    fn render_popup(&self, popup: &Popup, p: Palette, cx: &mut Context<Self>) -> Div {
         let field = popup.field;
-        deferred(
+        // The left edge of the chips and of the typed text.
+        div().flex().pl(PADDING_X + LABEL_WIDTH).pb(px(8.)).child(
             div()
                 .id("compose-suggestion-list")
-                .absolute()
-                .top_full()
-                // The left edge of the chips and of the typed text.
-                .left(PADDING_X + LABEL_WIDTH)
                 .min_w(px(240.))
                 .max_w(px(440.))
                 .p(px(4.))
@@ -906,7 +762,6 @@ impl Composer {
                 }))
                 .test_support(),
         )
-        .with_priority(1)
     }
 
     fn render_footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -984,7 +839,6 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let empty = self.body.read(cx).source().trim().is_empty();
         let header = div()
             .flex()
             .flex_col()
@@ -1010,61 +864,12 @@ impl Render for Composer {
                         .font_weight(theme::WEIGHT_SEMIBOLD),
                 ),
             );
-        // The signature follows the text, as in the sent mail, and scrolls
-        // with it. Without a snapshot, it shows as text.
-        let signature = self.signature.as_ref().map(|signature| {
-            signature::view(
-                signature,
-                "compose-remove-signature",
-                None,
-                p,
-                cx.listener(|this, _, _, cx| this.remove_signature(cx)),
-            )
-            .px(PADDING_X)
-            .pt(px(16.))
-        });
+        // The body scrolls in the page, between the fixed header and footer.
         let body = div()
             .id("compose-body")
-            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.body_scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_h_full()
-                    .pb(px(24.))
-                    .child(
-                        BlockEditor::new(&self.body)
-                            .px(PADDING_X)
-                            .pt(px(16.))
-                            .text_size(theme::TEXT_REGULAR)
-                            .line_height(theme::LINE_REGULAR),
-                    )
-                    .children(signature)
-                    // The editor is only as tall as its text. A click in the
-                    // free space below goes to the editor too.
-                    .child(div().flex_1().cursor_text().on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.body.update(cx, |body, cx| body.focus(window, cx));
-                        }),
-                    )),
-            )
-            .when(empty, |body| {
-                body.child(
-                    div()
-                        .absolute()
-                        .top(px(16.))
-                        .left(PADDING_X)
-                        .text_size(theme::TEXT_REGULAR)
-                        .line_height(theme::LINE_REGULAR)
-                        .text_color(p.text_tertiary)
-                        .child("Write your message. Markdown works."),
-                )
-            });
+            .child(self.editor.clone());
         let link = self.link.as_ref().map(|link| {
             div()
                 .flex()
@@ -1136,12 +941,12 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, ClipboardItem, Entity, Focusable as _, SharedString,
-        TestAppContext, WindowAppearance, WindowOptions,
+        AnyWindowHandle, AppContext as _, Entity, Focusable as _, SharedString, TestAppContext,
+        WindowAppearance, WindowOptions,
     };
 
     use super::{
-        Composer, ComposerEvent, Field, Outgoing, Recipient, Suggest, address, init, parse_address,
+        Composer, ComposerEvent, Field, Outgoing, Recipient, Suggest, address, parse_address,
         split_addresses,
     };
     use crate::theme;
@@ -1162,7 +967,6 @@ mod tests {
         let signature = signature.map(|html| super::Signature::new(html.into()));
         let (window, composer) = cx.update(|cx| {
             gpui_kit::init(cx);
-            init(cx);
             theme::load_fonts(cx);
             theme::apply(WindowAppearance::Dark, cx);
             let suggest: Suggest = Rc::new(|query: &str| {
@@ -1339,7 +1143,6 @@ mod tests {
     #[gpui_kit::test]
     fn sends_the_message_with_the_signature(cx: &mut TestAppContext) {
         let (window, composer, events) = open(cx, Some("<p>Ann Lee</p>"));
-        assert!(shown(cx, window, "compose-remove-signature"));
 
         // Without a recipient, Send does nothing.
         press(cx, window, "cmd-enter");
@@ -1353,7 +1156,7 @@ mod tests {
         press(cx, window, "tab");
         let (subject, body) = cx.read(|cx| {
             let composer = composer.read(cx);
-            (composer.subject.clone(), composer.body.clone())
+            (composer.subject.clone(), composer.editor.clone())
         });
         assert!(step(cx, window, |window, cx| subject
             .focus_handle(cx)
@@ -1391,301 +1194,6 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn formats_the_body_with_shortcuts(cx: &mut TestAppContext) {
-        let (window, composer, _) = open(cx, None);
-        press(cx, window, "tab");
-        press(cx, window, "tab");
-        input(cx, window, "docs");
-        press(cx, window, "cmd-a");
-        press(cx, window, "cmd-b");
-        let body = cx.read(|cx| composer.read(cx).body.clone());
-        assert_eq!(cx.read(|cx| body.read(cx).source()).trim(), "**docs**");
-
-        // cmd-k asks for the URL, and Enter sets the link.
-        press(cx, window, "cmd-k");
-        assert!(cx.read(|cx| composer.read(cx).link.is_some()));
-        input(cx, window, "https://x.io");
-        press(cx, window, "enter");
-        assert!(cx.read(|cx| composer.read(cx).link.is_none()));
-        assert_eq!(
-            cx.read(|cx| body.read(cx).source()).trim(),
-            "[**docs**](https://x.io)"
-        );
-        assert!(step(cx, window, |window, cx| {
-            body.focus_handle(cx).contains_focused(window, cx)
-        }));
-    }
-
-    #[derive(Clone, Copy)]
-    enum Key {
-        Type(&'static str),
-        Press(&'static str),
-        Paste(&'static str),
-    }
-
-    /// Write the body one key at a time, as a person does. Return the
-    /// Markdown source of the editor and the HTML that Send gives.
-    fn write_body(cx: &mut TestAppContext, keys: &[Key]) -> (String, String) {
-        let (window, composer, events) = open(cx, None);
-        input(cx, window, "ann@example.com,");
-        press(cx, window, "tab");
-        press(cx, window, "tab");
-        for key in keys {
-            match key {
-                // Each key in its own update, as in the app, so that the
-                // dialog sees each change.
-                Key::Type(text) => {
-                    for key in text.chars() {
-                        input(cx, window, &key.to_string());
-                    }
-                }
-                Key::Press(key) => press(cx, window, key),
-                Key::Paste(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                    press(cx, window, "cmd-v");
-                }
-            }
-        }
-        let source = cx.read(|cx| composer.read(cx).body.read(cx).source().trim().to_string());
-        press(cx, window, "cmd-enter");
-        let html = match events.borrow().as_slice() {
-            [ComposerEvent::Send(outgoing)] => outgoing.html.clone(),
-            other => panic!("no send: {other:?}"),
-        };
-        (source, html)
-    }
-
-    #[gpui_kit::test]
-    fn writes_markdown_in_the_body(cx: &mut TestAppContext) {
-        use Key::*;
-        // From the end of "a word b", select "word".
-        const SELECT_WORD: [Key; 3] = [Press("left"), Press("left"), Press("alt-shift-left")];
-        let cases: Vec<(&str, Vec<Key>, &str, &str)> = vec![
-            (
-                "typed italic",
-                vec![Type("a *word* b")],
-                "a *word* b",
-                "a <em>word</em> b",
-            ),
-            (
-                "cmd-i on a selection",
-                [
-                    vec![Type("a word b")],
-                    SELECT_WORD.to_vec(),
-                    vec![Press("cmd-i")],
-                ]
-                .concat(),
-                "a *word* b",
-                "a <em>word</em> b",
-            ),
-            (
-                "cmd-i, then typed",
-                vec![Type("a "), Press("cmd-i"), Type("word")],
-                "a *word*",
-                "a <em>word</em>",
-            ),
-            (
-                "typed bold",
-                vec![Type("a **word** b")],
-                "a **word** b",
-                "a <strong>word</strong> b",
-            ),
-            (
-                "cmd-b, then typed",
-                vec![Type("a "), Press("cmd-b"), Type("word")],
-                "a **word**",
-                "a <strong>word</strong>",
-            ),
-            (
-                "bold in italic",
-                vec![Type("*a **b** c*")],
-                "*a **b** c*",
-                "<em>a <strong>b</strong> c</em>",
-            ),
-            (
-                "bold italic",
-                vec![Type("***word***")],
-                "***word***",
-                "<em><strong>word</strong></em>",
-            ),
-            (
-                "italic in a word",
-                vec![Type("un*believ*able")],
-                "un*believ*able",
-                "un<em>believ</em>able",
-            ),
-            (
-                "typed italic with underscores",
-                vec![Type("a _word_ b")],
-                "a *word* b",
-                "a <em>word</em> b",
-            ),
-            (
-                "typed bold with underscores",
-                vec![Type("a __word__ b")],
-                "a **word** b",
-                "a <strong>word</strong> b",
-            ),
-            (
-                "underscores around two words",
-                vec![Type("a _two words_ b")],
-                "a *two words* b",
-                "a <em>two words</em> b",
-            ),
-            (
-                "underscores around bold",
-                vec![Type("a _x **y** z_ b")],
-                "a *x **y** z* b",
-                "a <em>x <strong>y</strong> z</em> b",
-            ),
-            (
-                // Each step of the conversion is its own edit.
-                "three undo steps after underscores",
-                vec![
-                    Type("a _word_"),
-                    Press("cmd-z"),
-                    Press("cmd-z"),
-                    Press("cmd-z"),
-                ],
-                "a \\_word\\_",
-                ">a _word_</p>",
-            ),
-            (
-                "underscores in a word",
-                vec![Type("use snake_case_name and file_name.txt")],
-                "use snake_case_name and file_name.txt",
-                ">use snake_case_name and file_name.txt</p>",
-            ),
-            (
-                "underscores in a URL",
-                vec![Type("see https://example.com/a_b_c now")],
-                "see https://example.com/a_b_c now",
-                "see <a href=\"https://example.com/a_b_c\">https://example.com/a_b_c</a> now",
-            ),
-            (
-                "underscores in an address",
-                vec![Type("mail first_last_name@example.com now")],
-                "mail first_last_name@example.com now",
-                "mail <a href=\"mailto:first_last_name@example.com\">first_last_name@example.com</a> now",
-            ),
-            (
-                "underscores in inline code",
-                vec![Type("run `a _b_ c` now")],
-                "run `a _b_ c` now",
-                ">a _b_ c</code> now",
-            ),
-            (
-                "underscores in a code block",
-                vec![Type("```"), Press("enter"), Type("a _b_ c")],
-                "```\na _b_ c\n```",
-                ">a _b_ c</code></pre>",
-            ),
-            (
-                "underscores next to spaces",
-                vec![Type("a _ b_ and _c _ d")],
-                "a \\_ b\\_ and \\_c \\_ d",
-                ">a _ b_ and _c _ d</p>",
-            ),
-            (
-                "typed link",
-                vec![Type("see [docs](https://example.com) now")],
-                "see [docs](https://example.com) now",
-                "see <a href=\"https://example.com\">docs</a> now",
-            ),
-            (
-                "cmd-k on a selection",
-                [
-                    vec![Type("a word b")],
-                    SELECT_WORD.to_vec(),
-                    vec![Press("cmd-k"), Type("https://example.com"), Press("enter")],
-                ]
-                .concat(),
-                "a [word](https://example.com) b",
-                "a <a href=\"https://example.com\">word</a> b",
-            ),
-            (
-                "cmd-k with no selection",
-                vec![
-                    Type("see "),
-                    Press("cmd-k"),
-                    Type("https://example.com"),
-                    Press("enter"),
-                    Type(" now"),
-                ],
-                "see <https://example.com> now",
-                "see <a href=\"https://example.com\">https://example.com</a> now",
-            ),
-            (
-                "cmd-k with a URL without a scheme",
-                vec![
-                    Type("see "),
-                    Press("cmd-k"),
-                    Type("example.com"),
-                    Press("enter"),
-                ],
-                "see [example.com](example.com)",
-                "see <a href=\"https://example.com\">example.com</a>",
-            ),
-            (
-                "typed URL",
-                vec![Type("see https://example.com now")],
-                "see https://example.com now",
-                "see <a href=\"https://example.com\">https://example.com</a> now",
-            ),
-            (
-                "pasted URL",
-                vec![Type("see "), Paste("https://example.com")],
-                "see https://example.com",
-                "see <a href=\"https://example.com\">https://example.com</a>",
-            ),
-            (
-                "inline code",
-                vec![Type("run `ls` now")],
-                "run `ls` now",
-                ">ls</code> now",
-            ),
-            ("heading", vec![Type("# Title")], "# Title", ">Title</h1>"),
-            (
-                "bullets",
-                vec![Type("- one"), Press("enter"), Type("two")],
-                "- one\n- two",
-                "<li>one</li><li>two</li></ul>",
-            ),
-            (
-                "numbered list",
-                vec![Type("1. one"), Press("enter"), Type("two")],
-                "1. one\n2. two",
-                "<li>one</li><li>two</li></ol>",
-            ),
-            (
-                "quote",
-                vec![Type("> said")],
-                "> said",
-                "#555555\"><p style=\"margin:0 0 12px\">said</p></blockquote>",
-            ),
-            (
-                "code block",
-                vec![Type("```"), Press("enter"), Type("let a = 1;")],
-                "```\nlet a = 1;\n```",
-                ">let a = 1;",
-            ),
-            (
-                "pasted Markdown",
-                vec![Paste(
-                    "# Plan\n\nA *b* **c** [d](https://example.com)\n\n- e\n- f",
-                )],
-                "# Plan\n\nA *b* **c** [d](https://example.com)\n\n- e\n- f",
-                "A <em>b</em> <strong>c</strong> <a href=\"https://example.com\">d</a>",
-            ),
-        ];
-        for (name, keys, source, html) in cases {
-            let (got_source, got_html) = write_body(cx, &keys);
-            assert_eq!(got_source, source, "{name}: source");
-            assert!(got_html.contains(html), "{name}: {got_html}");
-        }
-    }
-
-    #[gpui_kit::test]
     fn escape_closes_and_asks_before_it_discards(cx: &mut TestAppContext) {
         let (window, composer, events) = open(cx, None);
         input(cx, window, "zz");
@@ -1716,8 +1224,24 @@ mod tests {
         press(cx, window, "tab");
         press(cx, window, "tab");
         input(cx, window, "Hi");
+        let editor = cx.read(|cx| composer.read(cx).editor.clone());
+        assert!(cx.read(|cx| editor.read(cx).has_signature()));
         press(cx, window, "cmd-shift-s");
-        assert!(cx.read(|cx| composer.read(cx).signature.is_none()));
-        assert!(!shown(cx, window, "compose-remove-signature"));
+        assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+    }
+
+    #[gpui_kit::test]
+    fn a_late_signature_goes_in_until_the_user_removes_it(cx: &mut TestAppContext) {
+        let (window, composer, _) = open(cx, None);
+        let editor = cx.read(|cx| composer.read(cx).editor.clone());
+        let signature = || Some(super::Signature::new("<p>Ann Lee</p>".into()));
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_signature(signature(), cx)));
+        assert!(cx.read(|cx| editor.read(cx).has_signature()));
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        press(cx, window, "cmd-shift-s");
+        // A signature that arrives again does not come back.
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_signature(signature(), cx)));
+        assert!(!cx.read(|cx| editor.read(cx).has_signature()));
     }
 }

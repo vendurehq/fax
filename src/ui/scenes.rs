@@ -3,20 +3,21 @@
 //! scene through the real key handling. With `--screenshot <file>`, it then
 //! captures its own window and exits.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui_kit::*;
 
 use super::actions::in_view;
 use super::{Fax, INBOX};
-use crate::compose::Composer;
-use crate::demo;
+use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::Gmail;
+use crate::{demo, markdown, signature};
 
 pub enum Step {
     /// Open the thread with this id, as a click on the row does.
@@ -33,6 +34,30 @@ pub enum Step {
     Hover(&'static str),
     /// Open the view of this Gmail label id, as a click in the sidebar does.
     View(&'static str),
+    /// Set the signature of the account, as its load from Gmail does.
+    Signature(Option<&'static str>),
+    /// Run script in the open editor: the composer body, or else the reply
+    /// box.
+    Script(&'static str),
+    /// A JavaScript expression in the open editor that must give `true`.
+    /// A capture with another result fails.
+    Expect(&'static str),
+    /// The next parts that the open editor sends must be those of this
+    /// Markdown and of the signature. A capture with other parts fails.
+    Sends(&'static str, Sig),
+    /// A real key event, as AppKit sends it to the window: a key such as
+    /// `cmd-b`, or `text:` and the characters. Captures only.
+    Native(&'static str),
+}
+
+/// The signature that `Sends` expects.
+#[derive(Clone, Copy)]
+pub enum Sig {
+    /// `demo::SIGNATURE`, as the app gave it.
+    Default,
+    Removed,
+    /// An edited signature. Its text and HTML contain this text.
+    Edited(&'static str),
 }
 
 pub struct Scene {
@@ -184,9 +209,6 @@ pub const SCENES: &[Scene] = &[
             Press("enter"),
             Type("."),
             Press("enter"),
-            // A step types all its keys in one update. The dialog converts
-            // an underscore span after the update, so the closing `_` ends
-            // its step.
             Type("Use _italic_"),
             Type(" or __bold__"),
             Type(" with underscores, but snake_case_name stays."),
@@ -260,8 +282,388 @@ pub const SCENES: &[Scene] = &[
     },
 ];
 
+/// Put the caret after the name in the signature.
+const CARET_IN_SIGNATURE: &str = "(() => { const sig = document.querySelector('[data-fax-signature]'); \
+    const walker = document.createTreeWalker(sig, NodeFilter.SHOW_TEXT); let n; \
+    while ((n = walker.nextNode()) && !n.data.includes('Alex Morgan')) {} \
+    const r = document.createRange(); r.setStart(n, n.data.length); r.collapse(true); \
+    getSelection().removeAllRanges(); getSelection().addRange(r); })()";
+
+/// A signature with each kind of hostile content. Each script would set
+/// `window.faxHostile`.
+const HOSTILE: &str = "<p>Kim Doe, Example Ltd.</p>\
+    <script>window.faxHostile = 1</script>\
+    <img src=\"x\" onerror=\"window.faxHostile = 2\">\
+    <a href=\"javascript:window.faxHostile = 3\">a link</a>\
+    <iframe srcdoc=\"<script>parent.faxHostile = 4</script>\"></iframe>\
+    <meta http-equiv=\"refresh\" content=\"0; url=https://example.com/\">\
+    <form action=\"https://example.com/\"><input name=\"a\"><button>Go</button></form>\
+    <p>\"</script><script>window.faxHostile = 5</script></p>";
+
+/// No hostile element or attribute is in the document, no script ran, and
+/// the page did not navigate.
+const CLEAN: &str = "(() => { const doc = document.getElementById('doc'); \
+    const all = [...doc.querySelectorAll('*')]; \
+    return !doc.querySelector('script, iframe, meta, form, input, button, style') \
+      && !all.some((e) => [...e.attributes].some((a) => a.name.startsWith('on'))) \
+      && !all.some((e) => /^\\s*javascript:/i.test(e.getAttribute('href') || '')) \
+      && window.faxHostile === undefined && location.href === 'about:blank' \
+      || doc.innerHTML; })()";
+
+/// Pasted HTML from a web page, with styles and hostile parts.
+const PASTE: &str = "fax.paste('<meta charset=utf-8><div style=\"font-family:Comic Sans MS;color:red;font-size:30px\">\
+    <b>Bold</b> from a <a href=\"javascript:window.faxHostile=1\" onclick=\"window.faxHostile=2\">web page</a> \
+    <font color=red size=7>big</font> <img src=x onerror=\"window.faxHostile=3\">\
+    <img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" alt=\"dot\"><script>window.faxHostile=4</script></div>\
+    <ul><li>one</li><li>two</li></ul><p>A <a href=\"https://example.com\">safe link</a>.</p>', '')";
+
+/// The body of the document, without the signature, has no styles.
+const NO_STYLES: &str = "[...document.getElementById('doc').children] \
+    .filter((n) => !n.hasAttribute('data-fax-signature')) \
+    .every((n) => !n.hasAttribute('style') && !n.querySelector('[style], font, span, script'))";
+
+/// Scenes that check the editor script: its input rules, its keys, its
+/// serializer and its clean step. Each `Expect` and `Sends` step fails the
+/// capture when the result is wrong. `scripts/check-editor` runs them.
+pub const CHECKS: &[Scene] = &[
+    // Each input rule, typed key by key.
+    Scene {
+        name: "check-rules",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Rules"),
+            Press("tab"),
+            Type("# One"),
+            Press("enter"),
+            Type("## Two"),
+            Press("enter"),
+            Type("### Three"),
+            Press("enter"),
+            Type("A **b** and __c__, *d* and _e_, ***g***, `f_g` and [h](https://example.com/h)."),
+            Press("enter"),
+            Type("snake_case_name and a_b stay."),
+            Press("enter"),
+            Type("- one"),
+            Press("enter"),
+            Type("two"),
+            Press("enter"),
+            Press("enter"),
+            Type("* three"),
+            Press("enter"),
+            Press("enter"),
+            Type("1. four"),
+            Press("enter"),
+            Type("five"),
+            Press("enter"),
+            Press("enter"),
+            Type("> quoted"),
+            Press("enter"),
+            Press("enter"),
+            Type("``` let a = 1;"),
+            Sends(
+                "# One\n\n## Two\n\n### Three\n\n\
+                 A **b** and **c**, *d* and *e*, ***g***, `f_g` and [h](https://example.com/h).\n\n\
+                 snake_case_name and a_b stay.\n\n\
+                 - one\n- two\n\n* three\n\n1. four\n2. five\n\n> quoted\n\n\
+                 ```\nlet a = 1;\n```",
+                Sig::Default,
+            ),
+            Press("cmd-enter"),
+        ],
+    },
+    // The keys of the body.
+    Scene {
+        name: "check-keys",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Keys"),
+            Press("tab"),
+            Expect("document.activeElement === document.getElementById('doc')"),
+            Type("Plain "),
+            Press("cmd-b"),
+            Type("bold"),
+            Press("cmd-b"),
+            Type(" and "),
+            Press("cmd-i"),
+            Type("italic"),
+            Press("cmd-i"),
+            Type("."),
+            Press("enter"),
+            // cmd-k with a selection, and with none.
+            Type("See the plan"),
+            Press("shift-left"),
+            Press("shift-left"),
+            Press("shift-left"),
+            Press("shift-left"),
+            Press("cmd-k"),
+            Type("https://example.com/plan"),
+            Press("enter"),
+            Press("right"),
+            Type(" or "),
+            Press("cmd-k"),
+            Type("example.com/b"),
+            Press("enter"),
+            Type("."),
+            Sends(
+                "Plain **bold** and *italic*.\n\n\
+                 See the [plan](https://example.com/plan) or [example.com/b](example.com/b).",
+                Sig::Default,
+            ),
+            Press("cmd-enter"),
+            // Undo and redo.
+            Press("enter"),
+            Type("Undo me"),
+            Press("cmd-z"),
+            Expect("!fax.output().text.includes('Undo me')"),
+            Press("cmd-shift-z"),
+            Expect("fax.output().text.includes('Undo me') || fax.output().text"),
+            // Select all.
+            Press("cmd-a"),
+            Expect("getSelection().toString().includes('Plain bold')"),
+            Press("right"),
+            // Shift-Tab goes to the subject, and Tab back to the body.
+            Press("shift-tab"),
+            Type(" and more"),
+            Press("tab"),
+            Expect("!fax.output().text.includes('and more') || fax.output().text"),
+            Expect("document.activeElement === document.getElementById('doc')"),
+            // Escape asks before it discards the message.
+            Press("escape"),
+        ],
+    },
+    // The output of a document with each format.
+    Scene {
+        name: "check-output",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Output"),
+            Press("tab"),
+            Body(BODY),
+            Sends(BODY, Sig::Default),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-output-long",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Output"),
+            Press("tab"),
+            Body(LONG_BODY),
+            Sends(LONG_BODY, Sig::Default),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-signature-edited",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Out of office"),
+            Press("tab"),
+            Type("I am away until Monday."),
+            Script(CARET_IN_SIGNATURE),
+            Type(" (away)"),
+            Expect("fax.output().signature.edited.includes('Alex Morgan (away)')"),
+            Sends("I am away until Monday.", Sig::Edited("Alex Morgan (away)")),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-signature-removed",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("No signature"),
+            Press("tab"),
+            Type("No signature on this one."),
+            Press("cmd-shift-s"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Sends("No signature on this one.", Sig::Removed),
+            Press("cmd-enter"),
+        ],
+    },
+    // Select the signature and delete it.
+    Scene {
+        name: "check-signature-deleted",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("No signature"),
+            Press("tab"),
+            Type("Deleted by hand."),
+            Script("(() => { const r = document.createRange(); \
+                    r.selectNodeContents(document.querySelector('[data-fax-signature]')); \
+                    getSelection().removeAllRanges(); getSelection().addRange(r); })()"),
+            Press("backspace"),
+            Expect("fax.output().signature === null"),
+            Sends("Deleted by hand.", Sig::Removed),
+            Press("cmd-enter"),
+        ],
+    },
+    // A signature that arrives after the composer opened.
+    Scene {
+        name: "check-signature-late",
+        steps: &[
+            Signature(None),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Late"),
+            Press("tab"),
+            Type("The signature comes later."),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Signature(Some(demo::SIGNATURE)),
+            Expect("document.getElementById('doc').lastChild.hasAttribute('data-fax-signature')"),
+            Sends("The signature comes later.", Sig::Default),
+            Press("cmd-enter"),
+        ],
+    },
+    // A signature that arrives after the user removed it does not go in.
+    Scene {
+        name: "check-signature-late-removed",
+        steps: &[
+            Signature(None),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Late"),
+            Press("tab"),
+            Type("No signature, please."),
+            Press("cmd-shift-s"),
+            Signature(Some(demo::SIGNATURE)),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Sends("No signature, please.", Sig::Removed),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-hostile-signature",
+        steps: &[
+            Signature(Some(HOSTILE)),
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Type("A hostile signature."),
+            Expect(CLEAN),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Kim Doe')"),
+        ],
+    },
+    // The CSP blocks script also where the clean step is not in the way,
+    // and the page cannot navigate or open a window.
+    Scene {
+        name: "check-csp",
+        steps: &[
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Type("Script stays off."),
+            Script("document.getElementById('doc').insertAdjacentHTML('beforeend', \
+                    '<p><img src=\"data:image/gif;base64,AAAA\" onerror=\"window.faxHostile = 6\"></p>'); \
+                    const s = document.createElement('script'); s.textContent = 'window.faxHostile = 7'; \
+                    document.body.appendChild(s); \
+                    window.open('https://example.com/'); location.href = 'https://example.com/';"),
+            Expect("window.faxHostile === undefined && location.href === 'about:blank' \
+                    && document.getElementById('doc').textContent.includes('Script stays off.')"),
+        ],
+    },
+    Scene {
+        name: "check-paste",
+        steps: &[
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Type("Pasted: "),
+            Script(PASTE),
+            Script("fax.paste('', 'Plain line one\\nPlain line two')"),
+            Expect(CLEAN),
+            Expect(NO_STYLES),
+            Expect("fax.output().html.includes('<strong>Bold</strong> from a web page big') \
+                    || fax.output().html"),
+            Expect("fax.output().html.includes('<li>one</li><li>two</li>') || fax.output().html"),
+            Expect("fax.output().html.includes('<a href=\"https://example.com\">safe link</a>') \
+                    || fax.output().html"),
+            Expect("fax.output().html.includes('<img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" alt=\"dot\"') \
+                    && !fax.output().html.includes('src=\"x\"') || fax.output().html"),
+            Expect("/Plain line one\\n+Plain line two/.test(fax.output().text) || fax.output().text"),
+        ],
+    },
+    // The reply box: its parts, the key that removes the signature, and the
+    // signature after a send and in the next thread.
+    Scene {
+        name: "check-reply",
+        steps: &[
+            Open("contract"),
+            Press("r"),
+            Expect("fax.output().empty"),
+            Type("Thanks, **Ann**."),
+            Press("shift-enter"),
+            Type("See you"),
+            Sends("Thanks, **Ann**.  \nSee you", Sig::Default),
+            Press("cmd-enter"),
+            Expect("fax.output().empty && fax.output().signature === 'original'"),
+            Press("r"),
+            Type("Hi"),
+            Press("cmd-shift-s"),
+            Sends("Hi", Sig::Removed),
+            Press("cmd-enter"),
+            Expect("fax.output().signature === 'original'"),
+            Press("r"),
+            Press("cmd-shift-s"),
+            Open("weekly"),
+            Expect("fax.output().empty && fax.output().signature === 'original'"),
+        ],
+    },
+    // Real key events: text, cmd-b, an input rule, Enter, cmd-k with a
+    // selection, and cmd-enter.
+    Scene {
+        name: "check-native-keys",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Native keys"),
+            Press("tab"),
+            Native("text:Typed with real "),
+            Native("cmd-b"),
+            Native("text:key events"),
+            Native("cmd-b"),
+            Native("text:. *Italic* via a rule"),
+            Native("enter"),
+            Native("text:Second line"),
+            Native("shift-left"),
+            Native("shift-left"),
+            Native("shift-left"),
+            Native("shift-left"),
+            Native("cmd-k"),
+            Type("https://example.com/line"),
+            Press("enter"),
+            Sends(
+                "Typed with real **key events**. *Italic* via a rule\n\n\
+                 Second [line](https://example.com/line)",
+                Sig::Default,
+            ),
+            Native("cmd-enter"),
+        ],
+    },
+];
+
 pub fn find(name: &str) -> Option<&'static Scene> {
-    SCENES.iter().find(|scene| scene.name == name)
+    SCENES
+        .iter()
+        .chain(CHECKS)
+        .find(|scene| scene.name == name)
 }
 
 /// Time for a frame between two steps. Focus changes need a frame before
@@ -281,6 +683,10 @@ impl Fax {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Before the first editor opens. See `editor::keep_painting`.
+        if screenshot.is_some() {
+            editor::set_capture();
+        }
         let mut fax = Fax::new(Err("Demo mode".into()), None, window, cx);
         let fixture = demo::fixture();
         fax.gmail = Some(Arc::new(Gmail::offline()));
@@ -301,7 +707,7 @@ impl Fax {
         fax.fixture = Some(fixture.threads);
         fax.triage = fixture.triage;
         fax.contacts = Rc::new(fixture.contacts.into());
-        fax.set_signature(Some(demo::SIGNATURE.into()), window, cx);
+        fax.set_signature(Some(demo::SIGNATURE.into()), cx);
         fax.status = "Demo data".into();
 
         let progress = Arc::new(AtomicUsize::new(0));
@@ -316,15 +722,41 @@ impl Fax {
             };
             let draw = || view.map(draw).unwrap_or_default();
             draw();
-            // A composer that opens before the snapshot shows the text.
-            while this.read_with(cx, |fax, _| fax.signature_rendering)? {
-                cx.background_executor().timer(FRAME).await;
-            }
-            for step in scene.steps {
+            let checks = Checks::default();
+            let mut reported = false;
+            for (index, step) in scene.steps.iter().enumerate() {
                 cx.background_executor().timer(STEP_PAUSE).await;
+                // The page of an editor takes keys only when it is ready.
+                while this.read_with(cx, |fax, cx| active(fax, cx).read(cx).loading())? {
+                    cx.background_executor().timer(FRAME).await;
+                    draw();
+                }
+                let load_time = this.read_with(cx, |fax, cx| {
+                    let compose = fax.compose.as_ref()?;
+                    compose.view.read(cx).editor().read(cx).load_time()
+                })?;
+                if let (Some(time), false, true) = (load_time, reported, view.is_some()) {
+                    eprintln!("{}: body ready {} ms after the composer opened", scene.name, time.as_millis());
+                    reported = true;
+                }
                 progress.fetch_add(1, Ordering::Relaxed);
-                // Outside of a `Fax` update: a key event can update `Fax`.
-                cx.update(|window, cx| play(&this, step, window, cx))??;
+                match step {
+                    // Outside of all GPUI updates, as AppKit sends it.
+                    Native(spec) => {
+                        if let Some(view) = view {
+                            native(view, spec)?;
+                        }
+                    }
+                    Expect(script) => {
+                        if let Some(result) = expect(&this, script, &draw, cx).await?
+                            && result != "true"
+                        {
+                            checks.fail(format!("step {}: `{script}` gave {result}", index + 1));
+                        }
+                    }
+                    // Outside of a `Fax` update: a key event can update `Fax`.
+                    step => cx.update(|window, cx| play(&this, step, &checks, window, cx))??,
+                }
                 draw();
             }
             let Some(path) = screenshot else {
@@ -336,8 +768,13 @@ impl Fax {
                 draw();
             }
             progress.fetch_add(1, Ordering::Relaxed);
-            match this.update_in(cx, |_, window, _| capture(window, &path))? {
-                Ok(()) => std::process::exit(0),
+            let captured = this.update_in(cx, |_, window, _| capture(window, &path))?;
+            let failures = checks.finish();
+            for failure in &failures {
+                eprintln!("{}: check failed: {failure}", scene.name);
+            }
+            match captured {
+                Ok(()) => std::process::exit(if failures.is_empty() { 0 } else { 1 }),
                 Err(error) => {
                     eprintln!("screenshot {}: {error}", path.display());
                     std::process::exit(1)
@@ -365,9 +802,33 @@ fn watchdog(scene: &'static Scene, progress: Arc<AtomicUsize>) {
     });
 }
 
-fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) -> Result<()> {
+fn play(
+    this: &WeakEntity<Fax>,
+    step: &Step,
+    checks: &Checks,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let editor = this.read_with(cx, active)?;
+    // A capture window never has the keyboard, so keys for the page go in
+    // through the key handler of the editor script.
+    let page = editor.read(cx).page_focused(window);
     match step {
         Open(id) => this.update(cx, |fax, cx| fax.select(id, window, cx))?,
+        Press(key) if page => {
+            // AppKit gives a key with Command to GPUI first, and the keys
+            // that GPUI does not use to the page.
+            let keystroke = Keystroke::parse(key).expect("a scene key is valid");
+            if !(keystroke.modifiers.platform && window.dispatch_keystroke(keystroke, cx)) {
+                let (mods, key) = key.rsplit_once('-').unwrap_or(("", key));
+                let script = format!("fax.key({}, {})", js(mods), js(key));
+                editor.update(cx, |editor, cx| editor.script(&script, cx));
+            }
+        }
+        Type(text) if page => {
+            let script = format!("fax.typeText({})", js(text));
+            editor.update(cx, |editor, cx| editor.script(&script, cx));
+        }
         Press(key) => {
             let keystroke = Keystroke::parse(key).expect("a scene key is valid");
             window.dispatch_keystroke(keystroke, cx);
@@ -381,12 +842,10 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
                 window.dispatch_keystroke(keystroke, cx);
             }
         }
-        Body(markdown) => {
-            composer(this, cx)?.update(cx, |composer, cx| composer.set_body(markdown, cx))
-        }
-        Scroll(fraction) => {
-            composer(this, cx)?.update(cx, |composer, cx| composer.scroll_body(*fraction, cx))
-        }
+        Body(markdown) => editor.update(cx, |editor, cx| editor.set_body(markdown, window, cx)),
+        Scroll(fraction) => editor.update(cx, |editor, cx| {
+            editor.script(&format!("fax.scroll({fraction})"), cx)
+        }),
         Hover(id) => this.update(cx, |fax, cx| {
             fax.hovered = Some(id.to_string());
             cx.notify();
@@ -394,15 +853,226 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
         View(id) => this.update(cx, |fax, cx| {
             fax.set_view(super::View::Label(id.to_string()), cx)
         })?,
+        Signature(html) => this.update(cx, |fax, cx| fax.set_signature(html.map(Into::into), cx))?,
+        Script(script) => editor.update(cx, |editor, cx| editor.script(script, cx)),
+        Sends(body, sig) => checks.expect(&editor, body, *sig, cx),
+        Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())
 }
 
-fn composer(this: &WeakEntity<Fax>, cx: &App) -> Result<Entity<Composer>> {
-    let composer = this.read_with(cx, |fax, _| {
-        fax.compose.as_ref().map(|compose| compose.view.clone())
+/// The editor of the composer, or else the reply box.
+fn active(fax: &Fax, cx: &App) -> Entity<Editor> {
+    match &fax.compose {
+        Some(compose) => compose.view.read(cx).editor().clone(),
+        None => fax.reply.clone(),
+    }
+}
+
+fn js(s: &str) -> String {
+    editor::js_string(s)
+}
+
+/// Send a key down and a key up as `NSApplication` does for the key
+/// window: first `performKeyEquivalent:` for a key with Command, then
+/// `sendEvent:`. The first responder gets it, also when it is a web view.
+fn native(view: *mut objc2::runtime::AnyObject, spec: &str) -> Result<()> {
+    // SAFETY: the live view of the window, on the main thread.
+    let ns_window: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![view, window] };
+    match spec.strip_prefix("text:") {
+        Some(text) => {
+            for c in text.chars() {
+                native_key(ns_window, "", &c.to_string())?;
+            }
+        }
+        None => {
+            let (mods, key) = spec.rsplit_once('-').unwrap_or(("", spec));
+            native_key(ns_window, mods, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn native_key(ns_window: *mut objc2::runtime::AnyObject, mods: &str, key: &str) -> Result<()> {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{Encode, Encoding, class, msg_send};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint(f64, f64);
+    // SAFETY: the layout of `CGPoint`.
+    unsafe impl Encode for CGPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+    /// `NSEventModifierFlagCommand` and `NSEventModifierFlagShift`.
+    const COMMAND: usize = 1 << 20;
+    const SHIFT: usize = 1 << 17;
+    /// `NSEventTypeKeyDown` and `NSEventTypeKeyUp`.
+    const KEY_DOWN: usize = 10;
+    const KEY_UP: usize = 11;
+    let (characters, code): (&str, u16) = match key {
+        "enter" => ("\r", 36),
+        "escape" => ("\u{1b}", 53),
+        "tab" => ("\t", 48),
+        "b" => ("b", 11),
+        "i" => ("i", 34),
+        "k" => ("k", 40),
+        // NSLeftArrowFunctionKey and NSRightArrowFunctionKey.
+        "left" => ("\u{f702}", 123),
+        "right" => ("\u{f703}", 124),
+        key => (key, 0),
+    };
+    let mut flags = 0;
+    if mods.contains("cmd") {
+        flags |= COMMAND;
+    }
+    if mods.contains("shift") {
+        flags |= SHIFT;
+    }
+    let string = |s: &str| -> *mut AnyObject {
+        let s = std::ffi::CString::new(s).expect("no NUL in a key");
+        // SAFETY: a new autoreleased `NSString`, on the main thread.
+        unsafe { msg_send![class!(NSString), stringWithUTF8String: s.as_ptr()] }
+    };
+    // SAFETY: AppKit calls on the live window, on the main thread.
+    unsafe {
+        let number: isize = msg_send![ns_window, windowNumber];
+        for kind in [KEY_DOWN, KEY_UP] {
+            let event: *mut AnyObject = msg_send![class!(NSEvent),
+                keyEventWithType: kind,
+                location: CGPoint(0., 0.),
+                modifierFlags: flags,
+                timestamp: 0f64,
+                windowNumber: number,
+                context: std::ptr::null_mut::<AnyObject>(),
+                characters: string(characters),
+                charactersIgnoringModifiers: string(characters),
+                isARepeat: false,
+                keyCode: code];
+            anyhow::ensure!(!event.is_null(), "AppKit gave no key event");
+            let handled: Bool = if kind == KEY_DOWN && flags & COMMAND != 0 {
+                msg_send![ns_window, performKeyEquivalent: event]
+            } else {
+                Bool::NO
+            };
+            if !handled.as_bool() {
+                let _: () = msg_send![ns_window, sendEvent: event];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run `script` in the open editor and wait for its result. `None` without
+/// a page, such as in headless tests.
+async fn expect(
+    this: &WeakEntity<Fax>,
+    script: &str,
+    draw: &impl Fn(),
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<String>> {
+    let result = Arc::new(Mutex::new(None));
+    let started = this.read_with(cx, |fax, cx| {
+        let result = result.clone();
+        active(fax, cx)
+            .read(cx)
+            .check(script, move |value| *result.lock().unwrap() = Some(value), cx)
     })?;
-    Ok(composer.expect("the composer is open"))
+    if started.is_none() {
+        return Ok(None);
+    }
+    let start = Instant::now();
+    loop {
+        if let Some(value) = result.lock().unwrap().take() {
+            return Ok(Some(value));
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Ok(Some("no result".into()));
+        }
+        cx.background_executor().timer(FRAME).await;
+        draw();
+    }
+}
+
+/// The failed checks of a scene, and the sends that it waits for.
+#[derive(Default)]
+struct Checks {
+    failures: RefCell<Vec<String>>,
+    sends: RefCell<Vec<Send>>,
+}
+
+struct Send {
+    body: &'static str,
+    sig: Sig,
+    got: Rc<RefCell<Option<Parts>>>,
+    _output: Subscription,
+}
+
+impl Checks {
+    fn fail(&self, failure: String) {
+        self.failures.borrow_mut().push(failure);
+    }
+
+    fn expect(&self, editor: &Entity<Editor>, body: &'static str, sig: Sig, cx: &mut App) {
+        let got: Rc<RefCell<Option<Parts>>> = Rc::default();
+        let output = cx.subscribe(editor, {
+            let got = got.clone();
+            move |_, event: &EditorEvent, _| {
+                if let EditorEvent::Output(parts) = event {
+                    got.borrow_mut().get_or_insert_with(|| parts.clone());
+                }
+            }
+        });
+        self.sends.borrow_mut().push(Send {
+            body,
+            sig,
+            got,
+            _output: output,
+        });
+    }
+
+    /// Compare each send with the parts of `markdown.rs` and `signature.rs`.
+    fn finish(&self) -> Vec<String> {
+        for send in self.sends.take() {
+            let Some(got) = send.got.take() else {
+                self.fail(format!("no send for {:?}", send.body));
+                continue;
+            };
+            let mut want = Parts {
+                text: markdown::to_text(send.body),
+                html: markdown::to_html(send.body),
+                empty: send.body.trim().is_empty(),
+            };
+            let (mut text, mut html) = (got.text.as_str(), got.html.as_str());
+            match send.sig {
+                Sig::Default => signature::append(
+                    &mut want,
+                    &signature::to_text(demo::SIGNATURE),
+                    demo::SIGNATURE,
+                ),
+                Sig::Removed => {}
+                Sig::Edited(edit) => {
+                    let (Some((t, sig_text)), Some((h, sig_html))) =
+                        (text.split_once("\n\n-- \n"), html.split_once("<br><div>"))
+                    else {
+                        self.fail(format!("no signature in {got:?}"));
+                        continue;
+                    };
+                    if !sig_text.contains(edit) || !sig_html.contains(edit) {
+                        self.fail(format!("no {edit:?} in the signature: {sig_text:?} {sig_html:?}"));
+                    }
+                    (text, html) = (t, h);
+                }
+            }
+            if text != want.text || html != want.html || got.empty != want.empty {
+                self.fail(format!(
+                    "the parts differ.\n  text: {text:?}\n  want: {:?}\n  html: {html:?}\n  want: {:?}",
+                    want.text, want.html
+                ));
+            }
+        }
+        self.failures.take()
+    }
 }
 
 fn ns_view(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
@@ -543,28 +1213,26 @@ mod tests {
         AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
     };
 
-    use super::SCENES;
+    use super::{CHECKS, SCENES};
     use crate::ui::Fax;
-    use crate::{compose, theme};
+    use crate::theme;
 
-    const IDS: [&str; 6] = [
+    const IDS: [&str; 5] = [
         "compose-send",
         "compose-show-cc",
         "compose-suggestion-list",
         "compose-discard",
-        "compose-remove-signature",
-        "reply-remove-signature",
+        "reply-editor",
     ];
 
     #[gpui_kit::test]
     fn plays_each_scene(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            compose::init(cx);
             theme::load_fonts(cx);
             theme::apply(WindowAppearance::Dark, cx);
         });
-        for scene in SCENES {
+        for scene in SCENES.iter().chain(CHECKS) {
             let (window, fax) = cx.update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                     cx.new(|cx| Fax::demo(scene, None, window, cx))
@@ -589,7 +1257,7 @@ mod tests {
                 .unwrap();
             let (selected, reply) = cx.read(|cx| {
                 let fax = fax.read(cx);
-                (fax.selected.clone(), fax.reply.read(cx).value().len())
+                (fax.selected.clone(), !fax.reply.read(cx).is_empty(cx))
             });
             eprintln!(
                 "{}: selected {selected:?}, reply {reply}, shown {shown:?}",

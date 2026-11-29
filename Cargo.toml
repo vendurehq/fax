@@ -6,19 +6,15 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
-# The completion handler of the signature snapshot (`signature.rs`).
-block2 = "0.6.2"
 chrono = "0.4.45"
 dirs = "7.0.0"
 gpui-kit = "0.11.0"
-# Without the default `syntect` feature: code blocks in mail need no syntax colors.
-gpui-kit-markdown-editor = { version = "0.4.1", default-features = false }
 gpui-webview = "0.11.0"
 # The wry fork that gpui-webview builds on. gpui-webview does not re-export it.
 wry = { package = "lb-wry", version = "0.53.3" }
 html2text = "0.17.4"
 keyring = "4.2.0"
-# The Markdown parser that gpui-kit and the editor already use.
+# The Markdown parser that gpui-kit already uses.
 markdown = "1.0.0"
 # The screenshot of a scene reads the window number of its own window.
 objc2 = "0.6.5"

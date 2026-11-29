@@ -1,0 +1,788 @@
+//! The editor of the composer body and of the reply box: an editable web
+//! view (`contenteditable`). The text and the Gmail signature are one HTML
+//! document, and the user can edit both. `editor.js` has the Markdown input
+//! rules, the clean step and the serializer of the sent parts.
+//!
+//! Isolation:
+//! - The Content-Security-Policy of the page has no `script-src`, so
+//!   `default-src 'none'` blocks all page script: `<script>`, event
+//!   attributes and `javascript:` URLs. The editor script is a user script
+//!   that the app injects. WebKit does not apply the CSP of the page to it.
+//! - The page source holds no content. The signature and pasted HTML go in
+//!   as JavaScript strings. The script parses them with `DOMParser`, which
+//!   runs no script, and removes script elements, event attributes and
+//!   unsafe URLs before it adds them to the page.
+//! - The page cannot navigate after its first load, and cannot open windows.
+//! - The page talks to the app only with the JSON messages in `Message`.
+//!   The app ignores all other messages, and it takes the parts of the
+//!   message only after it asked for them.
+//!
+//! Where no web view exists, such as in headless tests, a plain text area
+//! takes the place of the page. Its text is Markdown.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::*;
+use gpui_webview::WebView;
+use serde::Deserialize;
+use wry::WebViewBuilder;
+
+use crate::markdown;
+use crate::signature::{self, Signature};
+use crate::theme::{self, Palette, palette};
+
+const SCRIPT: &str = include_str!("editor.js");
+const STYLE: &str = include_str!("editor.css");
+pub const CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data: https:";
+
+/// Set by a capture before the first editor opens. See `keep_painting`.
+static CAPTURE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_capture() {
+    CAPTURE.store(true, Ordering::Relaxed);
+}
+
+/// Where the editor is. It sets the padding and the placeholder.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Compose,
+    Reply,
+}
+
+/// The parts of the message: the body and the signature after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parts {
+    pub text: String,
+    pub html: String,
+    /// The body has no text. The signature does not count.
+    pub empty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditorEvent {
+    /// `⌘↵`.
+    Send,
+    Escape,
+    /// Tab or Shift-Tab outside of a list.
+    Tab(isize),
+    /// `⌘K`, with the URL of the link at the caret.
+    Link(Option<String>),
+    /// The parts after `send`.
+    Output(Parts),
+}
+
+/// The signature in the document at send.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum SignatureState {
+    /// As the app gave it.
+    Original,
+    Edited(String),
+}
+
+/// A message from the editor script.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum Message {
+    Ready,
+    Changed {
+        empty: bool,
+    },
+    /// The height of the content in points.
+    Height {
+        px: f32,
+    },
+    Focus {
+        on: bool,
+    },
+    /// `escape` or `paste`.
+    Key {
+        key: String,
+    },
+    Tab {
+        delta: isize,
+    },
+    Link {
+        url: Option<String>,
+    },
+    Output {
+        html: String,
+        text: String,
+        empty: bool,
+        signature: Option<SignatureState>,
+    },
+}
+
+pub fn parse(body: &str) -> Option<Message> {
+    serde_json::from_str(body).ok()
+}
+
+/// A JavaScript string literal. No `<` in it, so that it can never end a
+/// script element.
+pub fn js_string(s: &str) -> String {
+    serde_json::Value::String(s.to_string())
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// The page. It is the same for each editor: the content goes in with
+/// script. The fonts are data URLs, so the page loads no files.
+fn page() -> &'static str {
+    static PAGE: OnceLock<String> = OnceLock::new();
+    PAGE.get_or_init(|| {
+        let fonts: [(&[u8], u16, &str); 4] = [
+            (include_bytes!("../assets/fonts/Inter-Regular.ttf"), 400, "normal"),
+            (include_bytes!("../assets/fonts/Inter-Italic.ttf"), 400, "italic"),
+            (include_bytes!("../assets/fonts/Inter-SemiBold.ttf"), 600, "normal"),
+            (include_bytes!("../assets/fonts/Inter-SemiBoldItalic.ttf"), 600, "italic"),
+        ];
+        let faces: String = fonts
+            .iter()
+            .map(|(bytes, weight, style)| {
+                format!(
+                    "@font-face {{ font-family: Inter; font-weight: {weight}; font-style: {style}; \
+                     src: url(data:font/ttf;base64,{}) format('truetype'); }}\n",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+            .collect();
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\">\
+             <meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">\
+             <style>{faces}{STYLE}</style></head>\
+             <body><div id=\"doc\" contenteditable=\"true\" spellcheck=\"true\"></div></body></html>"
+        )
+    })
+}
+
+fn css_color(color: Hsla) -> String {
+    let Rgba { r, g, b, a } = color.to_rgb();
+    let byte = |c: f32| (c * 255.).round() as u8;
+    format!("rgba({}, {}, {}, {a:.3})", byte(r), byte(g), byte(b))
+}
+
+/// The custom properties of the page, from the Linear tokens.
+fn properties(kind: Kind, p: Palette, dark: bool) -> String {
+    let (padding, placeholder) = match kind {
+        Kind::Compose => ("16px 24px 24px", "Write your message. Markdown works."),
+        // The text starts on the left edge of the mail text. See `REPLY_INSET`.
+        Kind::Reply => ("6px 6px 8px", "Write a reply…"),
+    };
+    let colors = [
+        ("bg", p.elevated),
+        ("text", p.text),
+        ("secondary", p.text_secondary),
+        ("tertiary", p.text_tertiary),
+        ("border", p.border_strong),
+        ("link", p.accent),
+        ("scrollbar", p.scrollbar),
+        ("selection", p.brand.opacity(0.36)),
+        // As the code of the GPUI theme in `theme::apply`.
+        ("code", if dark { p.selected } else { p.hover }),
+    ];
+    let mut css = format!(
+        ":root {{ color-scheme: {}; --padding: {padding}; --placeholder: {}; \
+         --size: {}px; --line: {}px;",
+        if dark { "dark" } else { "light" },
+        js_string(placeholder),
+        f32::from(theme::TEXT_REGULAR),
+        f32::from(theme::LINE_REGULAR),
+    );
+    for (name, color) in colors {
+        css.push_str(&format!(" --{name}: {};", css_color(color)));
+    }
+    css.push_str(" }");
+    css
+}
+
+enum Body {
+    Web(Entity<WebView>),
+    /// See the module comment.
+    Text(Entity<TextareaState>),
+}
+
+pub struct Editor {
+    kind: Kind,
+    body: Body,
+    focus: FocusHandle,
+    /// The signature that the app gave to the document.
+    signature: Option<Signature>,
+    /// The document got a signature, or the user removed it. As `settled`
+    /// in `editor.js`.
+    settled: bool,
+    ready: bool,
+    /// Scripts that wait until the page is ready.
+    queue: Vec<String>,
+    empty: bool,
+    /// The page has the keys.
+    focused: bool,
+    height: Pixels,
+    /// The app asked for the parts.
+    asked: bool,
+    opened: Instant,
+    load_time: Option<Duration>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<EditorEvent> for Editor {}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Editor {
+    pub fn new(
+        kind: Kind,
+        signature: Option<Signature>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let mut subscriptions = vec![
+            // GPUI's focus decides which view has the keys.
+            cx.on_focus(&focus, window, |this, _, cx| this.take_keys(cx)),
+            cx.on_blur(&focus, window, |this, _, cx| this.give_back_keys(cx)),
+            cx.observe_global_in::<Palette>(window, |this, window, cx| this.style(window, cx)),
+        ];
+        let body = match Self::web_view(window, cx) {
+            Some(view) => Body::Web(view),
+            None => {
+                let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
+                subscriptions.push(cx.subscribe(&text, |_, _, event: &InputEvent, cx| {
+                    if let InputEvent::PressEnter {
+                        secondary: true, ..
+                    } = event
+                    {
+                        cx.emit(EditorEvent::Send);
+                    }
+                }));
+                Body::Text(text)
+            }
+        };
+        let mut this = Self {
+            kind,
+            body,
+            focus,
+            signature: None,
+            settled: false,
+            ready: false,
+            queue: Vec::new(),
+            empty: true,
+            focused: false,
+            height: px(0.),
+            asked: false,
+            opened: Instant::now(),
+            load_time: None,
+            _subscriptions: subscriptions,
+        };
+        this.style(window, cx);
+        this.set_signature(signature, cx);
+        this
+    }
+
+    /// The web view, or `None` where none can exist.
+    fn web_view(window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<WebView>> {
+        if cfg!(test) {
+            return None;
+        }
+        let weak = cx.weak_entity();
+        let async_cx = window.to_async(cx);
+        // The IPC handler runs on the main thread, outside of GPUI updates.
+        // Each message goes to the editor in a task of its own.
+        let ipc = move |body: String| {
+            let Some(message) = parse(&body) else {
+                return;
+            };
+            let weak = weak.clone();
+            async_cx
+                .spawn(async move |cx| {
+                    weak.update_in(cx, |this, window, cx| this.message(message, window, cx))
+                        .ok();
+                })
+                .detach();
+        };
+        let loaded = std::cell::Cell::new(false);
+        let builder = WebViewBuilder::new()
+            .with_html(page())
+            .with_initialization_script(SCRIPT)
+            .with_ipc_handler(move |request| ipc(request.into_body()))
+            // The first load is the page. Nothing in the page may navigate
+            // it after that, also not a link or a dropped file.
+            // Without a handler for new windows, wry opens no window. With a
+            // handler, wry panics when the window is outside all displays.
+            .with_navigation_handler(move |_| !loaded.replace(true));
+        let view = match WebView::build(builder, window, cx) {
+            Ok(view) => view,
+            Err(error) => {
+                eprintln!("editor: no web view: {error}");
+                return None;
+            }
+        };
+        if CAPTURE.load(Ordering::Relaxed) {
+            keep_painting(view.raw());
+        }
+        Some(cx.new(|_| view))
+    }
+
+    fn eval(&mut self, script: String, cx: &App) {
+        let Body::Web(view) = &self.body else {
+            return;
+        };
+        if !self.ready {
+            return self.queue.push(script);
+        }
+        if let Err(error) = view.read(cx).raw().evaluate_script(&script) {
+            eprintln!("editor: script failed: {error}");
+        }
+    }
+
+    fn style(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let css = properties(self.kind, palette(cx), dark);
+        self.eval(format!("fax.style({}, {dark})", js_string(&css)), cx);
+    }
+
+    fn message(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            Message::Ready if !self.ready => {
+                self.ready = true;
+                self.load_time = Some(self.opened.elapsed());
+                for script in std::mem::take(&mut self.queue) {
+                    self.eval(script, cx);
+                }
+            }
+            Message::Ready => {}
+            Message::Changed { empty } => self.empty = empty,
+            Message::Height { px: height } => self.height = px(height),
+            Message::Focus { on } => {
+                self.focused = on;
+                // A click in the page. The GPUI inputs lose the focus.
+                if on && !self.focus.is_focused(window) {
+                    self.focus.focus(window, cx);
+                }
+            }
+            Message::Key { key } => match key.as_str() {
+                "escape" => cx.emit(EditorEvent::Escape),
+                "paste" => {
+                    let (html, text) = pasteboard();
+                    let arg = |s: Option<String>| js_string(&s.unwrap_or_default());
+                    self.eval(format!("fax.paste({}, {})", arg(html), arg(text)), cx);
+                }
+                _ => {}
+            },
+            Message::Tab { delta } => cx.emit(EditorEvent::Tab(delta.signum())),
+            Message::Link { url } => cx.emit(EditorEvent::Link(url)),
+            Message::Output {
+                html,
+                text,
+                empty,
+                signature,
+            } => {
+                if !std::mem::take(&mut self.asked) {
+                    return;
+                }
+                let mut parts = Parts { text, html, empty };
+                match (signature, &self.signature) {
+                    (Some(SignatureState::Original), Some(original)) => {
+                        signature::append(&mut parts, &original.text, &original.html)
+                    }
+                    (Some(SignatureState::Edited(html)), _) => {
+                        signature::append(&mut parts, &signature::to_text(&html), &html)
+                    }
+                    _ => {}
+                }
+                cx.emit(EditorEvent::Output(parts));
+            }
+        }
+        cx.notify();
+    }
+
+    fn take_keys(&mut self, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Web(view) => {
+                let _ = view.read(cx).raw().focus();
+                self.focused = true;
+                self.eval("fax.focus()".into(), cx);
+            }
+            // The text area has its own focus. See `focus`.
+            Body::Text(_) => {}
+        }
+    }
+
+    /// Before a GPUI element gets the keys.
+    fn give_back_keys(&mut self, cx: &mut Context<Self>) {
+        if let Body::Web(view) = &self.body
+            && self.focused
+        {
+            let _ = view.read(cx).raw().focus_parent();
+            self.focused = false;
+        }
+    }
+
+    /// Put the caret into the document.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Web(_) => {
+                self.focus.focus(window, cx);
+                // GPUI gives focus events only to an active window, and a
+                // capture window is never active.
+                self.take_keys(cx);
+            }
+            Body::Text(text) => text.update(cx, |text, cx| text.focus(window, cx)),
+        }
+    }
+
+    pub fn is_empty(&self, cx: &App) -> bool {
+        match &self.body {
+            Body::Web(_) => self.empty,
+            Body::Text(text) => text.read(cx).value().trim().is_empty(),
+        }
+    }
+
+    /// The height of the content.
+    pub fn height(&self) -> Pixels {
+        self.height
+    }
+
+    /// Ask for the parts. They come as `EditorEvent::Output`.
+    pub fn send(&mut self, cx: &mut Context<Self>) {
+        self.asked = true;
+        match &self.body {
+            Body::Web(_) => self.eval("fax.send()".into(), cx),
+            Body::Text(text) => {
+                // A line break in the text is a line break in the HTML.
+                let source = text.read(cx).value().replace('\n', "  \n");
+                let mut parts = Parts {
+                    text: markdown::to_text(&source),
+                    html: markdown::to_html(&source),
+                    empty: source.trim().is_empty(),
+                };
+                if let Some(signature) = &self.signature {
+                    signature::append(&mut parts, &signature.text, &signature.html);
+                }
+                self.asked = false;
+                cx.emit(EditorEvent::Output(parts));
+            }
+        }
+    }
+
+    /// Give the document the signature, if it had none yet. The page adds
+    /// it at the end, but not after the user removed the signature.
+    pub fn set_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
+        let (Some(signature), false) = (signature, self.settled) else {
+            return;
+        };
+        self.settled = true;
+        self.eval(
+            format!("fax.setSignature({})", js_string(&signature.html)),
+            cx,
+        );
+        self.signature = Some(signature);
+    }
+
+    /// Start again with an empty document and `signature`.
+    pub fn reset(
+        &mut self,
+        signature: Option<Signature>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.asked = false;
+        match &self.body {
+            Body::Web(_) => {
+                let html = signature.as_ref().map(|s| s.html.as_str());
+                let arg = html.map_or("null".into(), js_string);
+                self.eval(format!("fax.reset({arg})"), cx);
+            }
+            Body::Text(text) => text.update(cx, |text, cx| text.set_value("", window, cx)),
+        }
+        self.settled = signature.is_some();
+        self.signature = signature;
+        cx.notify();
+    }
+
+    pub fn remove_signature(&mut self, cx: &mut Context<Self>) {
+        self.settled = true;
+        match &self.body {
+            Body::Web(_) => self.eval("fax.removeSignature()".into(), cx),
+            Body::Text(_) => self.signature = None,
+        }
+        cx.notify();
+    }
+
+    /// The text area has the signature. The page decides this itself.
+    #[cfg(test)]
+    pub fn has_signature(&self) -> bool {
+        matches!(self.body, Body::Text(_)) && self.signature.is_some()
+    }
+
+    /// Link the selection of the `⌘K` press. An empty URL removes the link.
+    pub fn set_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.eval(format!("fax.setLink({})", js_string(url)), cx);
+    }
+
+    /// Show or hide the native view. It draws above all GPUI content.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if let Body::Web(view) = &self.body {
+            view.update(
+                cx,
+                |view, _| if visible { view.show() } else { view.hide() },
+            );
+        }
+    }
+
+    // The scenes use the functions below.
+
+    /// Replace the body. `markdown` goes in as HTML.
+    pub fn set_body(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Web(_) => {
+                let html = js_string(&markdown::to_html(markdown));
+                self.eval(format!("fax.setBody({html})"), cx);
+            }
+            Body::Text(text) => text.update(cx, |text, cx| text.set_value(markdown, window, cx)),
+        }
+    }
+
+    pub fn script(&mut self, script: &str, cx: &mut Context<Self>) {
+        self.eval(script.into(), cx);
+    }
+
+    /// Run `script` and give its result as JSON. `None` without a page.
+    pub fn check(
+        &self,
+        script: &str,
+        done: impl Fn(String) + Send + 'static,
+        cx: &App,
+    ) -> Option<()> {
+        let Body::Web(view) = &self.body else {
+            return None;
+        };
+        view.read(cx)
+            .raw()
+            .evaluate_script_with_callback(script, done)
+            .ok()
+    }
+
+    /// The page is not ready yet.
+    pub fn loading(&self) -> bool {
+        matches!(self.body, Body::Web(_)) && !self.ready
+    }
+
+    /// The time from the start of the editor to the ready page.
+    pub fn load_time(&self) -> Option<Duration> {
+        self.load_time
+    }
+
+    /// The page has the keys.
+    pub fn page_focused(&self, window: &Window) -> bool {
+        self.focused && self.focus.is_focused(window)
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if !modifiers.platform {
+            return;
+        }
+        match keystroke.key.as_str() {
+            // The text area sends `PressEnter` for it.
+            "enter" if matches!(self.body, Body::Web(_)) => cx.emit(EditorEvent::Send),
+            "s" if modifiers.shift => self.remove_signature(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = div()
+            .id("editor")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .size_full();
+        match &self.body {
+            Body::Web(view) => editor.child(view.clone()),
+            Body::Text(text) => editor.child(
+                Textarea::new(text)
+                    .appearance(false)
+                    .text_size(theme::TEXT_REGULAR),
+            ),
+        }
+    }
+}
+
+/// Captures only: a capture window is outside all displays, so macOS
+/// reports it as occluded after a moment, and WebKit then stops to paint
+/// the page. This private WebKit switch keeps the page painting. A web
+/// view that starts in an occluded window paints only after WebKit sees
+/// it change from hidden to shown.
+fn keep_painting(webview: &wry::WebView) {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use wry::WebViewExtMacOS as _;
+
+    let view = webview.webview();
+    let view: *const AnyObject = Retained::as_ptr(&view).cast();
+    // SAFETY: a private method of the live `WKWebView`, on the main
+    // thread. The check skips it where WebKit does not have it.
+    unsafe {
+        let selector = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+        let known: bool = msg_send![view, respondsToSelector: selector];
+        if known {
+            let _: () = msg_send![view, _setWindowOcclusionDetectionEnabled: false];
+            let _: () = msg_send![view, setHidden: true];
+            let _: () = msg_send![view, setHidden: false];
+        }
+    }
+}
+
+/// The HTML and the plain text on the pasteboard. GPUI gives only the text.
+fn pasteboard() -> (Option<String>, Option<String>) {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    fn string(board: *mut AnyObject, kind: &std::ffi::CStr) -> Option<String> {
+        // SAFETY: AppKit calls on the main thread. Null results are checked.
+        unsafe {
+            let kind: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: kind.as_ptr()];
+            let kind = Retained::retain(kind)?;
+            let value: *mut AnyObject = msg_send![board, stringForType: &*kind];
+            if value.is_null() {
+                return None;
+            }
+            let utf8: *const std::ffi::c_char = msg_send![value, UTF8String];
+            Some(
+                std::ffi::CStr::from_ptr(utf8)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
+    }
+    // SAFETY: the general pasteboard, on the main thread.
+    let board: *mut AnyObject = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    (
+        string(board, c"public.html"),
+        string(board, c"public.utf8-plain-text"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+
+    use super::{CSP, Editor, EditorEvent, Kind, Message, SignatureState, js_string, page, parse};
+
+    #[test]
+    fn the_page_has_no_script_source_and_no_content() {
+        let page = page();
+        assert!(page.contains(&format!(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\">"
+        )));
+        assert!(CSP.starts_with("default-src 'none';") && !CSP.contains("script-src"));
+        assert!(!page.contains("<script"));
+        assert!(page.ends_with(
+            "<body><div id=\"doc\" contenteditable=\"true\" spellcheck=\"true\"></div></body></html>"
+        ));
+    }
+
+    #[test]
+    fn a_string_for_the_page_cannot_end_a_script_element() {
+        let s = js_string("</script><script>alert(1)</script>\u{2028}");
+        assert_eq!(
+            s,
+            r#""\u003c/script>\u003cscript>alert(1)\u003c/script>\u2028""#
+        );
+        assert_eq!(
+            serde_json::from_str::<String>(&s).unwrap(),
+            "</script><script>alert(1)</script>\u{2028}"
+        );
+    }
+
+    #[test]
+    fn reads_messages_and_ignores_others() {
+        assert_eq!(
+            parse(r#"{"t":"tab","delta":-1}"#),
+            Some(Message::Tab { delta: -1 })
+        );
+        assert_eq!(
+            parse(
+                r#"{"t":"output","html":"<p>a</p>","text":"a","empty":false,"signature":{"edited":"<b>A</b>"}}"#
+            ),
+            Some(Message::Output {
+                html: "<p>a</p>".into(),
+                text: "a".into(),
+                empty: false,
+                signature: Some(SignatureState::Edited("<b>A</b>".into())),
+            })
+        );
+        assert_eq!(
+            parse(r#"{"t":"output","html":"","text":"","empty":true,"signature":"original"}"#),
+            Some(Message::Output {
+                html: String::new(),
+                text: String::new(),
+                empty: true,
+                signature: Some(SignatureState::Original),
+            })
+        );
+        for other in [
+            r#"{"t":"navigate","url":"https://example.com"}"#,
+            r#"{"t":"send"}"#,
+            r#"{"t":"tab"}"#,
+            r#"{"t":"output","html":"x"}"#,
+            "not json",
+        ] {
+            assert_eq!(parse(other), None, "{other}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn takes_the_parts_only_after_it_asked_for_them(cx: &mut TestAppContext) {
+        let (window, editor) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Editor::new(Kind::Compose, None, window, cx))
+            })
+            .unwrap()
+        });
+        let events: Rc<RefCell<Vec<EditorEvent>>> = Rc::default();
+        let _events = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+        });
+        let output = || Message::Output {
+            html: "<p>x</p>".into(),
+            text: "x".into(),
+            empty: false,
+            signature: None,
+        };
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.message(output(), window, cx))
+        })
+        .unwrap();
+        assert!(events.borrow().is_empty());
+    }
+}

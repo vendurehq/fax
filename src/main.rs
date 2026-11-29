@@ -2,6 +2,7 @@ mod compose;
 mod config;
 mod contacts;
 mod demo;
+mod editor;
 mod gmail;
 mod jev;
 mod mail_html;
@@ -40,6 +41,7 @@ fn demo_args() -> Option<Demo> {
             "--scenes" => {
                 scenes::SCENES
                     .iter()
+                    .chain(scenes::CHECKS)
                     .for_each(|scene| println!("{}", scene.name));
                 std::process::exit(0);
             }
@@ -69,7 +71,6 @@ fn main() {
     }
     app.run(move |cx| {
         gpui_kit::init(cx);
-        compose::init(cx);
         theme::load_fonts(cx);
         if let Some(demo) = &demo {
             cx.set_window_appearance(Some(if demo.light {
