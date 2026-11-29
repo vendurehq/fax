@@ -1,5 +1,5 @@
 //! The Gmail signature: its plain-text form for the sent mail, and an image
-//! of its HTML for the compose dialog.
+//! of its HTML for the compose dialog and the reply box.
 //!
 //! A native web view draws above all GPUI content, so the dialog cannot
 //! show one between its fixed header and footer. A web view outside the
@@ -14,10 +14,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use html2text::render::RichAnnotation;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{Rect, WebViewBuilder};
+
+use crate::markdown;
+use crate::theme::{self, Palette};
 
 /// The widest layout of the signature, in points: the body column of the
 /// dialog without the remove control.
@@ -51,6 +56,83 @@ impl Signature {
             snapshot: None,
         }
     }
+}
+
+/// The text part and the HTML part of a mail: the Markdown body, and the
+/// signature after it.
+pub fn parts(body: &str, signature: Option<&Signature>) -> (String, String) {
+    let mut text = markdown::to_text(body);
+    let mut html = markdown::to_html(body);
+    if let Some(signature) = signature {
+        text.push_str("\n\n-- \n");
+        text.push_str(&signature.text);
+        html.push_str("<br><div>");
+        html.push_str(&signature.html);
+        html.push_str("</div>");
+    }
+    (text, html)
+}
+
+/// The signature below the text: the snapshot on a card, or the text while
+/// there is no snapshot. `max_height` clips it at the bottom. The control
+/// `id` on the right removes it.
+pub fn view(
+    signature: &Signature,
+    id: &'static str,
+    max_height: Option<Pixels>,
+    p: Palette,
+    remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let content = match &signature.snapshot {
+        Some(snapshot) => {
+            // A clip is a rectangle. The white card below the clip keeps
+            // the round corners.
+            let clip = max_height.filter(|max| snapshot.size.height > *max);
+            div()
+                .flex_none()
+                .rounded(theme::RADIUS_8)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .when_some(clip, |image, max| image.max_h(max).overflow_hidden())
+                        .child(
+                            img(snapshot.image.clone())
+                                .w(snapshot.size.width)
+                                .h(snapshot.size.height)
+                                .rounded(theme::RADIUS_8),
+                        ),
+                )
+                .when(clip.is_some(), |card| card.bg(white()).pb(px(8.)))
+        }
+        None => div()
+            .text_color(p.text_tertiary)
+            .when_some(max_height, |text, max| text.max_h(max).overflow_hidden())
+            .child(signature.text.clone()),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_start()
+        .gap_2()
+        .child(div().flex().flex_1().min_w_0().child(content))
+        .child(
+            div()
+                .id(id)
+                .flex_none()
+                .p_0p5()
+                .rounded(theme::RADIUS_6)
+                .cursor_pointer()
+                .hover(|style| style.bg(p.hover))
+                .child(
+                    Icon::empty()
+                        .path("icons/x.svg")
+                        .size_3p5()
+                        .text_color(p.text_tertiary),
+                )
+                .on_click(remove)
+                .test_support(),
+        )
 }
 
 /// The signature as lines of text. Table cells become lines, images go

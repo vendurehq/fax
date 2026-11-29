@@ -4,7 +4,6 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::component::Icon;
 use gpui_kit::component::input::{
     Backspace, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
@@ -15,8 +14,7 @@ use markdown_editor::{
     EditOrigin, EditorCommand, MarkChange, MarkKind, MarkState, SubmitPolicy,
 };
 
-use crate::markdown;
-use crate::signature::Signature;
+use crate::signature::{self, Signature};
 use crate::theme::{self, Palette, palette};
 
 const SUGGESTIONS: usize = 6;
@@ -471,15 +469,7 @@ impl Composer {
         }
         let addresses = |field: &AddressField| field.chips.iter().map(address).collect();
         let source = self.body.read(cx).source();
-        let mut text = markdown::to_text(&source);
-        let mut html = markdown::to_html(&source);
-        if let Some(signature) = &self.signature {
-            text.push_str("\n\n-- \n");
-            text.push_str(&signature.text);
-            html.push_str("<br><div>");
-            html.push_str(&signature.html);
-            html.push_str("</div>");
-        }
+        let (text, html) = signature::parts(&source, self.signature.as_ref());
         cx.emit(ComposerEvent::Send(Outgoing {
             to: addresses(&self.fields[0]),
             cc: addresses(&self.fields[1]),
@@ -490,6 +480,11 @@ impl Composer {
         }));
     }
 
+    fn remove_signature(&mut self, cx: &mut Context<Self>) {
+        self.signature = None;
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let shortcut = keystroke.modifiers.platform && keystroke.modifiers.shift;
@@ -497,6 +492,7 @@ impl Composer {
             "escape" => self.escape(window, cx),
             "c" if shortcut => self.show(Field::Cc, window, cx),
             "b" if shortcut => self.show(Field::Bcc, window, cx),
+            "s" if shortcut => self.remove_signature(cx),
             "enter"
                 if self
                     .confirm
@@ -1017,50 +1013,15 @@ impl Render for Composer {
         // The signature follows the text, as in the sent mail, and scrolls
         // with it. Without a snapshot, it shows as text.
         let signature = self.signature.as_ref().map(|signature| {
-            let content = match &signature.snapshot {
-                Some(snapshot) => div()
-                    .flex_none()
-                    .rounded(theme::RADIUS_8)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(
-                        img(snapshot.image.clone())
-                            .w(snapshot.size.width)
-                            .h(snapshot.size.height)
-                            .rounded(theme::RADIUS_8),
-                    ),
-                None => div()
-                    .text_color(p.text_tertiary)
-                    .child(signature.text.clone()),
-            };
-            div()
-                .flex()
-                .flex_none()
-                .items_start()
-                .gap_2()
-                .px(PADDING_X)
-                .pt(px(16.))
-                .child(div().flex().flex_1().min_w_0().child(content))
-                .child(
-                    div()
-                        .id("compose-remove-signature")
-                        .flex_none()
-                        .p_0p5()
-                        .rounded(theme::RADIUS_6)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(p.hover))
-                        .child(
-                            Icon::empty()
-                                .path("icons/x.svg")
-                                .size_3p5()
-                                .text_color(p.text_tertiary),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.signature = None;
-                            cx.notify();
-                        }))
-                        .test_support(),
-                )
+            signature::view(
+                signature,
+                "compose-remove-signature",
+                None,
+                p,
+                cx.listener(|this, _, _, cx| this.remove_signature(cx)),
+            )
+            .px(PADDING_X)
+            .pt(px(16.))
         });
         let body = div()
             .id("compose-body")
@@ -1747,5 +1708,16 @@ mod tests {
         let (window, _, events) = open(cx, None);
         press(cx, window, "escape");
         assert_eq!(*events.borrow(), [ComposerEvent::Close]);
+    }
+
+    #[gpui_kit::test]
+    fn a_key_removes_the_signature(cx: &mut TestAppContext) {
+        let (window, composer, _) = open(cx, Some("<p>Ann Lee</p>"));
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        input(cx, window, "Hi");
+        press(cx, window, "cmd-shift-s");
+        assert!(cx.read(|cx| composer.read(cx).signature.is_none()));
+        assert!(!shown(cx, window, "compose-remove-signature"));
     }
 }
