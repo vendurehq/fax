@@ -33,6 +33,9 @@ pub enum Step {
     Hover(&'static str),
     /// Open the view of this Gmail label id, as a click in the sidebar does.
     View(&'static str),
+    /// Show the open view as a sync shows it while the threads load: the first
+    /// rows of its list have data, and the other rows load.
+    Loading(usize),
 }
 
 pub struct Scene {
@@ -258,6 +261,15 @@ pub const SCENES: &[Scene] = &[
         name: "spam",
         steps: &[View("SPAM"), Open("prize")],
     },
+    // The list while a sync loads its threads.
+    Scene {
+        name: "loading",
+        steps: &[Loading(0)],
+    },
+    Scene {
+        name: "loading-rows",
+        steps: &[Loading(4)],
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static Scene> {
@@ -365,6 +377,32 @@ fn watchdog(scene: &'static Scene, progress: Arc<AtomicUsize>) {
     });
 }
 
+impl Fax {
+    /// A sync of the open view that has the data of its first `shown` threads. It
+    /// sends no requests, so the other rows stay as loading rows.
+    fn show_loading(&mut self, shown: usize, cx: &mut Context<Self>) {
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        self.sync(cx);
+        let shown = shown.min(self.threads.len());
+        self.threads.truncate(shown);
+        self.next_run += 1;
+        self.run = Some(super::Run {
+            id: self.next_run,
+            source: self.loaded.clone(),
+            started: std::time::Instant::now(),
+            tally: Arc::default(),
+            wanted: Some(Vec::new()),
+            listed: self.listed.len(),
+            fetched: shown,
+            limits: 0,
+            _hold: gmail.hold(),
+        });
+        self.set_status("Syncing…", cx);
+    }
+}
+
 fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) -> Result<()> {
     match step {
         Open(id) => this.update(cx, |fax, cx| fax.select(id, window, cx))?,
@@ -394,6 +432,7 @@ fn play(this: &WeakEntity<Fax>, step: &Step, window: &mut Window, cx: &mut App) 
         View(id) => this.update(cx, |fax, cx| {
             fax.set_view(super::View::Label(id.to_string()), cx)
         })?,
+        Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
     }
     Ok(())
 }

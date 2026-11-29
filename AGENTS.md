@@ -55,6 +55,8 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `labels` | The label picker (`l`) with `i` typed in the filter |
 | `trash` | A thread deleted with `#`, then the Trash view with that thread open |
 | `spam` | The Spam view with a spam thread open |
+| `loading` | The inbox while a sync loads it and no thread has data: loading rows only |
+| `loading-rows` | The inbox while a sync loads it: four rows with data, the other rows load |
 
 `cargo run -- --scenes` lists them.
 
