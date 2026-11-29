@@ -69,18 +69,56 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)` and `View(label id)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. Keys and text go through the real key handling of the app. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)` and `Native(key)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
+
+## Check the editor
+
+The composer body and the reply box are one editor: a web view with `contenteditable`, the script `src/editor.js` and the style `src/editor.css`. The check scenes test this script in the real web view. Run them after each change to the editor:
+
+```sh
+scripts/check-editor [<scene>...]
+```
+
+The script runs each scene whose name starts with `check-`, prints `ok` or `FAIL` for each scene, and exits with status 1 if a check fails. It must run outside the agent sandbox. `scripts/screenshot` also exits with status 1 when a check of a scene fails.
+
+A check scene uses these steps:
+
+- `Expect(js)`: a JavaScript expression in the open editor. A result that is not `true` fails the scene. Write `check || value` to see the value in the failure.
+- `Sends(markdown, sig)`: the next send of the open editor must have the HTML and text parts of this Markdown, from `markdown.rs`, and the signature from `signature.rs`. `Sig::Default` is the signature of `demo.rs`, `Sig::Removed` is no signature, and `Sig::Edited(text)` is an edited signature that contains the text.
+- `Native(key)`: a real AppKit key event, such as `cmd-b`, or `text:` and the characters. It tests the key path from AppKit through GPUI to the page.
+
+| Scene | Checks |
+| --- | --- |
+| `check-rules` | Each Markdown input rule, typed key by key, and its output |
+| `check-keys` | `⌘B`, `⌘I`, `⌘K` with and without a selection, `⌘Z`, `⌘⇧Z`, `⌘A`, Tab, Shift-Tab and Escape |
+| `check-output` | The output of a body with each format |
+| `check-output-long` | The output of a long body |
+| `check-signature-edited` | A signature that the user edited is sent as edited |
+| `check-signature-removed` | `⌘⇧S` removes the signature, and the mail has none |
+| `check-signature-deleted` | A signature that the user selected and deleted is not sent |
+| `check-signature-late` | A signature that arrives after the composer opened goes at the end |
+| `check-signature-late-removed` | A late signature does not go in after `⌘⇧S` |
+| `check-hostile-signature` | A signature with script, `onerror`, a `javascript:` link, an iframe, a meta refresh, a form and `</script>` runs no script and keeps its text |
+| `check-csp` | The page runs no injected script and cannot navigate or open a window |
+| `check-paste` | Pasted HTML loses its styles and hostile parts. Pasted text keeps its lines |
+| `check-reply` | The parts of a reply, `⌘⇧S`, and the signature after a send and in the next thread |
+| `check-native-keys` | Real key events: text, `⌘B`, an input rule, Enter, `⌘K` and `⌘↵` |
+
+`⌘C`, `⌘X` and `⌘V` from the pasteboard have no check, because a check would change the pasteboard of the developer. `check-paste` calls the paste function of the script directly.
 
 ## Limits of the capture
 
 - The image is the window as macOS shows it, with the mail web view and the traffic lights. A process can capture its own window without the Screen Recording permission.
 - An image has 2560 × 1600 pixels on a Retina display. The window has 1280 × 800 points.
 - The traffic lights are grey, because a capture never makes its app active. This is not a defect of the app.
-- The mouse pointer is never over the window, so an image shows no hover state.
+- A capture can show a hover state when the real pointer is over the position of the hidden window. Use `Hover` for the hover state of a row.
 - GPUI does not draw a window outside the displays on its own. The capture draws a frame after each step and while it settles (`draw` in `src/ui/scenes.rs`).
 - The dates in the list are relative to today. The text of an older date changes each day.
-- Before the first step, a scene waits until the snapshot of the signature is ready, so that the compose scenes show the signature as an image.
+- Before a step, a scene waits until the page of the open editor is ready. In a capture, the app prints the time from the start of the composer to the ready page.
+- macOS reports a window outside all displays as occluded, and WebKit then stops to paint. In a capture only, the app calls the private WebKit method `_setWindowOcclusionDetectionEnabled:` on each editor web view, and hides and shows it once (`keep_painting` in `src/editor.rs`). The app never calls it outside a capture.
+- A capture window is never active, so GPUI sends it no focus events. The editor takes the keys when the app focuses it, and not only in its focus event.
+- The headless tests have no web view. There, the editor is a GPUI text area, so `cargo test` does not test `editor.js`. Only the check scenes test it.
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".
 - If a scene does not finish in 20 seconds, the app prints the step where it stopped and exits with status 1.

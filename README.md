@@ -68,17 +68,14 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - A click on a link opens the default browser.
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
 
-## Signature rendering
+## Editor
 
-A native web view draws above all other content of the window, so the compose dialog cannot show one between its fixed header and footer. When the signature loads, a web view outside the window renders it once, and the dialog shows a snapshot of that page as an image. The page has these rules:
+The body of a new message and the reply box are one editor: a web view with an editable page. Your signature is part of that page. You can edit it there, and the mail has it as you edited it. The page has these rules:
 
-- JavaScript is off.
-- A Content-Security-Policy blocks all network loads except images. Remote `https:` images in the signature load without a prompt, because the signature is your own content.
-- Nothing in the page can navigate it. A click on a link in the dialog does nothing.
-- Fax waits up to 3 seconds for remote images. After that, the snapshot shows what has loaded.
-- The layout is at most 600 points wide. A wider signature is cut at the right edge.
-
-If the snapshot fails, or if you open a message before it is ready, the dialog shows the signature as text.
+- The page has no script source. Only the editor script of the app runs. A Content-Security-Policy blocks all other script and all network loads except `https:` images and data URLs.
+- Nothing in the page can navigate it or open a window.
+- The editor removes script, frames, forms, event attributes and unsafe links from the signature and from pasted HTML. Pasted HTML also loses its styles.
+- The fonts are part of the app.
 
 ## New messages
 
@@ -86,11 +83,11 @@ Press `c` or click the pen icon to write a new message.
 
 - **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
 - **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh, up to 500 messages, the oldest first. A refresh that has more to read continues the next day. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file. Arrow keys select a suggestion. Enter or Tab adds it.
-- **Markdown.** The body is a Markdown editor that shows the formatting as you type: `**bold**` or `__bold__`, `*italic*` or `_italic_`, `` `code` ``, links, `#` headings, `-` and `1.` lists, `>` quotes and fenced code blocks. Fax sends the body as HTML with a plain-text alternative. Raw HTML in the body is sent as text. An underscore in a word, as in `snake_case`, stays as text.
-- **Signature.** Fax reads your default Gmail signature and shows it below the body, as Gmail shows it, on a white card. Click the `×` next to it, or press `⌘⇧S`, to leave it out of this message. The sent mail has the signature HTML unchanged. The plain-text part has the signature as lines of text, with each link as `text (url)`.
+- **Markdown.** Markdown that you type becomes formatting: `**bold**` or `__bold__`, `*italic*` or `_italic_`, `` `code` ``, `[text](url)` links, `#` headings, `-` and `1.` lists, `>` quotes and ```` ``` ```` code blocks. `⌘B`, `⌘I` and `⌘K` also format. Fax sends the body as HTML with a plain-text alternative. An underscore in a word, as in `snake_case`, stays as text.
+- **Signature.** Fax reads your default Gmail signature and puts it at the end of the body. In dark mode, it is on a white card. Press `⌘⇧S`, or select it and delete it, to leave it out of this message. If the signature loads after you opened the message, Fax adds it at the end, but not after you removed it. The sent mail has the signature HTML as you left it. The plain-text part has the signature as lines of text, with each link as `text (url)`.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
 
-The reply box below an open thread shows the same signature, cut to its first 96 points. Click the `×` or press `⌘⇧S` to leave it out of this reply. After a send, or when you open another thread, the signature shows again. The reply box is plain text, but Fax sends it as a new message is sent: Markdown becomes HTML, each line break stays a line break, and the signature follows the text. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
+The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
 ## Thread actions
 
@@ -141,7 +138,7 @@ In a new message:
 - Fax does not show or send attachments.
 - Fax does not search.
 - Fax does not save drafts. A closed message is gone.
-- The reply box has no Markdown editor, no reply all and no forward. A reply does not quote the original mail.
+- The reply box has no reply all and no forward. A reply does not quote the original mail.
 
 ## Development
 
