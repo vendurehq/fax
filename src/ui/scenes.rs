@@ -81,6 +81,10 @@ pub enum Step {
     /// Show the file with this name in the open composer as a forwarded
     /// file whose bytes did not load.
     Fails(&'static str),
+    /// Put in the smart filters of the fixture, with the answers of demo mode.
+    Filters,
+    /// Open the view of the smart filter with this id.
+    Filter(u32),
 }
 
 /// The signature that `Sends` expects.
@@ -500,6 +504,31 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "select-all-mail",
         steps: &[AllMail, Press("cmd-a")],
+    },
+    // Smart filters.
+    Scene {
+        name: "smart-view",
+        steps: &[Filters, Filter(1), Open("flight")],
+    },
+    Scene {
+        name: "smart-preview",
+        steps: &[Filters, Filter(2), Open("invoice")],
+    },
+    Scene {
+        name: "smart-more",
+        steps: &[Filters, Open("contract"), Press("m")],
+    },
+    Scene {
+        name: "smart-new",
+        steps: &[Open("weekly"), Press("m"), Press("enter"), Type("Newsletters")],
+    },
+    Scene {
+        name: "smart-editor",
+        steps: &[Filters, Filter(1), Open("flight"), Press("shift-m")],
+    },
+    Scene {
+        name: "smart-not-this",
+        steps: &[Filters, Filter(1), Open("club"), Press("n")],
     },
 ];
 
@@ -1373,6 +1402,11 @@ fn play(
         })?,
         Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
         AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
+        Filters => this.update(cx, |fax, cx| {
+            fax.demo_filters();
+            cx.notify();
+        })?,
+        Filter(id) => this.update(cx, |fax, cx| fax.set_view(super::View::Smart(*id), cx))?,
         Older(count) => this.update(cx, |fax, cx| fax.show_older(*count, cx))?,
         ListEnd => this.update(cx, |fax, cx| {
             fax.list.scroll_to_end();

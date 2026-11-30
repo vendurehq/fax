@@ -96,42 +96,66 @@ impl Triage {
     }
 }
 
-fn request_body(me: &str, message: &Message) -> Value {
+/// The mail as Jev reads it: the newest message of a thread. Smart filters add their
+/// examples to this state.
+pub fn state(me: &str, message: &Message) -> serde_json::Map<String, Value> {
     let body: String = message.body.chars().take(BODY_CHARS).collect();
+    let state = json!({
+        "mailbox_owner": me,
+        "from": format!("{} <{}>", message.from_name, message.from_email),
+        "to": message.to,
+        "subject": message.subject,
+        "body": body,
+    });
+    match state {
+        Value::Object(state) => state,
+        _ => unreachable!("the state is an object"),
+    }
+}
+
+/// The two triage questions.
+pub fn questions() -> serde_json::Map<String, Value> {
     let categories: serde_json::Map<String, Value> = Category::ALL
         .iter()
         .map(|category| (category.key(), json!(category.description())))
         .collect();
-    json!({
-        "model": MODEL,
-        "state": {
-            "mailbox_owner": me,
-            "from": format!("{} <{}>", message.from_name, message.from_email),
-            "to": message.to,
-            "subject": message.subject,
-            "body": body,
-        },
-        "questions": {
-            "action": {
-                "type": "noul",
-                "instructions": "Does this email need an action from the mailbox owner?",
-                "criteria": {
-                    "true": "A person or a process waits for the mailbox owner to reply, decide, \
-                             approve, sign, pay, schedule, review or complete a task.",
-                    "false": "The email is for information only, is automated or bulk mail, or \
-                              any requested action is optional, such as a marketing call to action.",
-                },
-            },
-            "category": {
-                "type": "choice",
-                "instructions": "Which category describes this email best?",
-                "criteria": categories,
+    let questions = json!({
+        "action": {
+            "type": "noul",
+            "instructions": "Does this email need an action from the mailbox owner?",
+            "criteria": {
+                "true": "A person or a process waits for the mailbox owner to reply, decide, \
+                         approve, sign, pay, schedule, review or complete a task.",
+                "false": "The email is for information only, is automated or bulk mail, or \
+                          any requested action is optional, such as a marketing call to action.",
             },
         },
-    })
+        "category": {
+            "type": "choice",
+            "instructions": "Which category describes this email best?",
+            "criteria": categories,
+        },
+    });
+    match questions {
+        Value::Object(questions) => questions,
+        _ => unreachable!("the questions are an object"),
+    }
 }
 
-fn parse_response(response: &Value) -> Result<Triage> {
+/// A request with the model, the state and the questions.
+pub fn request(
+    state: serde_json::Map<String, Value>,
+    questions: serde_json::Map<String, Value>,
+) -> Value {
+    json!({"model": MODEL, "state": state, "questions": questions})
+}
+
+#[cfg(test)]
+fn request_body(me: &str, message: &Message) -> Value {
+    request(state(me, message), questions())
+}
+
+pub fn parse_response(response: &Value) -> Result<Triage> {
     let answers = &response["answers"];
     let action = answers["action"]["noul"]
         .as_f64()
@@ -146,23 +170,22 @@ fn parse_response(response: &Value) -> Result<Triage> {
     Ok(Triage { action, category })
 }
 
-/// Blocks. Retries when the API is rate limited (429) or overloaded (529).
-pub fn triage(api_key: &str, me: &str, message: &Message) -> Result<Triage> {
-    let body = request_body(me, message);
+/// Send a request and give the response. Blocks. Retries when the API is rate
+/// limited (429) or overloaded (529).
+pub fn ask(api_key: &str, body: &Value) -> Result<Value> {
     let mut attempt = 0;
     loop {
         let response = net::agent()
             .post(URL)
             .header("Authorization", format!("Bearer {api_key}"))
-            .send_json(&body);
+            .send_json(body);
         let busy = matches!(&response, Ok(r) if matches!(r.status().as_u16(), 429 | 529));
         if busy && attempt < 4 {
             attempt += 1;
             std::thread::sleep(Duration::from_millis(500 << attempt));
             continue;
         }
-        let response: Value = net::json(response)?;
-        return parse_response(&response);
+        return net::json(response);
     }
 }
 
