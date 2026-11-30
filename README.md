@@ -77,27 +77,27 @@ The client ID and the secret come from the same source. A source with an ID and 
 
 ### Builds with a Google client
 
-A build can carry the client of an organization, so that its users do not do the setup:
+A release of GitHub has no Google client, and each user does the Google setup above. For a private build on your Mac, a build can carry the client of an organization, so that its users do not do the setup:
 
 ```sh
 FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 ```
 
-`cargo build` reads the two variables at compile time and puts the values into the binary. Cargo builds again when they change. The script prints only "set" or "not set" for each value. The binary contains the values, and `strings` shows them. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization.
+`cargo build` reads the two variables at compile time and puts the values into the binary. Cargo builds again when they change. The script prints only "set" or "not set" for each value. The binary contains the values, and `strings` shows them. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization. Never put the two values into a secret of the repository: the repository is public, so each person can download a release, and each signed-in GitHub user can download the artifacts of a run.
 
 `scripts/build-app` writes `dist/Fax.app` with an `Info.plist` and the license files, and signs it. Its variables:
 
 | Variable | Use |
 | --- | --- |
-| `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of the build. Set both or neither. |
+| `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of a private build. Set both or neither. |
 | `FAX_BUNDLE_ID` | The bundle identifier. Default `io.vendure.fax`. |
 | `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
 | `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
 | `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |
 
-The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It runs the script with the repository secrets `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET`, and uploads `Fax.zip`. In a public repository, each signed-in GitHub user can download the artifacts of a run. The artifact stays for 1 day.
+The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the binary contains one.
 
-The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. The repository has no app icon yet.
+The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. When `assets/icon/Fax.icns` is in the repository, `scripts/build-app` puts it into the bundle.
 
 ## Jev
 
@@ -131,6 +131,20 @@ Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then 
 - **Release text.** Fax does not show the text of a release. It reads only the tag, the page link and the state.
 - **Private repository.** GitHub answers 404 to a request without a token for a private repository ([Troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)). Fax then shows nothing. So the check works only when the repository is public.
 - Demo mode, a capture and a test build send no update request. The settings dialog shows the version of Fax.
+
+### Install a release
+
+1. On the [release page](https://github.com/vendurehq/fax/releases/latest), download `Fax-<version>.dmg`. `SHA256SUMS` has its SHA-256: `shasum -a 256 Fax-<version>.dmg`.
+2. Open the disk image and drag `Fax.app` to the `Applications` link.
+3. Open Fax. The release has no Google client, so Fax shows the setup screen. Do the [Google setup](#google-setup) and type the client ID and the client secret. Fax saves them in `config.json` with mode 0600.
+
+The project has no Apple Developer ID, so a release has an ad-hoc signature, and macOS blocks it at the first start. On macOS 15 and later, the Control-click override is gone ([Apple](https://developer.apple.com/news/?id=saqachfa)). Open the app one time, then open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax. Or remove the quarantine attribute in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Fax.app
+```
+
+Do this only for an app that you downloaded from the release page of `vendurehq/fax`.
 
 ## Triage
 
