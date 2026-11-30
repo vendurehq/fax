@@ -101,6 +101,12 @@ pub enum Step {
     Setup,
     /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
     JevOff,
+    /// Set the Undo Send hold to this many seconds. Demo mode starts with 0 (off).
+    UndoSend(u64),
+    /// End each Undo Send hold now, as its timer does.
+    Release,
+    /// Start as after a quit while this many messages were in the hold.
+    Unsent(usize),
 }
 
 /// The signature that `Sends` expects.
@@ -705,6 +711,53 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "filters",
         steps: &[Press("shift-f")],
+    },
+    // Undo Send.
+    Scene {
+        name: "undo-send",
+        steps: &[
+            UndoSend(10),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "undo-send-reopened",
+        steps: &[
+            UndoSend(10),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-enter"),
+            Press("z"),
+        ],
+    },
+    Scene {
+        name: "undo-send-failed",
+        steps: &[
+            UndoSend(10),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks, I will check."),
+            Press("cmd-enter"),
+            Release,
+        ],
+    },
+    Scene {
+        name: "undo-send-quit",
+        steps: &[Unsent(1)],
+    },
+    Scene {
+        name: "undo-send-settings",
+        steps: &[UndoSend(20), Press("cmd-,")],
     },
 ];
 
@@ -1419,6 +1472,40 @@ pub const CHECKS: &[Scene] = &[
         name: "check-draft-hostile",
         steps: &[Drafts, OpenDraft("r-invoice"), Expect(CLEAN), Expect(NO_REMOTE)],
     },
+    // Undo Send: Undo brings the message back with each part, and the send after
+    // the hold has them.
+    Scene {
+        name: "check-undo-send",
+        steps: &[
+            UndoSend(10),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Held"),
+            Press("tab"),
+            Body(BODY),
+            Press("cmd-enter"),
+            Press("z"),
+            Expect("!!document.querySelector('[data-fax-signature]')"),
+            Sends(BODY, Sig::Default),
+            Mail(&["To: maya.okafor@example.com\r\n", "Subject: Held\r\n", "!X-Fax-Draft"]),
+            Press("cmd-enter"),
+            Release,
+        ],
+    },
+    // A reply in the hold: the send after the hold goes into the thread.
+    Scene {
+        name: "check-undo-send-reply",
+        steps: &[
+            UndoSend(5),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks, I will check."),
+            Mail(&["threadId: contract\r\n", "Subject: Re: Contract review before Friday\r\n", "In-Reply-To: <contract-2@example.com>\r\n"]),
+            Press("cmd-enter"),
+            Release,
+        ],
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static Scene> {
@@ -1786,6 +1873,14 @@ fn play(
         JevOff => this.update(cx, |fax, cx| {
             fax.setup.demo_key = None;
             cx.notify();
+        })?,
+        UndoSend(seconds) => this.update(cx, |fax, _| fax.drafts.undo_send = *seconds)?,
+        Release => this.update(cx, |fax, cx| fax.release_holds(cx))?,
+        Unsent(count) => this.update(cx, |fax, cx| {
+            for n in 0..*count {
+                fax.drafts.held.add(&format!("r-held-{n}"), 0);
+            }
+            fax.unsent_at_start(cx);
         })?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }

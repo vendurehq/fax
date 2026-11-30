@@ -338,6 +338,17 @@ Fax saves each new message, each answer and the text of the reply box as a Gmail
 - **Conflicts.** Before each update, Fax compares the draft in Gmail with the last version that it saved. If you changed the draft in another app, Fax asks: open the Gmail version, or keep yours. If the draft was sent or discarded in another app, Fax offers to save your text as a new draft.
 - **Quota.** The first save costs 10 units. Each next save costs 20: 5 for a list and 15 for the update. One hour of continuous writing costs about 2,400 units, far below the limit of 6,000 units per minute. Each update uploads the files again. Open costs 20 units. The count costs 1 unit at each sync.
 
+## Undo Send
+
+After `⌘↵`, Fax holds the message for 10 seconds before it sends it. A notice says "Sending…". Press `z` or click **Undo** to stop the send: the message opens again in the composer, with its recipients, text, signature, quote and files.
+
+- **Setting.** In the settings (`⌘,`), choose Off, 5, 10, 20 or 30 seconds. Fax writes `"undo_send_seconds"` to `config.json`. Off sends at once, as before.
+- **The message is safe.** At `⌘↵`, Fax saves the message as a Gmail draft (`drafts.create` or `drafts.update`). At the end of the hold, it sends that draft (`drafts.send`). Gmail web and the phone show the draft in Drafts while the hold runs.
+- **Quit in the hold.** Fax never sends after it closed. The message stays a draft. `~/Library/Application Support/fax/held.json` keeps the draft id and the time of each held message, with mode 0600 and no subject, address or text. At the next start, a notice says that the message was not sent, and `o` opens Drafts. Sign-out deletes the file.
+- **Failed send.** The draft stays. The notice says "Not sent. The message is in Drafts", and `o` or **Open** opens the message again.
+- **Why in Fax.** The Gmail API has no method to take back a sent message. So the hold is in Fax only, as in Gmail web, where it is in the browser.
+- **Quota.** The save costs 10 units, or 20 for a draft that exists (5 for a list and 15 for the update). The send costs 100. Undo costs nothing.
+
 ## Thread actions
 
 The header of an open thread has buttons for archive, spam, delete, the read mark, labels and the star. Their tooltips name the key. On a row, archive, delete and the read mark show when the pointer is on it. A click on them does not open the thread.
@@ -386,7 +397,8 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⇧F` | Filters |
 | `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
-| `z` | Undo the last action while its notice shows |
+| `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send |
+| `o` | While a notice about a message that was not sent shows: open the message, or Drafts |
 | `r` | Reply to the newest message in the reply box |
 | `a` | Reply all to the newest message |
 | `f` | Forward the newest message |
@@ -398,7 +410,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘R` | Sync |
-| `⌘,` | Settings: add or remove the Jev key, the update check |
+| `⌘,` | Settings: add or remove the Jev key, the Undo Send time, the update check |
 | `⌘⇧U` | Check for updates. While the update notice shows: open the release page |
 | `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
