@@ -5269,6 +5269,32 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_filter_editor_makes_a_label_with_the_name_of_the_filter(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "m");
+        press(cx, window, "enter");
+        let chip = |cx: &mut TestAppContext, text: &str| {
+            cx.update_window(window, |_, window, cx| window.input(text, cx)).unwrap();
+            cx.read(|cx| fax.read(cx).new_label_name(cx))
+        };
+        // A label has this name, so there is no chip to make it.
+        assert_eq!(chip(cx, "Travel"), None);
+        assert_eq!(chip(cx, " plans").as_deref(), Some("Travel plans"));
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.new_filter_label(window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let label = fax.user_labels.iter().find(|l| l.name == "Travel plans").unwrap();
+            assert_eq!(fax.smart.editor.as_ref().unwrap().label.as_ref(), Some(&label.id));
+            // The thread gets the label only when the filter is on and saved.
+            assert!(!fax.threads.iter().any(|t| t.has_label(&label.id)));
+        });
+    }
+
+    #[gpui_kit::test]
     fn escape_closes_the_filter_editor_and_a_deleted_filter_leaves(cx: &mut TestAppContext) {
         let (window, fax) = with_filter(cx);
         cx.update(|cx| {

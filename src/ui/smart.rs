@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::kbd;
+use super::label_edit::{Apply, check_name};
 use super::{
     Change, Fax, View, dot, icon, icon_button, label_color, pill, primary_button, with_tip,
 };
@@ -569,6 +570,20 @@ impl Fax {
         cx.notify();
     }
 
+    /// The name of the filter in the editor, when Gmail can take it for a new label.
+    pub(super) fn new_label_name(&self, cx: &App) -> Option<String> {
+        let editor = self.smart.editor.as_ref()?;
+        check_name(&editor.name.read(cx).value(), &self.user_labels, None).ok()
+    }
+
+    /// Make a Gmail label with the name of the filter in the editor. The editor
+    /// chooses it when Gmail gives its id.
+    pub(super) fn new_filter_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(name) = self.new_label_name(cx) {
+            self.create_label(name, None, Some(Apply::SmartEditor), window, cx);
+        }
+    }
+
     // ---- demo ----
 
     /// Demo mode has no Jev. A filter matches a fixture thread when a word of its
@@ -943,6 +958,16 @@ impl Fax {
                     }
                 }))
             });
+        let new_label = self.new_label_name(cx).map(|name| {
+            choice(
+                "smart-label-new".into(),
+                format!("New label “{name}”").into(),
+                false,
+                None,
+            )
+            .child(icon("plus", p.text_tertiary))
+            .on_click(cx.listener(|this, _, window, cx| this.new_filter_label(window, cx)))
+        });
         let examples = editor.examples.iter().map(|example| {
             let thread_id = example.thread_id.clone();
             let subject: SharedString = self
@@ -1079,6 +1104,7 @@ impl Fax {
                     .flex_wrap()
                     .gap_2()
                     .children(labels)
+                    .children(new_label)
                     .into_any_element(),
             ))
             .child(

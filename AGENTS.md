@@ -89,7 +89,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `smart-view` | The view of the smart filter "Trips", which is on and adds the label Travel, with the flight open |
 | `smart-preview` | The view of the smart filter "Money" in preview, with the probabilities of Jev |
 | `smart-more` | "More like this" (`m`) on an open thread: the filters and "New smart filter…" |
-| `smart-new` | A new smart filter from an open thread, with a name typed |
+| `smart-new` | A new smart filter from an open thread, with a name typed and the chip that makes a label with that name |
 | `smart-editor` | The editor of "Trips" (`⇧M`): description, example, mode and label |
 | `smart-not-this` | "Not this" (`n`) on a wrong match of "Trips": the thread leaves, and the notice with Undo |
 | `label-create` | The label picker with a name that no label has: the row "Create label" |
