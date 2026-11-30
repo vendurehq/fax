@@ -59,6 +59,9 @@ pub enum Step {
     /// `Draft::readable` gives them. A text that starts with `!` must not
     /// be in it. A capture with another message fails.
     Mail(&'static [&'static str]),
+    /// Show the attachment with this name in the open thread as a save that
+    /// still loads. No request goes out.
+    Busy(&'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -334,6 +337,34 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "forward-attachments",
         steps: &[Open("invoice"), Press("f")],
+    },
+    // Attachments: the rows below the mail, the file list (`v`), an inline
+    // `cid:` image, a save that loads, and the notice after a save.
+    Scene {
+        name: "attachments",
+        steps: &[Open("roadmap")],
+    },
+    Scene {
+        name: "attachments-list",
+        steps: &[Open("roadmap"), Press("v")],
+    },
+    Scene {
+        name: "inline-image",
+        steps: &[Open("receipt")],
+    },
+    Scene {
+        name: "attachment-busy",
+        steps: &[Open("roadmap"), Press("v"), Busy("brand-assets.zip")],
+    },
+    Scene {
+        name: "attachment-saved",
+        steps: &[
+            Open("roadmap"),
+            Press("v"),
+            Type("checklist"),
+            Press("cmd-enter"),
+            Press("escape"),
+        ],
     },
 ];
 
@@ -1057,6 +1088,7 @@ fn play(
             let next = this.read_with(cx, |fax, _| fax.outbox.len())?;
             checks.mails.borrow_mut().push((next, texts));
         }
+        Busy(name) => this.update(cx, |fax, cx| fax.show_busy(name, cx))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

@@ -188,6 +188,8 @@ pub(super) struct Notice {
     pub(super) text: SharedString,
     /// The action that "Undo" reverses.
     pub(super) undo: Option<u64>,
+    /// The saved file that "Show in Finder" shows.
+    pub(super) reveal: Option<std::path::PathBuf>,
     _hide: Task<()>,
 }
 
@@ -430,8 +432,17 @@ impl Fax {
             id,
             text: text.into(),
             undo,
+            reveal: None,
             _hide: hide,
         });
+    }
+
+    /// A notice with "Show in Finder" for the file at `path`.
+    pub(super) fn show_reveal(&mut self, text: String, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.show_notice(text, None, cx);
+        if let Some(notice) = &mut self.notice {
+            notice.reveal = Some(path);
+        }
     }
 
     /// The notice at the bottom of the list column. The list is GPUI content, so the
@@ -445,7 +456,7 @@ impl Fax {
             .gap(px(12.))
             .h(px(36.))
             .pl(px(12.))
-            .pr(px(if notice.undo.is_some() { 4. } else { 12. }))
+            .pr(px(if notice.undo.is_some() || notice.reveal.is_some() { 4. } else { 12. }))
             .rounded(theme::RADIUS_8)
             .border_1()
             .border_color(p.border_strong)
@@ -468,6 +479,24 @@ impl Fax {
                         .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
                         .child("Undo")
                         .child(kbd("Z", p)),
+                )
+            })
+            .when(notice.reveal.is_some(), |notice| {
+                notice.child(
+                    div()
+                        .id("notice-reveal")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(theme::RADIUS_6)
+                        .font_weight(theme::WEIGHT_MEDIUM)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_click(cx.listener(|this, _, _, cx| this.reveal_saved(cx)))
+                        .child("Show in Finder")
+                        .child(kbd("⌥⌘R", p)),
                 )
             });
         Some(
@@ -572,7 +601,8 @@ mod tests {
             references: String::new(),
             reply_to: String::new(),
             cc: String::new(),
-            attachment_names: Vec::new(),
+            attachments: Vec::new(),
+            has_attachment: false,
         };
         Thread {
             id: "t".into(),

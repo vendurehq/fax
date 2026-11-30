@@ -29,6 +29,7 @@ use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
 mod actions;
+mod files;
 mod labels;
 mod respond;
 pub mod scenes;
@@ -238,6 +239,8 @@ pub struct Fax {
     next_action: u64,
     notice: Option<actions::Notice>,
     picker: Option<labels::Picker>,
+    /// The attachments of the open thread.
+    files: files::Files,
     /// Demo mode: all fixture threads. A view shows those that have its label.
     fixture: Option<Vec<Thread>>,
     /// A scene shows the hover actions of this row. A capture has no pointer.
@@ -310,6 +313,7 @@ impl Fax {
             next_action: 0,
             notice: None,
             picker: None,
+            files: files::Files::default(),
             fixture: None,
             hovered: None,
             outbox: Vec::new(),
@@ -1224,20 +1228,25 @@ impl Fax {
         if self.web.is_none() {
             let weak = cx.weak_entity();
             let async_cx = window.to_async(cx);
-            // The handler runs outside of GPUI updates, as the IPC of the editor.
-            let link = move |url: String| {
+            // The handler runs on the main thread, outside of GPUI updates.
+            // Each handler checks the token of the page and ignores other URLs.
+            let on_link = move |url: String| {
                 let weak = weak.clone();
                 async_cx
                     .spawn(async move |cx| {
-                        weak.update_in(cx, |this, window, cx| this.mail_link(&url, window, cx))
+                        weak.update_in(cx, |this, window, cx| {
+                            this.file_link(&url, window, cx);
+                            this.mail_link(&url, window, cx);
+                        })
                             .ok();
                     })
                     .detach();
             };
-            self.web = WebView::build(mail_web_view(link), window, cx)
+            self.web = WebView::build(mail_web_view(on_link), window, cx)
                 .ok()
                 .map(|web| cx.new(|_| web));
         }
+        self.load_images(cx);
         self.load_mail(cx);
         if self.partial(id) {
             self.load_thread(id, cx);
@@ -1339,23 +1348,30 @@ impl Fax {
             },
         );
         if self.selected.as_deref() == Some(&id) {
+            self.load_images(cx);
             self.load_mail(cx);
         }
         self.quotes_loaded(&id, cx);
         cx.notify();
     }
 
-    /// Put the selected thread into the web view.
-    fn load_mail(&self, cx: &App) {
+    /// Put the selected thread into the web view. Each page has a new token for
+    /// its attachment rows.
+    fn load_mail(&mut self, cx: &App) {
+        self.files.token = files::token();
+        let page = mail_html::Page {
+            token: &self.files.token,
+            inline: &self.files.inline,
+        };
         if let (Some(web), Some(thread)) = (&self.web, self.selected_thread()) {
             let page = if self.partial(&thread.id) {
                 let mut loading = thread.clone();
                 for message in &mut loading.messages {
                     message.body = "Loading…".into();
                 }
-                mail_html::document(&loading, self.images, short_date)
+                mail_html::document(&loading, self.images, short_date, &page)
             } else {
-                mail_html::document(thread, self.images, short_date)
+                mail_html::document(thread, self.images, short_date, &page)
             };
             if let Err(error) = web.read(cx).raw().load_html(&page) {
                 eprintln!("web view: {error}");
@@ -1615,6 +1631,9 @@ impl Fax {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if modifiers.platform && modifiers.alt && key == "r" {
+            return self.reveal_saved(cx);
+        }
         if modifiers.platform && key == "r" {
             return self.sync(cx);
         }
@@ -1642,6 +1661,7 @@ impl Fax {
             ("a", false, Some(_)) => self.respond(Respond::ReplyAll, None, window, cx),
             ("f", false, Some(_)) => self.respond(Respond::Forward, None, window, cx),
             ("l", false, Some(_)) => self.open_labels(window, cx),
+            ("v", false, Some(_)) => self.open_files(window, cx),
             (key, shift, Some(id)) => {
                 let Some(kind) = self.key_action(key, shift) else {
                     return;
@@ -1673,6 +1693,9 @@ impl Fax {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             return self.close_labels(window, cx);
+        }
+        if self.files.picker.is_some() {
+            return self.close_files(window, cx);
         }
         self.focus.focus(window, cx);
     }
@@ -1737,9 +1760,10 @@ fn triage_thread(
 }
 
 /// A web view for untrusted mail: no JavaScript, and links open in the
-/// default browser instead of in the view. A `fax:` link is a control of a
-/// message header and goes to `link`.
-fn mail_web_view(link: impl Fn(String) + 'static) -> WebViewBuilder<'static> {
+/// default browser instead of in the view. A link to an attachment and a
+/// `fax:` link of a message header go to `on_link`, which checks the token
+/// of the page.
+fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> {
     fn open_outside(url: &str) -> bool {
         let external = ["http://", "https://", "mailto:"]
             .iter()
@@ -1752,8 +1776,8 @@ fn mail_web_view(link: impl Fn(String) + 'static) -> WebViewBuilder<'static> {
     WebViewBuilder::new()
         .with_javascript_disabled()
         .with_navigation_handler(move |url| {
-            if url.starts_with("fax:") {
-                link(url);
+            if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
+                on_link(url);
                 return false;
             }
             !open_outside(&url)
@@ -2440,6 +2464,9 @@ impl Fax {
                     .when(thread.starred(), |line| {
                         line.child(icon("star-fill", p.yellow).size(px(12.)))
                     })
+                    .when(thread.has_attachment(), |line| {
+                        line.child(icon("paperclip", p.text_tertiary).size(px(12.)))
+                    })
                     .child(hide_on_hover(
                         div()
                             .flex_none()
@@ -2580,6 +2607,15 @@ impl Fax {
                     "Labels",
                     "L",
                 ))
+                .when(!files::listed_in(thread).is_empty(), |header| {
+                    header.child(with_tip(
+                        icon_button("header-files", "paperclip", p).on_click(
+                            cx.listener(|this, _, window, cx| this.open_files(window, cx)),
+                        ),
+                        "Attachments",
+                        "V",
+                    ))
+                })
                 .child(self.action_button("header", &thread.id, star_action(thread), p, cx))
                 .child(separator(p))
                 .child(
@@ -2705,7 +2741,10 @@ impl Render for Fax {
         // The native web view draws above all GPUI content, so hide it
         // when no thread is open and while the composer covers the window.
         let visible =
-            self.selected_thread().is_some() && self.compose.is_none() && self.picker.is_none();
+            self.selected_thread().is_some()
+                && self.compose.is_none()
+                && self.picker.is_none()
+                && self.files.picker.is_none();
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
         }
@@ -2746,6 +2785,7 @@ impl Render for Fax {
             )
             .children(self.render_notice(p, cx))
             .children(self.render_labels(p, cx))
+            .children(self.render_files(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
@@ -2793,7 +2833,8 @@ mod tests {
                 references: String::new(),
                 reply_to: String::new(),
                 cc: String::new(),
-                attachment_names: Vec::new(),
+                attachments: Vec::new(),
+                has_attachment: false,
             }],
         }
     }
@@ -3596,7 +3637,15 @@ mod tests {
                 first.to = "me@example.com, Bob <bob@example.com>".into();
                 first.cc = "Cy <cy@example.com>".into();
                 first.rfc_id = "<a1@example.com>".into();
-                first.attachment_names = vec!["plan.pdf".into()];
+                first.attachments = vec![crate::gmail::Attachment {
+                    part_id: "1".into(),
+                    name: "plan.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    size: 4,
+                    content_id: None,
+                    inline: false,
+                    body: crate::gmail::AttachmentBody::Id("x".into()),
+                }];
                 let mut second = first.clone();
                 second.id = "a-2".into();
                 (second.from_name, second.from_email) = ("Me".into(), "me@example.com".into());
@@ -3605,7 +3654,7 @@ mod tests {
                 second.rfc_id = "<a2@example.com>".into();
                 second.references = "<a1@example.com>".into();
                 second.subject = "Re: Subject a".into();
-                second.attachment_names = Vec::new();
+                second.attachments = Vec::new();
                 thread.messages.push(second);
                 fax.fixture = Some(Vec::new());
             })
@@ -4054,5 +4103,81 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    fn with_attachments(fax: &mut Fax, id: &str) {
+        use crate::gmail::{Attachment, AttachmentBody};
+        let thread = fax.threads.iter_mut().find(|t| t.id == id).unwrap();
+        let file = |part: &str, name: &str, mime: &str| Attachment {
+            part_id: part.into(),
+            name: name.into(),
+            mime_type: mime.into(),
+            size: 4,
+            content_id: None,
+            inline: false,
+            body: AttachmentBody::Data(b"data".to_vec()),
+        };
+        let message = &mut thread.messages[0];
+        message.attachments = vec![
+            file("1", "report.pdf", "application/pdf"),
+            file("2", "tool.command", "application/octet-stream"),
+        ];
+        message.has_attachment = true;
+    }
+
+    #[gpui_kit::test]
+    fn only_the_rows_of_the_page_open_or_save_a_file(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| fax.update(cx, |fax, _| with_attachments(fax, "b")));
+        open(cx, window, "b");
+        let link = |cx: &mut TestAppContext, url: String| {
+            cx.update_window(window, |_, window, cx| {
+                fax.update(cx, |fax, cx| fax.file_link(&url, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let (token, message) = cx.read(|cx| {
+            let fax = fax.read(cx);
+            (fax.files.token.clone(), fax.selected_thread().unwrap().messages[0].id.clone())
+        });
+        let status = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).status.to_string());
+        assert_eq!(token.len(), 32);
+        let before = status(cx);
+        // A link in the mail does not know the token.
+        link(cx, format!("fax-attachment:{}/save/{message}/1", "0".repeat(32)));
+        link(cx, format!("fax-attachment:/open/{message}/1"));
+        assert_eq!(status(cx), before);
+        // A program file does not open.
+        link(cx, format!("fax-attachment:{token}/open/{message}/2"));
+        assert!(status(cx).starts_with("Fax does not open .command files"), "{}", status(cx));
+        // A test build writes no file.
+        link(cx, format!("fax-attachment:{token}/save/{message}/1"));
+        assert_eq!(status(cx), "Not saved: A test build saves no files");
+        link(cx, format!("fax-attachment:{token}/open/{message}/1"));
+        assert_eq!(status(cx), "Not opened: A test build opens no files");
+        cx.read(|cx| assert!(fax.read(cx).files.busy.is_empty()));
+        // A new page has a new token, and the old one does nothing.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.load_mail(cx)));
+        cx.read(|cx| assert_ne!(fax.read(cx).files.token, token));
+    }
+
+    #[gpui_kit::test]
+    fn the_file_list_opens_with_v_and_hides_the_mail(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "v");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.files.picker.is_none());
+            assert_eq!(fax.status, "No attachments");
+        });
+        cx.update(|cx| fax.update(cx, |fax, _| with_attachments(fax, "b")));
+        open(cx, window, "b");
+        cx.read(|cx| assert!(fax.read(cx).selected_thread().unwrap().has_attachment()));
+        press(cx, window, "v");
+        cx.read(|cx| assert!(fax.read(cx).files.picker.is_some()));
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).files.picker.is_none()));
     }
 }

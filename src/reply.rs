@@ -4,6 +4,7 @@
 
 use chrono::{Local, TimeZone};
 
+use crate::attachments;
 use crate::compose::{Recipient, address, parse_address, split_addresses};
 use crate::gmail::Message;
 use crate::mail_html::escape;
@@ -94,16 +95,20 @@ pub fn subject(kind: Respond, subject: &str) -> String {
     }
 }
 
-/// The file names of the attachments of `message`.
-pub fn attachment_names(message: &Message) -> &[String] {
-    &message.attachment_names
+/// The file names of the attachments of `message`, as its rows in the mail
+/// view show them: without the inline `cid:` images that the HTML shows.
+pub fn attachment_names(message: &Message) -> Vec<String> {
+    attachments::listed(message)
+        .into_iter()
+        .map(|attachment| attachment.name.clone())
+        .collect()
 }
 
 /// The attachments that a forward of `message` must add. Fax cannot send
 /// attachments yet, so a forward sends none of them and the composer says
 /// so. The lane that sends attachments adds them to the draft here.
 pub fn forwarded_attachments(message: &Message) -> Vec<String> {
-    attachment_names(message).to_vec()
+    attachment_names(message)
 }
 
 /// The date as Gmail writes it in a quote: `Mon, Nov 30, 2026 at 10:15 AM`.
@@ -273,7 +278,8 @@ mod tests {
             rfc_id: "<m@example.com>".into(),
             references: String::new(),
             reply_to: String::new(),
-            attachment_names: Vec::new(),
+            attachments: Vec::new(),
+            has_attachment: false,
         }
     }
 
@@ -425,5 +431,28 @@ mod tests {
             Quote::new(&m, Respond::Reply).html,
             "<table><tr><td>Hi</td></tr></table>"
         );
+    }
+
+    #[test]
+    fn a_forward_names_the_files_but_not_the_images_of_the_html() {
+        use crate::gmail::{Attachment, AttachmentBody};
+        let part = |id: &str, name: &str, mime: &str, cid: Option<&str>| Attachment {
+            part_id: id.into(),
+            name: name.into(),
+            mime_type: mime.into(),
+            size: 2_000,
+            content_id: cid.map(str::to_string),
+            inline: cid.is_some(),
+            body: AttachmentBody::Id("x".into()),
+        };
+        let mut m = message(("Ann", "ann@example.com"), ME, "");
+        m.html = Some("<img src=\"cid:logo@x\">".into());
+        m.attachments = vec![
+            part("1", "logo.png", "image/png", Some("logo@x")),
+            part("2", "plan.pdf", "application/pdf", None),
+            // An inline image that the HTML does not show is a file too.
+            part("3", "chart.png", "image/png", Some("chart@x")),
+        ];
+        assert_eq!(forwarded_attachments(&m), ["plan.pdf", "chart.png"]);
     }
 }

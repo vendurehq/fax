@@ -187,7 +187,8 @@ mod tests {
             references: String::new(),
             reply_to: String::new(),
             cc: String::new(),
-            attachment_names: Vec::new(),
+            attachments: Vec::new(),
+            has_attachment: false,
         }
     }
 

@@ -62,6 +62,11 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `reply-older` | Reply all from the control of the first message, with its quote open |
 | `forward` | Forward (`f`): empty To, `Fwd:` subject and the open forwarded header block |
 | `forward-attachments` | A forward of a mail with attachments, with the notice that they are not included |
+| `attachments` | A mail with five attachments of different types, one with a long name, below its body. Paperclips in the rows |
+| `attachments-list` | The file list (`v`) of that mail |
+| `inline-image` | An HTML mail with an inline `cid:` image and one attachment |
+| `attachment-busy` | The file list while a save loads its bytes |
+| `attachment-saved` | The notice after a save to Downloads, with "Show in Finder" |
 
 `cargo run -- --scenes` lists them.
 
@@ -76,7 +81,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Link(url)` and `Mail(lines)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Link(url)` and `Mail(lines)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
