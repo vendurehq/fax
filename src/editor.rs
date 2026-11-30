@@ -194,7 +194,8 @@ fn page() -> &'static str {
 fn properties(kind: Kind, p: Palette, dark: bool) -> String {
     let (padding, placeholder) = match kind {
         Kind::Compose => ("16px 24px 24px", "Write your message. Markdown works."),
-        // The text starts on the left edge of the mail text. See `REPLY_INSET`.
+        // The reply box has the edges of the mail column, as the card of an
+        // HTML mail has.
         Kind::Reply => ("6px 6px 8px", "Write a reply…"),
     };
     let colors = [

@@ -15,12 +15,14 @@ use std::collections::HashMap;
 use crate::attachments;
 use crate::gmail::{Message, Thread};
 
-/// The width of the mail column, in points.
+/// The width of the content of the mail column, in points, without the
+/// side padding. The card of an HTML mail has this width.
 pub const COLUMN_WIDTH: f32 = 760.;
 /// The side padding of the mail column.
 pub const COLUMN_PADDING: f32 = 32.;
 /// The width of the scrollbar. The page sets it, so it does not change with
-/// the system setting "Show scroll bars".
+/// the system setting "Show scroll bars". The page always keeps this room,
+/// also when it does not scroll, as `mail_row` in `ui.rs` does.
 pub const SCROLLBAR_WIDTH: f32 = 10.;
 
 /// Colors are the Vendure tokens of the panel in `theme.rs`: `--bg` is
@@ -36,6 +38,7 @@ const STYLE: &str = r#"
     --border: rgba(255, 255, 255, 0.075); --muted: rgba(238, 241, 243, 0.06);
     --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(238, 241, 243, 0.03); }
 }
+html { overflow-y: scroll; }
 ::-webkit-scrollbar { width: 10px; background: transparent; }
 ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
   background: var(--scrollbar) padding-box; }
@@ -356,7 +359,7 @@ mod tests {
             "max-width: {COLUMN_WIDTH}px; margin: 0 auto; padding: 0 {COLUMN_PADDING}px"
         )));
         assert!(STYLE.contains(&format!(
-            "::-webkit-scrollbar {{ width: {SCROLLBAR_WIDTH}px;"
+            "html {{ overflow-y: scroll; }}\n::-webkit-scrollbar {{ width: {SCROLLBAR_WIDTH}px;"
         )));
     }
 
