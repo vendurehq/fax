@@ -9,6 +9,7 @@ mod mail_html;
 mod markdown;
 mod net;
 mod oauth;
+mod reply;
 mod signature;
 mod store;
 mod theme;

@@ -477,7 +477,7 @@ impl Composer {
 
 /// Split at commas, semicolons and line breaks outside quotes and `<…>`.
 /// The last part is the text after the last separator.
-fn split_addresses(text: &str) -> Vec<String> {
+pub(crate) fn split_addresses(text: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let (mut quoted, mut angled) = (false, false);
     for c in text.chars() {
@@ -497,7 +497,7 @@ fn split_addresses(text: &str) -> Vec<String> {
 }
 
 /// Read `email`, `Name <email>` or `"Name" <email>`.
-fn parse_address(text: &str) -> Option<Recipient> {
+pub(crate) fn parse_address(text: &str) -> Option<Recipient> {
     let text = text.trim();
     let (name, email) = match text.strip_suffix('>').and_then(|t| t.rsplit_once('<')) {
         Some((name, email)) => (name.trim(), email.trim()),
@@ -531,7 +531,7 @@ fn valid_email(email: &str) -> bool {
 }
 
 /// The address as a header item. Names with special characters get quotes.
-fn address(recipient: &Recipient) -> String {
+pub(crate) fn address(recipient: &Recipient) -> String {
     let Recipient { name, email } = recipient;
     if name.is_empty() {
         email.clone()
