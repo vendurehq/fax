@@ -1,9 +1,11 @@
 mod attach;
 mod attachments;
+mod autosave;
 mod compose;
 mod config;
 mod contacts;
 mod demo;
+mod drafts;
 mod editor;
 mod filters;
 mod focus_guard;

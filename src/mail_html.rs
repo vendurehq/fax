@@ -30,11 +30,11 @@ pub const SCROLLBAR_WIDTH: f32 = 10.;
 const STYLE: &str = r#"
 :root { color-scheme: light dark; --bg: #f8fbfd; --text: #131719; --secondary: #3f4345;
   --tertiary: #626567; --border: rgba(19, 23, 25, 0.0975); --muted: rgba(19, 23, 25, 0.055);
-  --scrollbar: rgba(19, 23, 25, 0.0975); --hover: rgba(19, 23, 25, 0.0275); }
+  --scrollbar: rgba(19, 23, 25, 0.0975); --hover: rgba(19, 23, 25, 0.0275); --destructive: #c3232e; }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #181c1e; --text: #eef1f3; --secondary: #d2d5d6; --tertiary: #a0a4a6;
     --border: rgba(255, 255, 255, 0.075); --muted: rgba(238, 241, 243, 0.06);
-    --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(238, 241, 243, 0.03); }
+    --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(238, 241, 243, 0.03); --destructive: #ff6b72; }
 }
 ::-webkit-scrollbar { width: 10px; background: transparent; }
 ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
@@ -56,6 +56,8 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .answer a { display: flex; align-items: center; justify-content: center; width: 24px;
   height: 24px; border-radius: 6px; color: var(--tertiary); }
 .answer a:hover { background: var(--hover); color: var(--secondary); }
+.answer a.edit { width: auto; padding: 0 8px; font-size: 12px; text-decoration: none; }
+.draft { flex: none; color: var(--destructive); font-size: 12px; }
 .answer svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
 .text { font-size: 14px; line-height: 21px; color: var(--secondary); white-space: pre-wrap;
@@ -241,11 +243,25 @@ fn answer_links(id: &str, token: &str) -> String {
     format!("<nav class=\"answer\">{links}</nav>")
 }
 
+/// The link of a draft in a thread: `fax:<token>/draft/<message id>`. It opens the
+/// draft in the composer. A draft has no answer links.
+fn draft_link(id: &str, token: &str) -> String {
+    format!(
+        "<nav class=\"answer\"><a class=\"edit\" href=\"fax:{}/draft/{}\">Edit draft</a></nav>",
+        escape(token),
+        escape(id)
+    )
+}
+
 fn message(message: &Message, date: &str, page: &Page) -> String {
-    let name = if message.from_name.is_empty() {
-        &message.from_email
-    } else {
+    // A draft of Fax has no `From` header. It shows its recipients.
+    let to = format!("To {}", message.to);
+    let name = if !message.from_name.is_empty() {
         &message.from_name
+    } else if message.from_email.is_empty() && message.is_draft() {
+        &to
+    } else {
+        &message.from_email
     };
     let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     let body = match &message.html {
@@ -264,8 +280,16 @@ fn message(message: &Message, date: &str, page: &Page) -> String {
         escape(&initial),
         escape(name),
         escape(&message.from_email),
-        escape(date),
-        answer_links(&message.id, page.token),
+        if message.is_draft() {
+            "<span class=\"draft\">Draft</span>".to_string()
+        } else {
+            escape(date)
+        },
+        if message.is_draft() {
+            draft_link(&message.id, page.token)
+        } else {
+            answer_links(&message.id, page.token)
+        },
         files(message, page.token),
     )
 }
@@ -373,6 +397,7 @@ mod tests {
                 ("muted", p.selected),
                 ("scrollbar", p.scrollbar),
                 ("hover", p.hover),
+                ("destructive", p.destructive_text),
             ] {
                 let value = format!("--{name}: {};", css(color));
                 assert!(STYLE.contains(&value), "STYLE has no `{value}`");

@@ -25,7 +25,7 @@ use crate::jev::{self, Category, Triage};
 use crate::mail_html;
 use crate::net::{self, Tally};
 use crate::oauth::{self, Auth};
-use crate::reply::{self, Respond};
+use crate::reply::Respond;
 use crate::signature::Signature;
 use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
@@ -33,6 +33,7 @@ use crate::theme::{self, Palette, palette};
 mod actions;
 pub(crate) mod attach;
 mod bulk;
+mod drafts;
 mod files;
 mod filter_list;
 mod label_edit;
@@ -79,8 +80,9 @@ const LOADING_ROWS: usize = 8;
 const INBOX: &str = "INBOX";
 /// Gmail's own views in the sidebar: label id, title and icon. They load as
 /// `View::Label`, as the user's labels do.
-const SYSTEM_VIEWS: [(&str, &str, &str); 4] = [
+const SYSTEM_VIEWS: [(&str, &str, &str); 5] = [
     (gmail::STARRED, "Starred", "star"),
+    (gmail::drafts::DRAFT, "Drafts", "file-pen"),
     ("SENT", "Sent", "send"),
     (TRASH, "Trash", "trash"),
     (SPAM, "Spam", "octagon-alert"),
@@ -171,6 +173,8 @@ struct Compose {
     sending: bool,
     /// The message that the composer answers or forwards.
     answer: Option<respond::Answer>,
+    /// The job of the draft. See `drafts`.
+    job: u64,
     _events: Subscription,
 }
 
@@ -332,6 +336,7 @@ pub struct Fax {
     hovered: Option<String>,
     /// Demo mode: the messages that the app would send. See `record`.
     outbox: Vec<String>,
+    drafts: drafts::Drafts,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -350,9 +355,11 @@ impl Fax {
                     EditorEvent::Escape => this.escape(window, cx),
                     EditorEvent::Output(parts) => {
                         if let Some((reply, thread)) = this.take_reply(parts.clone(), window, cx) {
-                            this.send(reply, thread, cx);
+                            this.send_reply_box(reply, thread, cx);
                         }
                     }
+                    EditorEvent::Snapshot(parts) => this.reply_snapshot(parts.clone(), cx),
+                    EditorEvent::Edited => this.reply_changed(cx),
                     EditorEvent::Attach => this.attach_to_reply(window, cx),
                     EditorEvent::Drop(paths) => this.reply_paths(paths.clone(), cx),
                     EditorEvent::Tab(_) | EditorEvent::Link(_) => {}
@@ -415,6 +422,7 @@ impl Fax {
             fixture: None,
             hovered: None,
             outbox: Vec::new(),
+            drafts: drafts::Drafts::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -562,6 +570,7 @@ impl Fax {
         self.cache = TriageStore::default();
         self.smart = smart::Smart::default();
         self.gmail = None;
+        self.clear_drafts();
         self.me.clear();
         self.user_labels.clear();
         self.view = View::Inbox;
@@ -607,6 +616,7 @@ impl Fax {
     /// that the user keeps the place and the list has no gap. See `merge_top` for a
     /// longer list.
     fn sync(&mut self, cx: &mut Context<Self>) {
+        self.load_draft_count(cx);
         if let Some(fixture) = &self.fixture {
             let source = self.view.source();
             let threads: Vec<Thread> = fixture
@@ -1534,6 +1544,8 @@ impl Fax {
             .iter()
             .filter(|t| first.contains(t.id.as_str()))
             .filter(|t| !self.queued.contains(&t.id) && !removed.contains(&t.id))
+            // A draft is not incoming mail. `Thread::last` skips drafts too.
+            .filter(|t| t.messages.iter().any(|m| !m.is_draft()))
             .filter_map(|t| {
                 let triage = self.triage.get(&t.id).copied();
                 let filters = self.smart_wanted(t, &ready);
@@ -1665,6 +1677,9 @@ impl Fax {
     /// Thread count for the sidebar. Only the inbox views have one, and
     /// only while the inbox is the loaded list.
     fn count(&self, view: &View) -> usize {
+        if *view == drafts::view() {
+            return self.drafts.count;
+        }
         if self.loaded != INBOX {
             return 0;
         }
@@ -1709,6 +1724,8 @@ impl Fax {
         if self.selected.as_deref() == Some(id) {
             return;
         }
+        // The text of the reply box saves as a draft before the box resets.
+        self.close_reply(cx);
         self.selected = Some(id.to_string());
         self.images = false;
         let signature = self.signature.clone();
@@ -1728,6 +1745,7 @@ impl Fax {
                         weak.update_in(cx, |this, window, cx| {
                             this.file_link(&url, window, cx);
                             this.mail_link(&url, window, cx);
+                            this.draft_link(&url, window, cx);
                         })
                             .ok();
                     })
@@ -1960,28 +1978,18 @@ impl Fax {
         let (Some(thread), false) = (self.selected_thread().cloned(), parts.empty) else {
             return None;
         };
-        let last = thread.last();
-        let (to, _) = reply::recipients(last, &self.my_addresses(), Respond::Reply);
-        let subject = reply::subject(Respond::Reply, &last.subject);
-        let (text, html) = parts.mail();
-        let (html, inline) = match self.reply.read(cx).quote() {
-            Some(quote) => quote.embed(html),
-            None => (html, Vec::new()),
-        };
+        let quote = self.reply.read(cx).quote().cloned();
+        let reply = drafts::reply_message(
+            thread.last(),
+            &self.my_addresses(),
+            parts,
+            quote.as_ref(),
+            self.reply_files.take(),
+        );
         let signature = self.signature.clone();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.focus.focus(window, cx);
-        let reply = Outgoing {
-            to: reply::header_items(&to),
-            cc: Vec::new(),
-            bcc: Vec::new(),
-            subject,
-            text,
-            html,
-            inline,
-            files: self.reply_files.take(),
-        };
         Some((reply, thread))
     }
 
@@ -2020,22 +2028,31 @@ impl Fax {
             ComposerEvent::Send(message) => {
                 this.send_composed(view.clone(), message.clone(), window, cx)
             }
-            ComposerEvent::Close => this.close_compose(window, cx),
+            ComposerEvent::Close => this.close_composer(cx),
+            ComposerEvent::Changed => this.composer_changed(cx),
+            ComposerEvent::Snapshot(message) => {
+                this.composer_snapshot(view, message.clone(), cx);
+                // A close without a change to save closes at once.
+                if this.compose.is_none() {
+                    this.focus.focus(window, cx);
+                }
+            }
+            ComposerEvent::Discard => {
+                this.discard_composer(cx);
+                this.focus.focus(window, cx);
+            }
+            ComposerEvent::Resolve(resolution) => this.resolve(*resolution, window, cx),
         });
+        let job = self.composer_job(view.clone());
         self.compose = Some(Compose {
             view: view.clone(),
             sending: false,
             answer: None,
+            job,
             _events: events,
         });
         cx.notify();
         Some(view)
-    }
-
-    fn close_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.compose = None;
-        self.focus.focus(window, cx);
-        cx.notify();
     }
 
     /// Send the message of the composer. The composer stays open until the
@@ -2044,86 +2061,17 @@ impl Fax {
         &mut self,
         view: Entity<Composer>,
         message: Outgoing,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(gmail), Some(compose)) = (self.gmail.clone(), self.compose.as_mut()) else {
+        let Some(compose) = self.compose.as_mut().filter(|compose| compose.view == view) else {
             return;
         };
-        if compose.sending {
+        if compose.sending || self.gmail.is_none() {
             return;
         }
         compose.sending = true;
-        // An answer and a forward stay in the thread of the original, as in
-        // Gmail web: the thread id, its headers and its subject.
-        let answer = compose
-            .answer
-            .as_ref()
-            .map(|answer| (answer.thread_id.clone(), answer.message.clone()));
-        let original = answer.as_ref().map(|(_, original)| original);
-        self.record(&message, original, answer.as_ref().map(|(id, _)| id.as_str()));
-        self.set_status("Sending…", cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    // Local files are read now, and leave memory after the send.
-                    let files = crate::attach::load(&message.files, &message.inline)?;
-                    let original = answer.as_ref().map(|(_, original)| original);
-                    let draft = respond::draft(&message, original, &files);
-                    gmail.send(&draft, answer.as_ref().map(|(id, _)| id.as_str()))
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| {
-                // The user can close the dialog, and open a new one, while
-                // the send runs.
-                let open = this.compose.as_mut().filter(|compose| compose.view == view);
-                match result {
-                    Ok(()) => {
-                        if open.is_some() {
-                            this.close_compose(window, cx);
-                        }
-                        this.set_status("Sent", cx);
-                        this.sync(cx);
-                    }
-                    Err(error) => {
-                        if let Some(compose) = open {
-                            compose.sending = false;
-                        }
-                        this.set_status(not_sent(&error), cx);
-                    }
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn send(&mut self, reply: Outgoing, thread: Thread, cx: &mut Context<Self>) {
-        let Some(gmail) = self.gmail.clone() else {
-            return;
-        };
-        self.record(&reply, Some(thread.last()), Some(&thread.id));
-        self.set_status("Sending…", cx);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let files = crate::attach::load(&reply.files, &reply.inline)?;
-                    let draft = respond::draft(&reply, Some(thread.last()), &files);
-                    gmail.send(&draft, Some(&thread.id))
-                })
-                .await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.set_status("Sent", cx);
-                    this.sync(cx);
-                }
-                Err(error) => this.set_status(not_sent(&error), cx),
-            })
-            .ok();
-        })
-        .detach();
+        self.send_composer(message, cx);
     }
 
     // ---- keyboard ----
@@ -2156,6 +2104,25 @@ impl Fax {
         let other = modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
         if !self.focus.is_focused(window) || other || self.gmail.is_none() {
             return;
+        }
+        if self.discard_asked() {
+            if key == "enter" {
+                self.confirm_discard(cx);
+            }
+            return cx.stop_propagation();
+        }
+        // In the Drafts view, `#` discards the drafts and Enter opens the draft.
+        if self.view == drafts::view() && key == "#" && !modifiers.shift {
+            let threads = if self.selection.is_empty() {
+                self.selected.clone().into_iter().collect()
+            } else {
+                self.selected_threads().iter().map(|t| t.id.clone()).collect()
+            };
+            self.ask_discard(threads, cx);
+            return cx.stop_propagation();
+        }
+        if key == "enter" && !modifiers.shift && self.open_selected_draft(window, cx) {
+            return cx.stop_propagation();
         }
         if self.smart.picker_open() {
             self.picker_key(key, window, cx);
@@ -2235,6 +2202,9 @@ impl Fax {
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.discard_asked() {
+            return self.cancel_discard(cx);
+        }
         if self.setup.jev_is_open() {
             return self.close_jev(window, cx);
         }
@@ -2461,6 +2431,11 @@ fn icon_button(id: impl Into<ElementId>, name: &str, p: Palette) -> Stateful<Div
         .cursor_pointer()
         .hover(|style| style.bg(p.hover))
         .child(icon(name, p.text_tertiary))
+}
+
+/// The button that discards a draft. Gmail deletes it permanently.
+pub(crate) fn discard_button(id: &'static str, p: Palette) -> Stateful<Div> {
+    with_tip(icon_button(id, "trash", p), "Discard draft", "⌘⇧D")
 }
 
 fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
@@ -3052,13 +3027,15 @@ impl Fax {
             Row::Thread(at, None) => return loading_row(*at, p).into_any_element(),
             Row::Thread(_, Some(index)) => &self.threads[*index],
         };
-        let last = thread.last();
+        // A row of the Drafts view shows the draft: its recipients and its subject.
+        let draft = (self.view == drafts::view()).then(|| thread.draft()).flatten();
+        let last = draft.unwrap_or(thread.last());
         let unread = thread.unread();
         let selected = self.selected.as_ref() == Some(&thread.id);
-        let sender = if last.from_name.is_empty() {
-            last.from_email.clone()
-        } else {
-            last.from_name.clone()
+        let sender = match draft {
+            Some(draft) => drafts::recipients(draft),
+            None if last.from_name.is_empty() => last.from_email.clone(),
+            None => last.from_name.clone(),
         };
         let id = thread.id.clone();
         let hovered = self.hovered.as_ref() == Some(&thread.id);
@@ -3099,6 +3076,9 @@ impl Fax {
         let mut hover_actions = move_actions(thread);
         hover_actions.retain(|spec| matches!(spec.kind, Kind::Archive | Kind::Delete | Kind::Restore));
         hover_actions.push(read_action(thread));
+        if draft.is_some() {
+            hover_actions.clear();
+        }
         // Over the date and the pill, which hide while the pointer is on the row.
         let hover_actions = div()
             .absolute()
@@ -3117,7 +3097,16 @@ impl Fax {
                 hover_actions
                     .into_iter()
                     .map(|spec| self.action_button("row", &thread.id, spec, p, cx)),
-            );
+            )
+            .when(draft.is_some(), |actions| {
+                let id = thread.id.clone();
+                actions.child(
+                    discard_button("row-discard", p).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.ask_discard(vec![id.clone()], cx);
+                    })),
+                )
+            });
         let hide_on_hover = move |element: Div| {
             if hovered {
                 element.invisible()
@@ -3165,6 +3154,9 @@ impl Fax {
                     } else {
                         gpui_kit::transparent_black()
                     }))
+                    .when(draft.is_some(), |line| {
+                        line.child(div().flex_none().text_color(p.destructive_text).child("Draft"))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -3505,6 +3497,13 @@ impl Fax {
                                         ),
                                     )
                                     .child(div().flex_1())
+                                    .children(self.reply_saved().map(|saved| {
+                                        div()
+                                            .id("reply-saved")
+                                            .text_color(p.text_tertiary)
+                                            .child(saved)
+                                            .test_support()
+                                    }))
                                     .child(
                                         div()
                                             .text_size(theme::TEXT_MINI)
@@ -3522,7 +3521,11 @@ impl Fax {
 }
 
 impl Render for Fax {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A composer that closed after its save leaves no focus: the keys go to the list.
+        if self.compose.is_none() && window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         let p = palette(cx);
         // The native web view draws above all GPUI content, so hide it
         // when no thread is open and while the composer covers the window.
@@ -3577,6 +3580,7 @@ impl Render for Fax {
                     .child(self.render_detail(p, cx)),
             )
             .children(self.render_notice(p, cx))
+            .children(self.render_discard_prompt(p, cx))
             .children(self.render_labels(p, cx))
             .children(self.render_files(p, cx))
             .children(self.render_smart_picker(p, cx))
@@ -4409,10 +4413,11 @@ mod tests {
                 subject: "Re: Subject a".into(),
                 text: "Thanks, Ann.\nSee you\n\n-- \nAnn Lee".into(),
                 html: "<p style=\"margin:0 0 12px\">Thanks, <strong>Ann</strong>.<br>See you</p>\
-                       <br><div><p>Ann Lee</p></div>"
+                       <br><div class=\"gmail_signature\"><p>Ann Lee</p></div>"
                     .into(),
                 inline: Vec::new(),
                 files: Vec::new(),
+                quote: None,
             }
         );
         // The send uses the thread id and the last message for In-Reply-To
@@ -6210,6 +6215,129 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    // ---- drafts ----
+
+    fn demo_drafts(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Vec<(crate::gmail::drafts::DraftRef, String)> {
+        cx.run_until_parked();
+        cx.read(|cx| fax.read(cx).demo_drafts_now())
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_in_a_thread_changes_no_answer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                let thread = &mut fax.threads[0];
+                let mut draft = thread.messages[0].clone();
+                draft.id = "a-draft".into();
+                draft.label_ids = vec![crate::gmail::drafts::DRAFT.into()];
+                draft.to = "Zed <zed@example.com>".into();
+                draft.rfc_id = "<draft@example.com>".into();
+                thread.messages.push(draft);
+            })
+        });
+        // The newest message for an answer, a quote and Jev is the newest one that
+        // is not a draft.
+        cx.read(|cx| assert_eq!(fax.read(cx).threads[0].last().id, "a-2"));
+        open(cx, window, "a");
+        press(cx, window, "a");
+        let (to, cc, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!((to, cc), (vec!["Ann Lee <ann@example.com>".to_string()], vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn the_reply_box_saves_a_draft_when_its_thread_closes(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.demo_drafts(false, cx)));
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Draft text");
+        open(cx, window, "b");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        let (reference, raw) = &drafts[0];
+        assert_eq!(reference.thread_id, "a");
+        let opened = crate::gmail::drafts::open_raw(reference.clone(), raw);
+        assert!(opened.message.body.contains("Draft text"), "{}", opened.message.body);
+        assert_eq!(opened.in_reply_to, "<a2@example.com>");
+        assert!(opened.marker.as_deref().is_some_and(|m| m.contains("kind=reply")));
+        // A thread that the user only opened saves nothing.
+        open(cx, window, "c");
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_composer_saves_on_close_and_an_unchanged_draft_saves_nothing(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        // An untouched message saves nothing.
+        press(cx, window, "c");
+        press(cx, window, "escape");
+        assert!(demo_drafts(cx, &fax).is_empty());
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "escape");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+
+        // The draft opens again with its recipient. A close without a change does
+        // not update it.
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.open_draft(Some(drafts[0].0.id.clone()), None, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+        press(cx, window, "escape");
+        let after = demo_drafts(cx, &fax);
+        assert_eq!(after[0].0.message_id, drafts[0].0.message_id);
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_discard_in_the_drafts_view_asks_and_deletes_the_draft(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(true, cx);
+                fax.set_view(super::drafts::view(), cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let count = demo_drafts(cx, &fax).len();
+        assert_eq!(cx.read(|cx| fax.read(cx).drafts.count), count);
+        open(cx, window, "draft-offsite");
+        press(cx, window, "#");
+        assert!(cx.read(|cx| fax.read(cx).discard_asked()));
+        // Escape keeps the draft.
+        press(cx, window, "escape");
+        assert!(!cx.read(|cx| fax.read(cx).discard_asked()));
+        assert_eq!(demo_drafts(cx, &fax).len(), count);
+        press(cx, window, "#");
+        press(cx, window, "enter");
+        let left = demo_drafts(cx, &fax);
+        assert_eq!(left.len(), count - 1);
+        assert!(!left.iter().any(|(r, _)| r.id == "r-offsite"));
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads.iter().any(|t| t.id == "draft-offsite"));
+            assert_eq!(fax.drafts.count, count - 1);
+        });
     }
 
     // ---- setup and Jev key ----
