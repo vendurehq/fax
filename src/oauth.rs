@@ -17,8 +17,14 @@ use crate::net;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-/// Read, label, archive and send. It does not permit permanent deletion.
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+/// `gmail.modify`: read, label, archive and send. It does not permit permanent
+/// deletion. `gmail.settings.basic`: create a Gmail filter for a smart filter.
+const SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+];
+/// The error when a stored token has fewer scopes than Fax asks for now.
+pub const NEW_PERMISSION: &str = "Fax needs a new permission. Sign in again.";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The keychain entry of the refresh token. A test build has none, so that no test
@@ -45,6 +51,22 @@ struct TokenResponse {
     access_token: String,
     expires_in: u64,
     refresh_token: Option<String>,
+    /// The granted scopes, with spaces between them.
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// A token that lacks a scope of Fax needs a new sign-in. A token whose answer has
+/// no scopes passes, and a request without the scope fails on its own.
+fn check_scope(granted: Option<&str>) -> Result<()> {
+    let Some(granted) = granted else {
+        return Ok(());
+    };
+    if SCOPES.iter().all(|scope| granted.split_whitespace().any(|g| g == *scope)) {
+        Ok(())
+    } else {
+        bail!(NEW_PERMISSION)
+    }
 }
 
 pub struct Login {
@@ -72,7 +94,7 @@ pub fn begin_login(config: &Config) -> Result<Login> {
          &code_challenge={challenge}&state={state}",
         net::encode(&config.google_client_id),
         net::encode(&redirect_uri),
-        net::encode(SCOPE),
+        net::encode(&SCOPES.join(" ")),
     );
     Ok(Login {
         listener,
@@ -189,6 +211,7 @@ impl Auth {
             }
             Err(error) => return Err(error),
         };
+        check_scope(tokens.scope.as_deref())?;
         // Refresh one minute early.
         let expires = Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60));
         *access = Some((tokens.access_token.clone(), expires));
@@ -198,6 +221,19 @@ impl Auth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_token_without_a_scope_of_fax_needs_a_new_sign_in() {
+        let old = "https://www.googleapis.com/auth/gmail.modify";
+        let error = super::check_scope(Some(old)).unwrap_err().to_string();
+        assert_eq!(error, super::NEW_PERMISSION);
+        assert!(error.contains("Sign in again"));
+        let both = "https://www.googleapis.com/auth/gmail.settings.basic \
+                    https://www.googleapis.com/auth/gmail.modify";
+        assert!(super::check_scope(Some(both)).is_ok());
+        // Google sends the scopes with each token. Without them, Fax tries the request.
+        assert!(super::check_scope(None).is_ok());
+    }
+
     #[test]
     fn a_test_build_has_no_keychain() {
         assert!(super::keychain().is_err());

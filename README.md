@@ -158,7 +158,9 @@ The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group.
 
 ## Filters
 
-Press `⇧F` or click the funnel at the bottom of the sidebar to see your Gmail filters in plain words, such as "From billing@example.com → Apply the label Receipts, skip the inbox". The list is one request of 1 quota unit. Gmail applies a filter on its server to new mail, so it works in each client and while Fax is closed. Fax cannot create, change or delete a filter: the Gmail API allows that only with the permission `gmail.settings.basic`, and Fax does not ask for it. Use Gmail on the web: Settings › Filters and Blocked Addresses.
+Press `⇧F` or click the funnel at the bottom of the sidebar to see your Gmail filters in plain words, such as "From billing@example.com → Apply the label Receipts, skip the inbox". The list is one request of 1 quota unit. Gmail applies a filter on its server to new mail, so it works in each client and while Fax is closed. Fax asks for the permission `gmail.settings.basic` only to create a Gmail filter for the sender of a smart filter (see [Smart filters](#smart-filters)). It does not change or delete a filter. Use Gmail on the web for that: Settings › Filters and Blocked Addresses.
+
+A version of Fax before this permission has a token without it. Then Fax says "Fax needs a new permission. Sign in again." and shows the sign-in screen. It keeps the triage answers, the smart filters, the action log and the contacts on your Mac for the next sign-in.
 
 ## Search
 

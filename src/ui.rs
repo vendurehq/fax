@@ -550,9 +550,17 @@ impl Fax {
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.end_session(SessionEnd::SignOut, cx);
+    }
+
+    /// End the session after an error of Google that `session_end` names.
+    fn end_session(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
         // Demo mode has no configuration and must not touch the keychain.
         if self.config.is_ok() {
             oauth::sign_out();
+        }
+        // A missing scope keeps the files, so the next sign-in continues with them.
+        if self.config.is_ok() && end == SessionEnd::SignOut {
             Contacts::delete();
             // The triage results and the smart filters belong to the account.
             self.cache.delete();
@@ -786,8 +794,8 @@ impl Fax {
                 }
                 cx.notify();
             }
-            Err(error) if error.to_string().contains("Sign in again") => {
-                self.sign_out(cx);
+            Err(error) if let Some(end) = session_end(&error.to_string()) => {
+                self.end_session(end, cx);
                 self.set_status(error.to_string(), cx);
             }
             Err(error) => self.set_status(error.to_string(), cx),
@@ -1121,8 +1129,8 @@ impl Fax {
         }
         let text = error.to_string();
         self.finish(Some(&text), cx);
-        if text.contains("Sign in again") {
-            self.sign_out(cx);
+        if let Some(end) = session_end(&text) {
+            self.end_session(end, cx);
         }
         self.set_status(text, cx);
     }
@@ -3597,6 +3605,26 @@ impl Render for Fax {
     }
 }
 
+/// How an error of Google ends the session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SessionEnd {
+    /// Google revoked the token. Delete it and the files of the account.
+    SignOut,
+    /// The token lacks a scope of Fax. Delete it, and keep the files for the
+    /// next sign-in.
+    SignInAgain,
+}
+
+fn session_end(error: &str) -> Option<SessionEnd> {
+    if error.contains(oauth::NEW_PERMISSION) {
+        Some(SessionEnd::SignInAgain)
+    } else if error.contains("Sign in again") {
+        Some(SessionEnd::SignOut)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro, which
@@ -3610,7 +3638,8 @@ mod tests {
         AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
     };
 
-    use super::{Fax, Row, View};
+    use super::{Fax, Row, SessionEnd, View, session_end};
+    use crate::oauth;
     use crate::compose;
     use crate::editor::{EditorEvent, Parts};
     use crate::config::Config;
@@ -5506,6 +5535,31 @@ mod tests {
             assert_eq!(created.action.add_label_ids, [label]);
             assert_eq!(created.action.remove_label_ids, ["INBOX"]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_token_without_the_new_scope_asks_to_sign_in_again_and_keeps_the_data(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, fax) = with_filter(cx);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.take_labels(&session, Err(anyhow::anyhow!(oauth::NEW_PERMISSION)), cx);
+            })
+        });
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // No session, so no more requests: the sign-in screen shows, with the reason.
+            assert!(fax.gmail.is_none());
+            assert_eq!(fax.status.as_ref(), oauth::NEW_PERMISSION);
+        });
+        // A missing scope keeps the files of the account. A revoked token deletes them.
+        let wrapped = format!("labels: {}", oauth::NEW_PERMISSION);
+        assert_eq!(session_end(&wrapped), Some(SessionEnd::SignInAgain));
+        let revoked = "Google revoked the session. Sign in again.";
+        assert_eq!(session_end(revoked), Some(SessionEnd::SignOut));
+        assert_eq!(session_end("HTTP 500"), None);
     }
 
     #[gpui_kit::test]
