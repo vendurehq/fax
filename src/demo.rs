@@ -12,6 +12,8 @@ use crate::gmail::{Attachment, AttachmentBody, Label, Message, Thread};
 use crate::jev::{Category, Triage};
 
 pub const ME: &str = "alex.morgan@example.com";
+/// The display name of the account `ME`.
+pub const NAME: &str = "Alex Morgan";
 
 /// A signature as signature generators write it: nested tables, inline
 /// styles and a logo. The logo is a `data:` image, so a capture needs no

@@ -705,6 +705,25 @@ fn parse_signature(send_as: &Value) -> Option<String> {
     (!signature.trim().is_empty()).then(|| signature.to_string())
 }
 
+/// The display name of the primary send-as address, without the spaces at
+/// its ends. It is empty when the account has no name.
+fn parse_name(send_as: &Value) -> String {
+    send_as["sendAs"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["isPrimary"] == true))
+        .and_then(|primary| primary["displayName"].as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// The parts of `users.settings.sendAs.list` that the app shows.
+pub struct SendAs {
+    pub signature: Option<String>,
+    /// The name of the account. See `parse_name`.
+    pub name: String,
+}
+
 pub struct Draft<'a> {
     /// The `From` header. `None` lets Gmail use the default send-as address.
     pub from: Option<&'a str>,
@@ -1393,9 +1412,12 @@ impl Gmail {
         Ok(())
     }
 
-    pub fn signature(&self) -> Result<Option<String>> {
+    pub fn send_as(&self) -> Result<SendAs> {
         let send_as: Value = self.get(1, "/settings/sendAs", &[])?;
-        Ok(parse_signature(&send_as))
+        Ok(SendAs {
+            signature: parse_signature(&send_as),
+            name: parse_name(&send_as),
+        })
     }
 
     /// The To, Cc and Bcc headers of sent mail. Without `after`, they are those of the
@@ -1883,6 +1905,26 @@ mod tests {
         let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isDefault": true}]});
         assert_eq!(parse_signature(&missing), None);
         assert_eq!(parse_signature(&json!({})), None);
+    }
+
+    #[test]
+    fn takes_the_name_of_the_primary_address() {
+        let send_as = json!({"sendAs": [
+            {"sendAsEmail": "b@example.com", "isDefault": true, "displayName": "Alias"},
+            {"sendAsEmail": "a@example.com", "isPrimary": true, "displayName": " Alex Morgan "},
+        ]});
+        assert_eq!(parse_name(&send_as), "Alex Morgan");
+    }
+
+    #[test]
+    fn gives_no_name_when_the_primary_address_has_none() {
+        let blank = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true, "displayName": "  "}]});
+        assert_eq!(parse_name(&blank), "");
+        let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true}]});
+        assert_eq!(parse_name(&missing), "");
+        let alias_only = json!({"sendAs": [{"sendAsEmail": "b@example.com", "displayName": "Alias"}]});
+        assert_eq!(parse_name(&alias_only), "");
+        assert_eq!(parse_name(&json!({})), "");
     }
 
     /// A `threads.get` answer with `format=metadata`: no body, no parts.

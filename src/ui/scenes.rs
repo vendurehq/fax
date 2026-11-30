@@ -101,6 +101,9 @@ pub enum Step {
     Setup,
     /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
     JevOff,
+    /// Set the name and the address of the account, as the sync and the load of
+    /// the send-as addresses do. An empty name is an account without a name.
+    Profile(&'static str, &'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -623,6 +626,18 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "smart-hide-editor",
         steps: &[Filters, Filter(3), Press("shift-m")],
+    },
+    // Profile: the account at the top left of the sidebar.
+    Scene {
+        name: "profile-long",
+        steps: &[Profile(
+            "Alexandra Montgomery-Fitzgerald",
+            "alexandra.montgomery-fitzgerald@sales.example.com",
+        )],
+    },
+    Scene {
+        name: "profile-no-name",
+        steps: &[Profile("", demo::ME)],
     },
     // Setup: the screen without a Google client, and the Jev key.
     Scene {
@@ -1453,6 +1468,7 @@ impl Fax {
         let fixture = demo::fixture();
         fax.gmail = Some(Arc::new(Gmail::offline()));
         fax.me = demo::ME.into();
+        fax.me_name = demo::NAME.into();
         fax.set_labels(fixture.labels);
         fax.threads = fixture
             .threads
@@ -1785,6 +1801,11 @@ fn play(
         })?,
         JevOff => this.update(cx, |fax, cx| {
             fax.setup.demo_key = None;
+            cx.notify();
+        })?,
+        Profile(name, me) => this.update(cx, |fax, cx| {
+            fax.me_name = name.to_string();
+            fax.me = me.to_string();
             cx.notify();
         })?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
