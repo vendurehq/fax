@@ -97,7 +97,7 @@ FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 
 The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the binary contains one.
 
-The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. When `assets/icon/Fax.icns` is in the repository, `scripts/build-app` puts it into the bundle.
+The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. `scripts/build-app` puts the app icon `assets/icon/Fax.icns` into the bundle.
 
 ## Jev
 
