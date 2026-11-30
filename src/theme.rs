@@ -179,6 +179,8 @@ pub struct Palette {
     pub accent: Hsla,
     /// Inline code: `code-inline` (`secondary`).
     pub code: Hsla,
+    /// The fill of a text field, such as the search field: `field`.
+    pub field: Hsla,
     /// The active item of the sidebar: `sidebar-accent`.
     pub sidebar_active: Hsla,
     /// Dividers and the edge of fields: `border`.
@@ -248,6 +250,8 @@ impl Palette {
             selected: alpha(foreground, 0.06),
             accent: alpha(foreground, 0.095),
             code: alpha(foreground, 0.07),
+            // Dark fields keep the `muted` fill.
+            field: alpha(foreground, 0.06),
             sidebar_active: solid(NEUTRAL_800),
             border: alpha(WHITE, 0.075),
             border_strong: alpha(WHITE, 0.13),
@@ -291,6 +295,7 @@ impl Palette {
             selected: alpha(foreground, 0.055),
             accent: alpha(foreground, 0.085),
             code: alpha(foreground, 0.07),
+            field: alpha(foreground, 0.03),
             sidebar_active: solid(NEUTRAL_100),
             border: alpha(foreground, 0.0975),
             border_strong: alpha(foreground, 0.18),
@@ -533,6 +538,7 @@ mod tests {
                     ("selected", p.selected),
                     ("accent", p.accent),
                     ("code", p.code),
+                    ("field", p.field),
                 ] {
                     fills.push((format!("{fill_name} on {name}"), over(fill, surface)));
                 }

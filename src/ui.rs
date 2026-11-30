@@ -2714,7 +2714,7 @@ impl Fax {
                     }))
                     .child(self.nav_item(
                         View::All,
-                        icon("mails", p.text_tertiary).into_any_element(),
+                        icon("mails", self.nav_icon_color(&View::All, p)).into_any_element(),
                         p,
                         cx,
                     ))
