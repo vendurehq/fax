@@ -2844,6 +2844,7 @@ impl Fax {
         // The checkbox shows on hover, and on each row while a selection exists. It
         // takes the place of the unread dot.
         let selecting = !self.selection.is_empty();
+        let marked = checked || (selected && !selecting);
         let check_id = thread.id.clone();
         let checkbox = div()
             .id(SharedString::from(format!("check-{id}")))
@@ -2922,17 +2923,13 @@ impl Fax {
             .cursor_pointer()
             .relative()
             .group("row")
-            .when(selected, |row| row.bg(p.selected).child(selected_marker(p)))
-            .when(hovered && !selected, |row| row.bg(p.hover))
-            // A selected row has a brand tint, above the mark of the open row.
-            .when(checked, |row| row.bg(p.brand.opacity(0.16)))
-            .hover(move |style| {
-                style.bg(match (checked, selected) {
-                    (true, _) => p.brand.opacity(0.22),
-                    (false, true) => p.selected,
-                    (false, false) => p.hover,
-                })
-            })
+            // A checked row is the selected row of the Vendure table: the muted
+            // fill and the brand bar. Without a selection, the open row has the
+            // same mark. During a selection, the open row is only the cursor, so
+            // it has the hover fill.
+            .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
+            .when(!marked && (hovered || selected), |row| row.bg(p.hover))
+            .hover(move |style| style.bg(if marked { p.selected } else { p.hover }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_row(&id, event.modifiers(), window, cx)
             }))
