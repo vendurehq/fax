@@ -150,6 +150,27 @@ fn logo() -> Vec<u8> {
         .expect("valid base64")
 }
 
+/// Bytes for a demo file of `size` bytes: lines of invented text.
+pub fn file_bytes(size: u64) -> Vec<u8> {
+    let line = b"Fax demo file. The text is invented.\n";
+    line.iter().copied().cycle().take(size as usize).collect()
+}
+
+/// The files that the paperclip attaches in demo mode, in place of the
+/// open panel: one with a name in ASCII and one with a long name that is
+/// not ASCII.
+pub fn attachable() -> Vec<crate::attach::Attached> {
+    use crate::attach::Attached;
+    vec![
+        Attached::bytes("Halden proposal.pdf", "application/pdf", file_bytes(184_000)),
+        Attached::bytes(
+            "Übersicht März 2026, Zeitplan, Budget und Personal für das Halden-Projekt.png",
+            "image/png",
+            logo(),
+        ),
+    ]
+}
+
 /// A file that Gmail gives as an attachment id. Demo mode has no network, so
 /// "Open" and "Save" fail for it.
 fn remote(part_id: &str, name: &str, mime_type: &str, size: u64) -> Attachment {

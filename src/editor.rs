@@ -94,6 +94,10 @@ pub enum EditorEvent {
     Link(Option<String>),
     /// The parts after `send`.
     Output(Parts),
+    /// `⌘⇧A`: attach files.
+    Attach,
+    /// Files that the user dropped on the page. The page never gets them.
+    Drop(Vec<std::path::PathBuf>),
 }
 
 /// The signature in the document at send.
@@ -340,10 +344,36 @@ impl Editor {
                 .detach();
         };
         let loaded = std::cell::Cell::new(false);
+        // A drag with files goes to the app, never to the page: WebKit
+        // would show the file or put its path into the text. Other drags,
+        // such as text, go to the page and through its clean step.
+        let weak = cx.weak_entity();
+        let async_cx = window.to_async(cx);
+        let files = std::cell::Cell::new(false);
+        let drop = move |event: wry::DragDropEvent| match event {
+            wry::DragDropEvent::Enter { paths, .. } => {
+                files.set(!paths.is_empty());
+                files.get()
+            }
+            wry::DragDropEvent::Drop { paths, .. } if !paths.is_empty() => {
+                files.set(false);
+                let weak = weak.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        weak.update(cx, |_, cx| cx.emit(EditorEvent::Drop(paths)))
+                            .ok();
+                    })
+                    .detach();
+                true
+            }
+            wry::DragDropEvent::Leave => files.replace(false),
+            _ => files.get(),
+        };
         let builder = WebViewBuilder::new()
             .with_html(page())
             .with_initialization_script(SCRIPT)
             .with_ipc_handler(move |request| ipc(request.into_body()))
+            .with_drag_drop_handler(drop)
             // The first load is the page. Nothing in the page may navigate
             // it after that, also not a link or a dropped file.
             // Without a handler for new windows, wry opens no window. With a
@@ -554,6 +584,11 @@ impl Editor {
         cx.notify();
     }
 
+    /// The quote that the document got.
+    pub fn quote(&self) -> Option<&Quote> {
+        self.quote.as_ref()
+    }
+
     /// The document got its quote, or the user removed it.
     pub fn quoted(&self) -> bool {
         self.quoted
@@ -676,6 +711,7 @@ impl Editor {
             "enter" if matches!(self.body, Body::Web(_)) => cx.emit(EditorEvent::Send),
             "s" if modifiers.shift => self.remove_signature(cx),
             "o" if modifiers.shift => self.toggle_quote(cx),
+            "a" if modifiers.shift => cx.emit(EditorEvent::Attach),
             _ => return,
         }
         cx.stop_propagation();

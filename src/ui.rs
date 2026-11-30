@@ -31,6 +31,7 @@ use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
 mod actions;
+pub(crate) mod attach;
 mod bulk;
 mod files;
 mod filter_list;
@@ -282,6 +283,8 @@ pub struct Fax {
     seen: usize,
     /// The reply box: the text and the signature.
     reply: Entity<Editor>,
+    /// The files of the reply.
+    reply_files: attach::FileList,
     compose: Option<Compose>,
     /// Address book for the composer. Set once per session, when the
     /// sent mail has loaded.
@@ -339,6 +342,8 @@ impl Fax {
                             this.send(reply, thread, cx);
                         }
                     }
+                    EditorEvent::Attach => this.attach_to_reply(window, cx),
+                    EditorEvent::Drop(paths) => this.reply_paths(paths.clone(), cx),
                     EditorEvent::Tab(_) | EditorEvent::Link(_) => {}
                 }
             }),
@@ -377,6 +382,7 @@ impl Fax {
             row_keys: Vec::new(),
             seen: 0,
             reply,
+            reply_files: attach::FileList::default(),
             compose: None,
             contacts: Rc::default(),
             signature: None,
@@ -1634,6 +1640,7 @@ impl Fax {
         let signature = self.signature.clone();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
+        self.reply_files = attach::FileList::default();
         self.quotes_loaded(id, cx);
         if self.web.is_none() {
             let weak = cx.weak_entity();
@@ -1866,6 +1873,9 @@ impl Fax {
 
     /// Ask the reply box for the parts. `take_reply` gets them.
     fn send_reply(&mut self, cx: &mut Context<Self>) {
+        if let Some(problem) = self.reply_files.problem() {
+            return self.set_status(problem, cx);
+        }
         self.reply.update(cx, |reply, cx| reply.send(cx));
     }
 
@@ -1885,6 +1895,10 @@ impl Fax {
         let (to, _) = reply::recipients(last, &self.my_addresses(), Respond::Reply);
         let subject = reply::subject(Respond::Reply, &last.subject);
         let (text, html) = parts.mail();
+        let (html, inline) = match self.reply.read(cx).quote() {
+            Some(quote) => quote.embed(html),
+            None => (html, Vec::new()),
+        };
         let signature = self.signature.clone();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
@@ -1896,6 +1910,8 @@ impl Fax {
             subject,
             text,
             html,
+            inline,
+            files: self.reply_files.take(),
         };
         Some((reply, thread))
     }
@@ -1923,7 +1939,14 @@ impl Fax {
                 .collect()
         });
         let signature = self.signature.clone();
-        let view = cx.new(|cx| Composer::new(suggest, signature, window, cx));
+        let demo = self.fixture.is_some();
+        let view = cx.new(|cx| {
+            let mut composer = Composer::new(suggest, signature, window, cx);
+            if demo {
+                composer.set_demo();
+            }
+            composer
+        });
         let events = cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             ComposerEvent::Send(message) => {
                 this.send_composed(view.clone(), message.clone(), window, cx)
@@ -1969,17 +1992,16 @@ impl Fax {
             .as_ref()
             .map(|answer| (answer.thread_id.clone(), answer.message.clone()));
         let original = answer.as_ref().map(|(_, original)| original);
-        self.record(
-            &respond::draft(&message, original),
-            answer.as_ref().map(|(id, _)| id.as_str()),
-        );
+        self.record(&message, original, answer.as_ref().map(|(id, _)| id.as_str()));
         self.set_status("Sending…", cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // Local files are read now, and leave memory after the send.
+                    let files = crate::attach::load(&message.files, &message.inline)?;
                     let original = answer.as_ref().map(|(_, original)| original);
-                    let draft = respond::draft(&message, original);
+                    let draft = respond::draft(&message, original, &files);
                     gmail.send(&draft, answer.as_ref().map(|(id, _)| id.as_str()))
                 })
                 .await;
@@ -2012,16 +2034,14 @@ impl Fax {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
-        self.record(
-            &respond::draft(&reply, Some(thread.last())),
-            Some(&thread.id),
-        );
+        self.record(&reply, Some(thread.last()), Some(&thread.id));
         self.set_status("Sending…", cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let draft = respond::draft(&reply, Some(thread.last()));
+                    let files = crate::attach::load(&reply.files, &reply.inline)?;
+                    let draft = respond::draft(&reply, Some(thread.last()), &files);
                     gmail.send(&draft, Some(&thread.id))
                 })
                 .await;
@@ -2047,6 +2067,9 @@ impl Fax {
         }
         if modifiers.platform && key == "r" {
             return self.sync(cx);
+        }
+        if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() {
+            return self.attach_to_reply(window, cx);
         }
         if key == "escape" {
             return self.escape(window, cx);
@@ -3237,6 +3260,11 @@ impl Fax {
                             // the padding of the text.
                             .mx(-REPLY_INSET)
                             .pb(px(10.))
+                            // Files dropped outside the text. The text takes
+                            // its own drops.
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.reply_paths(paths.paths().to_vec(), cx)
+                            }))
                             .rounded(theme::RADIUS_8)
                             .border_1()
                             .border_color(p.border)
@@ -3251,6 +3279,7 @@ impl Fax {
                                     .h(reply_height)
                                     .child(self.reply.clone()),
                             )
+                            .children(self.render_reply_files(p, cx))
                             .child(
                                 div()
                                     .flex()
@@ -3258,6 +3287,14 @@ impl Fax {
                                     .justify_end()
                                     .gap_3()
                                     .px(px(10.))
+                                    .child(
+                                        attach::attach_button("reply-attach", p).on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.attach_to_reply(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(div().flex_1())
                                     .child(
                                         div()
                                             .text_size(theme::TEXT_MINI)
@@ -4142,6 +4179,8 @@ mod tests {
                 html: "<p style=\"margin:0 0 12px\">Thanks, <strong>Ann</strong>.<br>See you</p>\
                        <br><div><p>Ann Lee</p></div>"
                     .into(),
+                inline: Vec::new(),
+                files: Vec::new(),
             }
         );
         // The send uses the thread id and the last message for In-Reply-To
@@ -4430,7 +4469,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_forward_says_that_the_attachments_are_not_included(cx: &mut TestAppContext) {
+    fn a_forward_carries_the_attachments_of_the_original(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
         conversation(cx, &fax);
         open(cx, window, "a");
@@ -4438,13 +4477,138 @@ mod tests {
         answer_link(cx, window, &fax, link);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(
-                window
-                    .try_find(SharedString::from("compose-missing-attachments"))
-                    .is_some()
-            );
+            assert!(window.try_find(SharedString::from("compose-files")).is_some());
         })
         .unwrap();
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert!(
+            sent[0].contains("\r\nAttachment: plan.pdf <> application/pdf 4 bytes"),
+            "{}",
+            sent[0]
+        );
+    }
+
+    fn composer_files(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Vec<crate::attach::Attached> {
+        cx.read(|cx| {
+            fax.read(cx)
+                .compose
+                .as_ref()
+                .map(|c| c.view.read(cx).files().to_vec())
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_forward_waits_for_the_bytes_of_its_attachments(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        // Not demo mode: the bytes load from Gmail, which the offline
+        // client refuses.
+        cx.update(|cx| fax.update(cx, |fax, _| fax.fixture = None));
+        open(cx, window, "a");
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        let files = composer_files(cx, &fax);
+        assert!(matches!(files[0].source, crate::attach::Source::Loading { .. }));
+        cx.run_until_parked();
+        let files = composer_files(cx, &fax);
+        assert!(matches!(files[0].source, crate::attach::Source::Failed(_)), "{files:?}");
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        assert!(cx.read(|cx| fax.read(cx).compose.as_ref().is_some_and(|c| !c.sending)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("compose-note")).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_does_not_carry_the_attachments_of_the_original(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
+        assert!(composer_files(cx, &fax).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_attaches_removes_and_sends_files(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        press(cx, window, "c");
+        input(cx, window, "zed@example.com");
+        // Demo mode attaches the fixture files in place of the open panel.
+        press(cx, window, "cmd-shift-a");
+        assert_eq!(composer_files(cx, &fax).len(), 2);
+        let view = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.clone());
+        // A chip with the focus: Tab goes to the next one, Backspace removes it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |composer, cx| composer.file_list().focus(0, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let focused = cx
+            .update_window(window, |_, window, cx| view.read(cx).files_focused(window))
+            .unwrap();
+        assert_eq!(focused, Some(0));
+        press(cx, window, "tab");
+        let focused = cx
+            .update_window(window, |_, window, cx| view.read(cx).files_focused(window))
+            .unwrap();
+        assert_eq!(focused, Some(1));
+        press(cx, window, "backspace");
+        let names: Vec<String> = composer_files(cx, &fax).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["Halden proposal.pdf"]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-attach"), cx);
+        })
+        .unwrap();
+        assert_eq!(composer_files(cx, &fax).len(), 3);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-send"), cx);
+        })
+        .unwrap();
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].matches("\r\nAttachment: Halden proposal.pdf <> application/pdf 184000 bytes").count(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn the_reply_box_sends_its_files_once(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Here they are");
+        press(cx, window, "cmd-shift-a");
+        let count = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).reply_files.files().len());
+        assert_eq!(count(cx), 2);
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert!(sent[0].contains("\r\nAttachment: Halden proposal.pdf"), "{}", sent[0]);
+        assert!(!sent[0].contains("plan.pdf"), "{}", sent[0]);
+        assert_eq!(count(cx), 0);
+        // Another thread starts without the files of the last one.
+        press(cx, window, "cmd-shift-a");
+        assert_eq!(count(cx), 2);
+        open(cx, window, "b");
+        assert_eq!(count(cx), 0);
+        // A selection hides the reply box, so the key attaches nothing.
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.focus.focus(window, cx))
+        })
+        .unwrap();
+        press(cx, window, "x");
+        assert_eq!(cx.read(|cx| fax.read(cx).selection.len()), 1);
+        press(cx, window, "cmd-shift-a");
+        assert_eq!(count(cx), 0);
     }
 
     #[gpui_kit::test]
