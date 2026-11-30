@@ -91,6 +91,8 @@ pub struct QuoteState {
 pub enum EditorEvent {
     /// `⌘↵`.
     Send,
+    /// `⌘⇧↵`: send later.
+    Later,
     Escape,
     /// Tab or Shift-Tab outside of a list.
     Tab(isize),
@@ -819,6 +821,7 @@ impl Editor {
             return;
         }
         match keystroke.key.as_str() {
+            "enter" if modifiers.shift => cx.emit(EditorEvent::Later),
             // The text area sends `PressEnter` for it.
             "enter" if matches!(self.body, Body::Web(_)) => cx.emit(EditorEvent::Send),
             "s" if modifiers.shift => self.remove_signature(cx),

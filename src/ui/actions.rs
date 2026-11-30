@@ -227,6 +227,10 @@ pub(super) enum Reopen {
     Open(u64),
     /// Open the Drafts view, after a hold that the app did not finish (`o`).
     Drafts,
+    /// Cancel the schedule of the message of the notice and open it (`z`).
+    Unschedule,
+    /// Open the scheduled message of the notice, which changed in a different client (`o`).
+    Scheduled,
 }
 
 impl Fax {
@@ -551,8 +555,8 @@ impl Fax {
             })
             .when_some(notice.reopen, |notice, reopen| {
                 let (label, key) = match reopen {
-                    Reopen::Undo(_) => ("Undo", "Z"),
-                    Reopen::Open(_) | Reopen::Drafts => ("Open", "O"),
+                    Reopen::Undo(_) | Reopen::Unschedule => ("Undo", "Z"),
+                    Reopen::Open(_) | Reopen::Drafts | Reopen::Scheduled => ("Open", "O"),
                 };
                 notice.child(
                     div()
