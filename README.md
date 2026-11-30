@@ -99,6 +99,16 @@ Press `c` or click the pen icon to write a new message.
 
 The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
+## Reply all and forward
+
+Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients.
+
+- **Reply all** puts the sender, or the Reply-To address, and the other To addresses in To, and the Cc addresses in Cc. Your address and duplicates are removed. An answer to your own message goes to its To and Cc.
+- **Forward** has empty recipients and the subject `Fwd: …`. The original follows the header block "Forwarded message" with From, Date, Subject, To and Cc.
+- **Thread.** Each answer and each forward stays in the thread. It has the thread id, `In-Reply-To` and `References` of the message that it answers.
+- **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL.
+- **Partial thread.** While the bodies of the thread load, the composer says "Loading the original…" and does not send.
+
 ## Thread actions
 
 The header of an open thread has buttons for archive, spam, delete, the read mark, labels and the star. Their tooltips name the key. On a row, archive, delete and the read mark show when the pointer is on it. A click on them does not open the thread.
@@ -123,10 +133,13 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `s` | Star or unstar |
 | `l` | Labels |
 | `z` | Undo the last action while its notice shows |
-| `r` | Reply |
+| `r` | Reply to the newest message in the reply box |
+| `a` | Reply all to the newest message |
+| `f` | Forward the newest message |
 | `c` | New message |
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧S` | Remove the signature from the message or the reply |
+| `⌘⇧O` | Open or close the quoted original |
 | `⌘R` | Sync |
 | `Esc` | Leave the text field |
 
@@ -148,7 +161,7 @@ In a new message:
 - Fax does not show or send attachments.
 - Fax does not search.
 - Fax does not save drafts. A closed message is gone.
-- The reply box has no reply all and no forward. A reply does not quote the original mail.
+- A forward does not include the attachments of the original mail. The composer names them.
 
 ## Development
 
