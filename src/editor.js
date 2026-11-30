@@ -17,6 +17,9 @@
   // The document got a signature, or the user removed it. A signature
   // that arrives after that does not go in.
   let settled = false;
+  // The user removed the signature. A change of the From address does not
+  // bring one back.
+  let removed = false;
   // The document got a quote, or the user removed it. As `settled`.
   let quoteSettled = false;
   let lastEmpty = null;
@@ -646,6 +649,7 @@
     const caretIn = sig.contains(getSelection().anchorNode);
     sig.remove();
     settled = true;
+    removed = true;
     const last = bodyNodes().pop();
     if (caretIn && last) caretTo(last, last.nodeType === 3 ? last.length : last.childNodes.length);
   }
@@ -733,10 +737,28 @@
     removeQuote,
     removeSignature() {
       settled = true;
+      removed = true;
       const sig = signature();
       if (sig) sig.remove();
       ensureParagraph();
       edited();
+    },
+    // The user chose another From address. Its signature (or null for none)
+    // replaces the signature when the user did not edit it. A signature that
+    // the user edited stays, and is sent as edited. A signature that the user
+    // removed does not come back.
+    swapSignature(html) {
+      const sig = signature();
+      settled = true;
+      if (removed || (sig && sig.innerHTML !== original)) {
+        original = null;
+      } else {
+        if (sig) sig.remove();
+        original = null;
+        if (html !== null) addSignature(html);
+      }
+      ensureParagraph();
+      changed();
     },
     // A saved draft: the body, the signature as the draft has it (or null for
     // none), and the quote (or null for none). The body is hostile input, as a
@@ -747,6 +769,7 @@
       saved = null;
       original = null;
       settled = true;
+      removed = false;
       quoteSettled = true;
       const parsed = parse(blocks(clean(parse(body)).childNodes, false, false));
       doc.append(...parsed.childNodes);
@@ -762,6 +785,7 @@
     reset(html) {
       doc.replaceChildren();
       settled = false;
+      removed = false;
       quoteSettled = false;
       original = null;
       saved = null;

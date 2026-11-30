@@ -13,6 +13,24 @@ use crate::jev::{Category, Triage};
 
 pub const ME: &str = "alex.morgan@example.com";
 
+/// The signature of the send-as address billing@example.com.
+pub const BILLING_SIGNATURE: &str = "<p><b>Fernhill Billing</b><br>Invoices and payments<br>billing@example.com</p>";
+
+/// The send-as addresses of demo mode, as `settings.sendAs.list` gives them: the
+/// account, a team address with a `Reply-To` and no signature, a billing address
+/// with its own signature, and an address that waits for its verification.
+pub fn aliases() -> Vec<crate::gmail::Alias> {
+    crate::gmail::parse_aliases(&serde_json::json!({"sendAs": [
+        {"sendAsEmail": ME, "displayName": "Alex Morgan", "isPrimary": true, "isDefault": true,
+         "signature": SIGNATURE, "verificationStatus": "accepted"},
+        {"sendAsEmail": "team@example.com", "displayName": "Fernhill Team",
+         "replyToAddress": "hello@example.com", "verificationStatus": "accepted"},
+        {"sendAsEmail": "billing@example.com", "displayName": "Fernhill Billing",
+         "signature": BILLING_SIGNATURE, "verificationStatus": "accepted"},
+        {"sendAsEmail": "new@example.com", "displayName": "New Address", "verificationStatus": "pending"},
+    ]}))
+}
+
 /// A signature as signature generators write it: nested tables, inline
 /// styles and a logo. The logo is a `data:` image, so a capture needs no
 /// network.
@@ -596,6 +614,60 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
 /// The drafts in Gmail for the scenes with drafts, as raw RFC 5322 text: a new
 /// message and a reply in "contract" that Fax saved, and a draft that Gmail web
 /// saved, with a table and colors. The scene step `Drafts` adds them.
+/// The drafts that a scene schedules: the draft, its raw message, the seconds after
+/// the demo clock, and the From address.
+pub fn scheduled() -> Vec<(crate::gmail::drafts::DraftRef, String, i64, Option<&'static str>)> {
+    use crate::gmail::Draft;
+    use crate::gmail::drafts::DraftRef;
+
+    let message = |to: &[String], from: Option<&str>, subject: &str, body: &str| {
+        Draft {
+            from,
+            reply_address: None,
+            marker: None,
+            to,
+            cc: &[],
+            bcc: &[],
+            subject,
+            body,
+            html: Some(&format!("<p>{body}</p>")),
+            reply_to: None,
+            inline: &[],
+            files: &[],
+        }
+        .rfc822()
+    };
+    let reference = |n: u32| DraftRef {
+        id: format!("r-later-{n}"),
+        message_id: format!("r-later-{n}-m1"),
+        thread_id: format!("draft-later-{n}"),
+    };
+    vec![
+        (
+            reference(1),
+            message(
+                &["Lena Fischer <lena.fischer@example.com>".into()],
+                None,
+                "Offsite travel plan",
+                "Hi Lena, the train leaves at 08:12. The tickets are in the shared folder.",
+            ),
+            90 * 60,
+            None,
+        ),
+        (
+            reference(2),
+            message(
+                &["Maya Okafor <maya.okafor@example.com>".into()],
+                Some("Fernhill Billing <billing@example.com>"),
+                "Invoice 2026-114 is due",
+                "Hi Maya, a reminder that invoice 2026-114 is due on Friday.",
+            ),
+            22 * 3600 + 30 * 60,
+            Some("billing@example.com"),
+        ),
+    ]
+}
+
 pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     use crate::drafts::{Marker, SIGNATURE_START};
     use crate::gmail::Draft;
@@ -625,6 +697,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     );
     let new = Draft {
         from: None,
+        reply_address: None,
         marker: Some(&new_marker),
         to: &new_to,
         cc: &[],
@@ -649,6 +722,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     let reply_text = format!("Hi Maya,\n\nLegal agrees with *30 days*. I send the signed copy today.{quote_text}");
     let reply = Draft {
         from: None,
+        reply_address: None,
         marker: Some(&reply_marker),
         to: &reply_to,
         cc: &[],
@@ -666,6 +740,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     let web_to = ["Theo Brandt <theo.brandt@example.com>".to_string()];
     let web = Draft {
         from: None,
+        reply_address: None,
         marker: None,
         to: &web_to,
         cc: &[],
@@ -685,6 +760,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     // A draft of another app with script in it. It must run no script in the editor.
     let hostile = Draft {
         from: None,
+        reply_address: None,
         marker: None,
         to: &[],
         cc: &[],
