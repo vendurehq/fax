@@ -289,14 +289,14 @@ mod tests {
     fn ranks_prefix_matches_then_frequency_then_email() {
         let book = contacts(
             &[
-                "Zed Mark <zed@mark.org>",
+                "Zed Mark <zed@mark.example.org>",
                 "Marta Kay <zz@example.com>",
                 "mark@example.com",
                 "Bo <mark2@example.com>",
                 "Bo <mark2@example.com>",
-                "Al Smark <al@smark.com>",
-                "Al Smark <al@smark.com>",
-                "Al Smark <al@smark.com>",
+                "Al Smark <al@smark.example.net>",
+                "Al Smark <al@smark.example.net>",
+                "Al Smark <al@smark.example.net>",
             ],
             "me@example.com",
         );
@@ -308,13 +308,13 @@ mod tests {
                 "mark2@example.com",
                 "mark@example.com",
                 "zz@example.com",
-                "zed@mark.org",
+                "zed@mark.example.org",
             ]
         );
         assert_eq!(emails(book.search("mar", 2)).len(), 2);
         assert!(book.search("", 10).is_empty());
         // Domain prefix.
-        assert_eq!(emails(book.search("smark", 10)), ["al@smark.com"]);
+        assert_eq!(emails(book.search("smark", 10)), ["al@smark.example.net"]);
     }
 
     #[test]
