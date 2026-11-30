@@ -1094,8 +1094,8 @@ impl Fax {
             )
             .child(
                 button("discard-confirm", "Discard")
-                    .bg(p.red)
-                    .text_color(gpui_kit::white())
+                    .bg(p.destructive)
+                    .text_color(p.destructive_foreground)
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_discard(cx))),
             )
             .test_support();

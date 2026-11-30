@@ -7,6 +7,7 @@ mod contacts;
 mod demo;
 mod drafts;
 mod editor;
+mod filters;
 mod focus_guard;
 mod gmail;
 mod jev;
@@ -67,6 +68,17 @@ fn demo_args() -> Option<Demo> {
     })
 }
 
+/// The window opens zoomed to the visible frame of its display. AppKit
+/// keeps `bounds` as the size after the user zooms out. A capture keeps
+/// `bounds`, because each scene needs 1280 × 800 points.
+fn start_bounds(bounds: Bounds<Pixels>, capture: bool) -> WindowBounds {
+    if capture {
+        WindowBounds::Windowed(bounds)
+    } else {
+        WindowBounds::Maximized(bounds)
+    }
+}
+
 fn main() {
     let demo = demo_args();
     // A capture runs in the background: no Dock icon, no focus, no window
@@ -94,7 +106,7 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(start_bounds(bounds, background)),
             window_min_size: Some(size(px(900.), px(560.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Fax".into()),
@@ -121,7 +133,14 @@ fn main() {
                 .ok()
                 .and_then(|_| oauth::stored_refresh_token());
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::Fax::new(config, refresh_token, window, cx))
+                cx.new(|cx| {
+                    let setup = config.is_err();
+                    let mut fax = ui::Fax::new(config, refresh_token, window, cx);
+                    if setup {
+                        fax.open_setup(window, cx);
+                    }
+                    fax
+                })
             })
             .expect("the window opens");
         }
@@ -130,4 +149,19 @@ fn main() {
         }
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::{Bounds, WindowBounds, point, px, size};
+
+    use super::start_bounds;
+
+    #[test]
+    fn start_bounds_zoom_the_app_and_keep_a_capture_at_its_size() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+        assert_eq!(start_bounds(bounds, false), WindowBounds::Maximized(bounds));
+        assert_eq!(start_bounds(bounds, true), WindowBounds::Windowed(bounds));
+    }
 }

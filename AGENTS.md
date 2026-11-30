@@ -5,7 +5,7 @@
 Headless tests do not show pixels. If you change the UI, you must look at it.
 
 1. Render the scenes that your change affects, in dark and in light.
-2. Open each image and look at it. Look for overlap, clipped text, wrong colors or contrast, bad alignment, wrong spacing and popups in the wrong place. The colors and sizes must match the Linear tokens in `src/theme.rs`.
+2. Open each image and look at it. Look for overlap, clipped text, wrong colors or contrast, bad alignment, wrong spacing and popups in the wrong place. The colors and sizes must match the Vendure design tokens in `src/theme.rs` (`vendurehq/design`, branch `v3`, commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b`).
 3. Fix what is wrong. Then render again.
 4. If your change adds a UI state, add a scene for it, or change a scene.
 5. In your report, name each image that you looked at.
@@ -97,6 +97,20 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `draft-gone` | The prompt for a draft that another app sent or discarded |
 | `draft-discard` | The prompt of `⌘⇧D` for a saved draft: Gmail deletes it permanently |
 | `reply-draft` | Text in the reply box after a save |
+| `label-create` | The label picker with a name that no label has: the row "Create label" |
+| `label-created` | That label after Enter: on the thread, in the sidebar, and the notice with Undo |
+| `label-new` | The dialog for a new label (`⇧L`) with a nested name and the colors |
+| `label-taken` | The dialog for a new label with the name of a label that exists, and the error |
+| `label-nested` | Two nested labels below "Clients" in the sidebar, with "Clients" open and its controls |
+| `label-rename` | The dialog to rename the open label (`⇧R`), with its color chosen |
+| `label-delete` | The dialog that asks before it deletes the open label (`⇧D`) |
+| `label-deleted` | The inbox after the delete of the open label, with the notice |
+| `filters` | The Filters dialog (`⇧F`) with the filters of the fixture |
+| `setup` | The setup screen without a Google client: the steps and the empty fields |
+| `setup-filled` | The setup screen with a client ID and a masked secret typed |
+| `jev-off` | The inbox without a Jev key: "Jev is off. Add key" in the sidebar |
+| `jev-key` | The Jev dialog (`⌘,`) without a key, with a masked key typed |
+| `jev-key-saved` | The Jev dialog with a key in the keychain: Remove key |
 
 `cargo run -- --scenes` lists them.
 
@@ -111,7 +125,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `AllMail`, `Older(n)`, `ListEnd`, `More`, `Fail(error)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Attach(name, size)`, `Fails(name)`, `Link(path)`, `Mail(lines)`, `Drafts`, `OpenDraft(id)`, `Save`, `SaveError(error)` and `Elsewhere(gone)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `AllMail` opens All Mail. `Older(n)` adds `n` older threads to the inbox of the fixture, and Jev has sorted those of the first page. `ListEnd` scrolls the list to its end. `More` shows the open view while its next page loads. `Fail(error)` makes the list of the open view fail with this error, as Gmail answers it. In a scene, a search matches a fixture thread when each word of the query, without its operator, is in the sender, the subject or a body. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. With a composer open, `Busy` shows the forwarded file with this name as a file whose bytes load. `Attach` adds a demo file with this name and size to the composer, or else to the reply box. `Fails` shows the forwarded file with this name as a file that did not load. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and opens no panel. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Drafts` puts the drafts of `demo::drafts` into the Gmail of demo mode and into their threads. `OpenDraft` opens the draft with this id in the composer. `Save` saves the draft of the open composer, or else of the reply box, now. `SaveError` makes each next save fail with this error, or work again with `None`. `Elsewhere` changes the draft of the open composer in another app, or with `true` sends or discards it there. In demo mode, drafts stay in memory. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `AllMail`, `Older(n)`, `ListEnd`, `More`, `Fail(error)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Attach(name, size)`, `Fails(name)`, `Link(path)`, `Mail(lines)`, `Setup`, `JevOff`, `Drafts`, `OpenDraft(id)`, `Save`, `SaveError(error)` and `Elsewhere(gone)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `AllMail` opens All Mail. `Older(n)` adds `n` older threads to the inbox of the fixture, and Jev has sorted those of the first page. `ListEnd` scrolls the list to its end. `More` shows the open view while its next page loads. `Fail(error)` makes the list of the open view fail with this error, as Gmail answers it. In a scene, a search matches a fixture thread when each word of the query, without its operator, is in the sender, the subject or a body. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. With a composer open, `Busy` shows the forwarded file with this name as a file whose bytes load. `Attach` adds a demo file with this name and size to the composer, or else to the reply box. `Fails` shows the forwarded file with this name as a file that did not load. `Setup` shows the setup screen, as a start without a Google client does. In demo mode, its Save writes no file. Demo mode has a Jev key in the keychain. `JevOff` removes it, and the dialog (`⌘,`) adds or removes it without the keychain. `Drafts` puts the drafts of `demo::drafts` into the Gmail of demo mode and into their threads. `OpenDraft` opens the draft with this id in the composer. `Save` saves the draft of the open composer, or else of the reply box, now. `SaveError` makes each next save fail with this error, or work again with `None`. `Elsewhere` changes the draft of the open composer in another app, or with `true` sends or discards it there. In demo mode, drafts stay in memory. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and opens no panel. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
@@ -188,3 +202,9 @@ A check scene uses these steps:
 - The headless tests have no web view. There, the editor is a GPUI text area, so `cargo test` does not test `editor.js`. Only the check scenes test it.
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".
 - If a scene does not finish in 20 seconds, the app prints the step where it stopped and exits with status 1.
+
+## Builds and CI
+
+- `scripts/build-app` builds and signs `dist/Fax.app`. `README.md` lists its variables. Do not run the bundle in an agent session: it opens a visible window. Check it with `codesign --verify`, `plutil -lint` and a listing.
+- A build can carry a Google client from `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET` at compile time (`option_env!` in `src/config.rs`). Never print these values, and never put a Jev key into a build.
+- `.github/workflows/ci.yml` runs `cargo test`, `cargo clippy --all-targets -- -D warnings` and a release build. Pin each action by its commit SHA.

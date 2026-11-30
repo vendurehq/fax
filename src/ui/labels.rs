@@ -1,13 +1,15 @@
 //! The label picker (`l`): the user's own labels, with a filter. Enter adds or
 //! removes the highlighted label, Escape closes the picker. With a selection, it
 //! changes the selected threads. A label that only some of them have shows a dash,
-//! and Enter adds it to the others.
+//! and Enter adds it to the others. When no label has the typed name, the last row
+//! creates a label with that name and adds it, as in Gmail web.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::Kind;
+use super::label_edit::{self, Apply};
 use super::{Fax, dot, icon, label_color};
 use crate::gmail::Label;
 use crate::theme::{self, Palette};
@@ -34,9 +36,6 @@ impl Fax {
         } else {
             None
         };
-        if thread.is_none() && self.user_labels.is_empty() {
-            return;
-        }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter labels…"));
         let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
@@ -51,6 +50,8 @@ impl Fax {
                     if let Some(label) = this.picker_labels(cx).get(highlight) {
                         let id = label.id.clone();
                         this.toggle_label(id, window, cx);
+                    } else if this.picker_new(cx).is_some() {
+                        this.create_from_picker(window, cx);
                     }
                 }
                 _ => {}
@@ -84,6 +85,33 @@ impl Fax {
             .collect()
     }
 
+    /// The typed name, when no label has it. Its row comes after the labels.
+    pub(super) fn picker_new(&self, cx: &App) -> Option<String> {
+        let picker = self.picker.as_ref()?;
+        let name = picker.input.read(cx).value().trim().to_string();
+        let taken = self.user_labels.iter().any(|l| l.name.eq_ignore_ascii_case(&name));
+        (!name.is_empty() && !taken).then_some(name)
+    }
+
+    /// Create the label of the typed name and add it to the threads of the picker. A
+    /// name that Gmail or Fax cannot take shows its reason in the status line.
+    fn create_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(name), Some(picker)) = (self.picker_new(cx), &self.picker) else {
+            return;
+        };
+        let apply = match &picker.thread {
+            Some(thread) => Apply::Thread(thread.clone()),
+            None => Apply::Selection,
+        };
+        match label_edit::check_name(&name, &self.user_labels, None) {
+            Ok(name) => {
+                self.close_labels(window, cx);
+                self.create_label(name, None, Some(apply), window, cx);
+            }
+            Err(reason) => self.set_status(reason, cx),
+        }
+    }
+
     fn toggle_label(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.picker.as_ref().map(|picker| picker.thread.clone()) else {
             return;
@@ -104,7 +132,7 @@ impl Fax {
     }
 
     fn move_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.picker_labels(cx).len();
+        let count = self.picker_labels(cx).len() + usize::from(self.picker_new(cx).is_some());
         if let Some(picker) = &mut self.picker
             && count > 0
         {
@@ -113,7 +141,7 @@ impl Fax {
         }
     }
 
-    /// A dialog in the style of Linear's command menu. The web view is hidden while
+    /// A dialog in the style of the Vendure command palette. The web view is hidden while
     /// it shows, because GPUI cannot draw above it.
     pub(super) fn render_labels(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let picker = self.picker.as_ref()?;
@@ -122,6 +150,39 @@ impl Fax {
             None => self.selected_threads(),
         };
         let labels = self.picker_labels(cx);
+        let new = self.picker_new(cx).map(|name| {
+            div()
+                .id("pick-create")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .h(ROW_HEIGHT)
+                .px(px(12.))
+                .mx(px(4.))
+                .rounded(theme::RADIUS_6)
+                .cursor_pointer()
+                .when(picker.highlight == labels.len(), |row| row.bg(p.selected))
+                .hover(|style| style.bg(p.hover))
+                .on_click(cx.listener(|this, _, window, cx| this.create_from_picker(window, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .size(px(16.))
+                        .child(icon("plus", p.text_tertiary)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.text_secondary)
+                        .child(format!("Create label “{name}”")),
+                )
+                .test_support()
+        });
         let rows = labels.iter().enumerate().map(|(index, label)| {
             let id = label.id.clone();
             let with = threads.iter().filter(|t| t.has_label(&label.id)).count();
@@ -156,11 +217,11 @@ impl Fax {
                             if checked || mixed {
                                 let mark = if checked { "check" } else { "minus" };
                                 check
-                                    .border_color(p.brand)
-                                    .bg(p.brand)
-                                    .child(icon(mark, gpui_kit::white()).size(px(12.)))
+                                    .border_color(p.primary)
+                                    .bg(p.primary)
+                                    .child(icon(mark, p.primary_text).size(px(12.)))
                             } else {
-                                check.border_color(p.border_strong)
+                                check.border_color(p.control_border)
                             }
                         }),
                 )
@@ -176,7 +237,7 @@ impl Fax {
             .max_h(ROW_HEIGHT * ROWS + px(8.))
             .overflow_y_scroll()
             .children(rows)
-            .when(labels.is_empty(), |list| {
+            .when(labels.is_empty() && new.is_none(), |list| {
                 list.child(
                     div()
                         .h(ROW_HEIGHT)
@@ -186,18 +247,17 @@ impl Fax {
                         .text_color(p.text_tertiary)
                         .child("No labels"),
                 )
-            });
+            })
+            .children(new);
         let dialog = div()
             .id("labels")
             .flex()
             .flex_col()
             .w(px(440.))
             .h_auto()
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.elevated)
-            .shadow_lg()
+            .rounded(theme::RADIUS_16)
+            .bg(p.menu)
+            .shadow(p.overlay_shadow())
             .overflow_hidden()
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_highlight(-1, cx)))
@@ -232,7 +292,7 @@ impl Fax {
                 .justify_center()
                 .items_start()
                 .pt(px(96.))
-                .bg(p.overlay)
+                .bg(p.scrim_subtle)
                 .on_click(cx.listener(|this, _, window, cx| this.close_labels(window, cx)))
                 .child(dialog),
         )

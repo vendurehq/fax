@@ -35,11 +35,14 @@ pub(crate) mod attach;
 mod bulk;
 mod drafts;
 mod files;
+mod filter_list;
+mod label_edit;
 mod labels;
 mod respond;
 pub mod scenes;
 mod search;
 mod select;
+mod setup;
 
 use actions::{Kind, Tip};
 
@@ -311,7 +314,12 @@ pub struct Fax {
     selection: select::Selection,
     notice: Option<actions::Notice>,
     picker: Option<labels::Picker>,
+    /// The dialog to create, rename or delete a label.
+    label_edit: Option<label_edit::Dialog>,
+    filter_list: Option<filter_list::FilterList>,
     search: search::Search,
+    /// The setup screen and the Jev dialog.
+    setup: setup::Setup,
     /// The attachments of the open thread.
     files: files::Files,
     /// Demo mode: all fixture threads. A view shows those that have its label.
@@ -397,7 +405,10 @@ impl Fax {
             selection: select::Selection::default(),
             notice: None,
             picker: None,
+            label_edit: None,
+            filter_list: None,
             search: search::Search::default(),
+            setup: setup::Setup::default(),
             files: files::Files::default(),
             fixture: None,
             hovered: None,
@@ -571,6 +582,8 @@ impl Fax {
         self.selection.clear();
         self.notice = None;
         self.picker = None;
+        self.label_edit = None;
+        self.filter_list = None;
         self.search = search::Search::default();
         self.removed = Arc::default();
         self.set_status("", cx);
@@ -1315,7 +1328,7 @@ impl Fax {
             .into_iter()
             .filter(|label| label.user)
             .partition(|label| label.name.starts_with("Fax/"));
-        user.sort_by_key(|label| label.name.to_lowercase());
+        user.sort_by_key(|label| label_edit::sort_key(&label.name));
         self.labels = Arc::new(fax.into_iter().map(|l| (l.name, l.id)).collect());
         self.user_labels = user;
         // The label of the open view can vanish in Gmail.
@@ -1324,6 +1337,13 @@ impl Fax {
             && !SYSTEM_VIEWS.iter().any(|(system, ..)| system == id)
         {
             self.view = View::Inbox;
+        }
+        // The label of an open dialog can vanish in Gmail too.
+        if let Some(label_edit::Mode::Rename(id) | label_edit::Mode::Delete(id)) =
+            self.label_edit.as_ref().map(|dialog| &dialog.mode)
+            && !self.user_labels.iter().any(|label| &label.id == id)
+        {
+            self.label_edit = None;
         }
     }
 
@@ -2006,6 +2026,9 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && key == "," && self.gmail.is_some() {
+            return self.open_jev(window, cx);
+        }
         if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() {
             self.select_all(cx);
             return cx.stop_propagation();
@@ -2057,6 +2080,16 @@ impl Fax {
             ("a", false, Some(_)) => self.respond(Respond::ReplyAll, None, window, cx),
             ("f", false, Some(_)) => self.respond(Respond::Forward, None, window, cx),
             ("l", false, Some(_)) => self.open_labels(window, cx),
+            ("l", true, _) => self.open_label_dialog(label_edit::Mode::Create, window, cx),
+            ("r", true, _) if self.view_label().is_some() => {
+                let id = self.view_label().unwrap_or_default();
+                self.open_label_dialog(label_edit::Mode::Rename(id), window, cx);
+            }
+            ("d", true, _) if self.view_label().is_some() => {
+                let id = self.view_label().unwrap_or_default();
+                self.open_label_dialog(label_edit::Mode::Delete(id), window, cx);
+            }
+            ("f", true, _) => self.open_filters(window, cx),
             ("v", false, Some(_)) => self.open_files(window, cx),
             (key, shift, Some(id)) => {
                 let Some(kind) = self.key_action(key, shift) else {
@@ -2087,12 +2120,21 @@ impl Fax {
         })
     }
 
-    /// Escape closes the label picker or the file list, then leaves the search field,
+    /// Escape closes a label dialog, the filters, the label picker or the file list, then leaves the search field,
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discard_asked() {
             return self.cancel_discard(cx);
+        }
+        if self.setup.jev_is_open() {
+            return self.close_jev(window, cx);
+        }
+        if self.label_edit.is_some() {
+            return self.close_label_dialog(window, cx);
+        }
+        if self.filter_list.is_some() {
+            return self.close_filters(window, cx);
         }
         if self.picker.is_some() {
             return self.close_labels(window, cx);
@@ -2239,11 +2281,12 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .h_7()
         .px_3()
         .rounded(theme::RADIUS_6)
-        .bg(p.brand)
-        .text_color(gpui_kit::white())
+        .bg(p.primary)
+        .shadow(p.control_shadow())
+        .text_color(p.primary_text)
         .font_weight(theme::WEIGHT_MEDIUM)
         .cursor_pointer()
-        .hover(|style| style.bg(p.accent))
+        .hover(|style| style.bg(p.primary_hover))
         .child(label)
 }
 
@@ -2346,6 +2389,18 @@ fn dot(color: Hsla) -> Div {
     div().flex_none().size_2().rounded_full().bg(color)
 }
 
+/// The brand mark at the left edge of the selected row.
+fn selected_marker(p: Palette) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .top(px(10.))
+        .bottom(px(10.))
+        .w(px(2.))
+        .rounded_full()
+        .bg(p.brand)
+}
+
 fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
     let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()
@@ -2355,8 +2410,8 @@ fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
         .justify_center()
         .size(size)
         .rounded_full()
-        .bg(p.brand)
-        .text_color(gpui_kit::white())
+        .bg(p.selected)
+        .text_color(p.text_tertiary)
         .text_size(theme::TEXT_MICRO)
         .font_weight(theme::WEIGHT_SEMIBOLD)
         .child(initial)
@@ -2365,10 +2420,10 @@ fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
 fn category_color(category: Category, p: Palette) -> Hsla {
     match category {
         Category::Newsletter => p.blue,
-        Category::Promotion => p.orange,
+        Category::Promotion => p.gold,
         Category::Receipt => p.green,
         Category::Notification => p.yellow,
-        Category::Social => p.teal,
+        Category::Social => p.violet,
         Category::Calendar => p.red,
         Category::Update => p.text_tertiary,
     }
@@ -2397,7 +2452,7 @@ fn section_title(title: &'static str, p: Palette) -> Div {
         .child(title)
 }
 
-/// Linear label: outlined pill with a colored dot.
+/// A label: an outline badge with a colored dot.
 fn pill(label: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
     div()
         .flex()
@@ -2463,7 +2518,7 @@ fn loading_row(index: usize, p: Palette) -> Div {
         div()
             .flex()
             .items_center()
-            .child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.hover))
+            .child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.selected))
             .child(div().w_0().overflow_hidden().child("\u{a0}"))
     };
     div()
@@ -2533,6 +2588,16 @@ impl Fax {
     }
 
     fn render_welcome(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let status = div().text_color(p.text_tertiary).child(self.status.clone());
+        if let Err(problem) = &self.config {
+            return div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(self.render_setup(problem, p, cx).child(status));
+        }
         let column = div()
             .flex()
             .flex_col()
@@ -2546,8 +2611,8 @@ impl Fax {
                     .justify_center()
                     .size_12()
                     .rounded(theme::RADIUS_12)
-                    .bg(p.brand)
-                    .child(icon("mail", gpui_kit::white()).size_6()),
+                    .bg(p.brand_fill)
+                    .child(icon("mail", p.brand_foreground).size_6()),
             )
             .child(
                 div()
@@ -2555,38 +2620,14 @@ impl Fax {
                     .font_weight(theme::WEIGHT_MEDIUM)
                     .child("Sign in to Fax"),
             );
-        let column = match &self.config {
-            Ok(_) => column.child(
-                primary_button("sign-in", "Continue with Google", p)
-                    .h_10()
-                    .w(px(280.))
-                    .justify_center()
-                    .rounded(theme::RADIUS_8)
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
-            ),
-            Err(problem) => column
-                .child(
-                    div()
-                        .text_center()
-                        .text_color(p.text_tertiary)
-                        .child(format!("{problem}, then start Fax again.")),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .p_3()
-                        .rounded(theme::RADIUS_8)
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.panel)
-                        .font_family("Menlo")
-                        .text_size(theme::TEXT_MINI)
-                        .text_color(p.text_secondary)
-                        .child(
-                            "{\n  \"google_client_id\": \"…\",\n  \"google_client_secret\": \"…\",\n  \"typesafe_api_key\": \"…\"\n}",
-                        ),
-                ),
-        };
+        let column = column.child(
+            primary_button("sign-in", "Continue with Google", p)
+                .h_10()
+                .w(px(280.))
+                .justify_center()
+                .rounded(theme::RADIUS_8)
+                .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+        );
         div()
             .flex()
             .flex_col()
@@ -2594,7 +2635,16 @@ impl Fax {
             .items_center()
             .justify_center()
             .window_control_area(WindowControlArea::Drag)
-            .child(column.child(div().text_color(p.text_tertiary).child(self.status.clone())))
+            .child(column.child(status))
+    }
+
+    /// The icon of the active view is the brand mark.
+    fn nav_icon_color(&self, view: &View, p: Palette) -> Hsla {
+        if self.view == *view {
+            p.brand
+        } else {
+            p.text_tertiary
+        }
     }
 
     fn nav_item(
@@ -2621,7 +2671,7 @@ impl Fax {
             .rounded(theme::RADIUS_6)
             .font_weight(theme::WEIGHT_MEDIUM)
             .text_color(if active { p.text } else { p.text_secondary })
-            .when(active, |item| item.bg(p.selected))
+            .when(active, |item| item.bg(p.sidebar_active))
             .cursor_pointer()
             .hover(|style| style.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2643,11 +2693,11 @@ impl Fax {
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let account = self.me.split('@').next().unwrap_or_default().to_string();
         let status = if !self.queued.is_empty() {
-            format!("Jev sorts {} threads…", self.queued.len()).into()
-        } else if matches!(&self.config, Ok(config) if config.typesafe_api_key.is_none()) {
-            "Add typesafe_api_key to sort mail".into()
+            format!("Jev sorts {} threads…", self.queued.len()).into_any_element()
+        } else if self.jev_key().is_none() {
+            self.render_jev_off(p, cx).into_any_element()
         } else {
-            self.status.clone()
+            self.status.clone().into_any_element()
         };
         div()
             .flex()
@@ -2700,7 +2750,7 @@ impl Fax {
                     .overflow_y_scroll()
                     .child(self.nav_item(
                         View::Inbox,
-                        icon("inbox", p.text_tertiary).into_any_element(),
+                        icon("inbox", self.nav_icon_color(&View::Inbox, p)).into_any_element(),
                         p,
                         cx,
                     ))
@@ -2710,14 +2760,15 @@ impl Fax {
                     .children(SYSTEM_VIEWS.iter().map(|(id, _, icon_name)| {
                         self.nav_item(
                             View::Label(id.to_string()),
-                            icon(icon_name, p.text_tertiary).into_any_element(),
+                            icon(icon_name, self.nav_icon_color(&View::Label(id.to_string()), p))
+                                .into_any_element(),
                             p,
                             cx,
                         )
                     }))
                     .child(self.nav_item(
                         View::All,
-                        icon("mails", p.text_tertiary).into_any_element(),
+                        icon("mails", self.nav_icon_color(&View::All, p)).into_any_element(),
                         p,
                         cx,
                     ))
@@ -2730,17 +2781,7 @@ impl Fax {
                             cx,
                         )
                     }))
-                    .when(!self.user_labels.is_empty(), |nav| {
-                        nav.child(section_title("Labels", p))
-                    })
-                    .children(self.user_labels.iter().map(|label| {
-                        self.nav_item(
-                            View::Label(label.id.clone()),
-                            dot(label_color(label, p)).into_any_element(),
-                            p,
-                            cx,
-                        )
-                    })),
+                    .child(self.render_label_nav(p, cx)),
             )
             .child(
                 div()
@@ -2759,6 +2800,19 @@ impl Fax {
                             .text_color(p.text_tertiary)
                             .child(status),
                     )
+                    .child(with_tip(
+                        icon_button("jev-key", "key-round", p)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_jev(window, cx))),
+                        "Jev key",
+                        "⌘,",
+                    ))
+                    .child(with_tip(
+                        icon_button("filters-open", "funnel", p).on_click(
+                            cx.listener(|this, _, window, cx| this.open_filters(window, cx)),
+                        ),
+                        "Filters",
+                        "⇧F",
+                    ))
                     .child(
                         icon_button("sign-out", "log-out", p)
                             .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
@@ -2820,6 +2874,7 @@ impl Fax {
         // The checkbox shows on hover, and on each row while a selection exists. It
         // takes the place of the unread dot.
         let selecting = !self.selection.is_empty();
+        let marked = checked || (selected && !selecting);
         let check_id = thread.id.clone();
         let checkbox = div()
             .id(SharedString::from(format!("check-{id}")))
@@ -2835,11 +2890,11 @@ impl Fax {
             .map(|check| {
                 if checked {
                     check
-                        .border_color(p.brand)
-                        .bg(p.brand)
-                        .child(icon("check", gpui_kit::white()).size(px(10.)))
+                        .border_color(p.primary)
+                        .bg(p.primary)
+                        .child(icon("check", p.primary_text).size(px(10.)))
                 } else {
-                    check.border_color(p.text_quaternary).bg(p.panel)
+                    check.border_color(p.control_border).bg(p.panel)
                 }
             })
             .when(!selecting && !hovered, |check| {
@@ -2910,17 +2965,13 @@ impl Fax {
             .cursor_pointer()
             .relative()
             .group("row")
-            .when(selected, |row| row.bg(p.selected))
-            .when(hovered && !selected, |row| row.bg(p.hover))
-            // A selected row has a brand tint, above the mark of the open row.
-            .when(checked, |row| row.bg(p.brand.opacity(0.16)))
-            .hover(move |style| {
-                style.bg(match (checked, selected) {
-                    (true, _) => p.brand.opacity(0.22),
-                    (false, true) => p.selected,
-                    (false, false) => p.hover,
-                })
-            })
+            // A checked row is the selected row of the Vendure table: the muted
+            // fill and the brand bar. Without a selection, the open row has the
+            // same mark. During a selection, the open row is only the cursor, so
+            // it has the hover fill.
+            .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
+            .when(!marked && (hovered || selected), |row| row.bg(p.hover))
+            .hover(move |style| style.bg(if marked { p.selected } else { p.hover }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_row(&id, event.modifiers(), window, cx)
             }))
@@ -2935,7 +2986,7 @@ impl Fax {
                         gpui_kit::transparent_black()
                     }))
                     .when(draft.is_some(), |line| {
-                        line.child(div().flex_none().text_color(p.red).child("Draft"))
+                        line.child(div().flex_none().text_color(p.destructive_text).child("Draft"))
                     })
                     .child(
                         div()
@@ -3295,6 +3346,9 @@ impl Render for Fax {
                 && self.compose.is_none()
                 && self.picker.is_none()
                 && self.files.picker.is_none()
+                && !self.setup.jev_is_open()
+                && self.label_edit.is_none()
+                && self.filter_list.is_none()
                 && self.selection.is_empty();
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
@@ -3311,7 +3365,9 @@ impl Render for Fax {
             .size_full()
             .bg(p.bg)
             .font_family(theme::FONT)
+            .font_features(theme::font_features())
             .text_size(theme::TEXT_SMALL)
+            .line_height(relative(theme::LINE_RELATIVE))
             .text_color(p.text);
 
         if self.gmail.is_none() {
@@ -3319,14 +3375,14 @@ impl Render for Fax {
         }
         root.child(self.render_sidebar(p, cx))
             .child(
-                // Linear draws the content as a panel inset in the window.
+                // The content is a `surface` panel inset in the `background`.
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .my_2()
                     .mr_2()
-                    .rounded(theme::RADIUS_8)
+                    .rounded(theme::RADIUS_12)
                     .border_1()
                     .border_color(p.border)
                     .bg(p.panel)
@@ -3338,6 +3394,9 @@ impl Render for Fax {
             .children(self.render_discard_prompt(p, cx))
             .children(self.render_labels(p, cx))
             .children(self.render_files(p, cx))
+            .children(self.render_jev(p, cx))
+            .children(self.render_label_dialog(p, cx))
+            .children(self.render_filters(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
@@ -3391,7 +3450,7 @@ mod tests {
         }
     }
 
-    fn label(id: &str, name: &str, user: bool) -> Label {
+    pub(super) fn label(id: &str, name: &str, user: bool) -> Label {
         Label {
             id: id.into(),
             name: name.into(),
@@ -3405,6 +3464,7 @@ mod tests {
             google_client_id: "id".into(),
             google_client_secret: "secret".into(),
             typesafe_api_key: None,
+            jev_key_from: None,
         }
     }
 
@@ -3986,7 +4046,7 @@ mod tests {
 
     /// A window with the threads "a", "b" and "c" in the inbox, signed in to an
     /// account whose requests fail without network. `demo` makes the requests stay local.
-    fn inbox(
+    pub(super) fn inbox(
         cx: &mut TestAppContext,
         demo: bool,
     ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Fax>) {
@@ -4016,16 +4076,16 @@ mod tests {
         (window, fax)
     }
 
-    fn ids(fax: &Fax) -> Vec<String> {
+    pub(super) fn ids(fax: &Fax) -> Vec<String> {
         fax.threads.iter().map(|t| t.id.clone()).collect()
     }
 
-    fn press(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
+    pub(super) fn press(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
         cx.update_window(window, |_, window, cx| window.press(key, cx))
             .unwrap();
     }
 
-    fn open(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) {
+    pub(super) fn open(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) {
         cx.update_window(window, |_, window, cx| {
             window.click(SharedString::from(format!("thread-{id}")), cx)
         })
@@ -5693,6 +5753,85 @@ mod tests {
             let fax = fax.read(cx);
             assert!(!fax.threads.iter().any(|t| t.id == "draft-offsite"));
             assert_eq!(fax.drafts.count, count - 1);
+        });
+    }
+
+    // ---- setup and Jev key ----
+
+    fn jev_key(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<crate::config::KeySource> {
+        cx.update(|cx| fax.read(cx).jev_key())
+    }
+
+    #[gpui_kit::test]
+    fn cmd_comma_adds_and_removes_the_jev_key_in_demo_mode(cx: &mut TestAppContext) {
+        use crate::config::KeySource;
+        let (window, fax) = inbox(cx, true);
+        assert_eq!(jev_key(cx, &fax), None);
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| window.input("ts_demo_0000", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        assert_eq!(jev_key(cx, &fax), Some(KeySource::Keychain));
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.setup.jev_is_open());
+            assert_eq!(fax.status, "Jev key saved");
+        });
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("jev-remove", cx)
+        })
+            .unwrap();
+        assert_eq!(jev_key(cx, &fax), None);
+        press(cx, window, "cmd-,");
+        press(cx, window, "escape");
+        cx.update(|cx| assert!(!fax.read(cx).setup.jev_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn a_test_build_keeps_the_jev_key_out_of_the_keychain(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| window.input("ts_demo_0000", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        assert_eq!(jev_key(cx, &fax), None);
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.status.starts_with("Key not saved"), "{}", fax.status);
+            assert!(fax.setup.jev_is_open());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_setup_screen_saves_no_file_in_a_test_build(cx: &mut TestAppContext) {
+        let (window, fax) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut fax = Fax::new(Err("No Google OAuth client".into()), None, window, cx);
+                    fax.open_setup(window, cx);
+                    fax
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("123-abc.apps.googleusercontent.com", cx);
+        })
+        .unwrap();
+        press(cx, window, "tab");
+        cx.update_window(window, |_, window, cx| window.input("demo-secret", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.config.is_err());
+            assert!(fax.status.starts_with("Not saved: A test build"), "{}", fax.status);
         });
     }
 }

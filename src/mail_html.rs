@@ -23,27 +23,30 @@ pub const COLUMN_PADDING: f32 = 32.;
 /// the system setting "Show scroll bars".
 pub const SCROLLBAR_WIDTH: f32 = 10.;
 
-/// Colors are the Linear tokens that `theme.rs` uses for the panel. The
-/// sizes of `main` and of the scrollbar are the constants above.
+/// Colors are the Vendure tokens of the panel in `theme.rs`: `--bg` is
+/// `panel`, `--muted` is `selected`. The test `style_uses_the_palette` keeps
+/// them equal. The sizes of `main` and of the scrollbar are the constants
+/// above, and the text sizes are those of `theme.rs`.
 const STYLE: &str = r#"
-:root { color-scheme: light dark; --bg: #ffffff; --text: #282a30; --secondary: #3c4149;
-  --tertiary: #6f6e77; --border: #e9e8ea; --scrollbar: rgba(0, 0, 0, 0.1);
-  --hover: rgba(0, 0, 0, 0.05); }
+:root { color-scheme: light dark; --bg: #f8fbfd; --text: #131719; --secondary: #3f4345;
+  --tertiary: #626567; --border: rgba(19, 23, 25, 0.0975); --muted: rgba(19, 23, 25, 0.055);
+  --scrollbar: rgba(19, 23, 25, 0.0975); --hover: rgba(19, 23, 25, 0.0275); --destructive: #c3232e; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #0f1011; --text: #f7f8f8; --secondary: #d0d6e0; --tertiary: #8a8f98;
-    --border: #23252a; --scrollbar: rgba(255, 255, 255, 0.1);
-    --hover: rgba(255, 255, 255, 0.05); }
+  :root { --bg: #181c1e; --text: #eef1f3; --secondary: #d2d5d6; --tertiary: #a0a4a6;
+    --border: rgba(255, 255, 255, 0.075); --muted: rgba(238, 241, 243, 0.06);
+    --scrollbar: rgba(255, 255, 255, 0.075); --hover: rgba(238, 241, 243, 0.03); --destructive: #ff6b72; }
 }
 ::-webkit-scrollbar { width: 10px; background: transparent; }
 ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
   background: var(--scrollbar) padding-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
-  font: 13px/1.5 "Inter", -apple-system, sans-serif; }
+  font: 14px/20px "Inter", -apple-system, sans-serif; font-feature-settings: "cv11", "ss01", "ss03";
+  -webkit-font-smoothing: antialiased; }
 main { max-width: 760px; margin: 0 auto; padding: 0 32px 24px; }
 article { border-top: 1px solid var(--border); padding: 20px 0; }
 header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-.avatar { flex: none; width: 20px; height: 20px; border-radius: 50%; background: #5e6ad2;
-  color: #fff; font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
+.avatar { flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--muted);
+  color: var(--tertiary); font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
 .name { flex: none; font-weight: 500; }
 .email { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
@@ -54,10 +57,10 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
   height: 24px; border-radius: 6px; color: var(--tertiary); }
 .answer a:hover { background: var(--hover); color: var(--secondary); }
 .answer a.edit { width: auto; padding: 0 8px; font-size: 12px; text-decoration: none; }
-.draft { flex: none; color: #eb5757; font-size: 12px; }
+.draft { flex: none; color: var(--destructive); font-size: 12px; }
 .answer svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
-.text { font-size: 15px; line-height: 24px; color: var(--secondary); white-space: pre-wrap;
+.text { font-size: 14px; line-height: 21px; color: var(--secondary); white-space: pre-wrap;
   overflow-wrap: anywhere; }
 /* HTML mail assumes a white page. The containment keeps the mail, also its
    fixed boxes, inside this box. */
@@ -378,6 +381,41 @@ mod tests {
         )));
         assert!(STYLE.contains(&format!(
             "::-webkit-scrollbar {{ width: {SCROLLBAR_WIDTH}px;"
+        )));
+    }
+
+    #[test]
+    fn style_uses_the_palette() {
+        use crate::theme::{self, Palette, css};
+        for p in [Palette::light(), Palette::dark()] {
+            for (name, color) in [
+                ("bg", p.panel),
+                ("text", p.text),
+                ("secondary", p.text_secondary),
+                ("tertiary", p.text_tertiary),
+                ("border", p.border),
+                ("muted", p.selected),
+                ("scrollbar", p.scrollbar),
+                ("hover", p.hover),
+                ("destructive", p.destructive_text),
+            ] {
+                let value = format!("--{name}: {};", css(color));
+                assert!(STYLE.contains(&value), "STYLE has no `{value}`");
+            }
+        }
+        let size = |px: gpui_kit::Pixels| f32::from(px);
+        assert!(STYLE.contains(&format!(
+            "font: {}px/20px \"Inter\"",
+            size(theme::TEXT_SMALL)
+        )));
+        assert!(STYLE.contains(&format!(
+            ".text {{ font-size: {}px; line-height: {}px;",
+            size(theme::TEXT_REGULAR),
+            size(theme::LINE_REGULAR)
+        )));
+        assert!(STYLE.contains(&format!(
+            ".date {{ flex: none; color: var(--tertiary); font-size: {}px;",
+            size(theme::TEXT_MINI)
         )));
     }
 

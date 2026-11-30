@@ -264,25 +264,25 @@ mod tests {
 
     #[test]
     fn inline_formats() {
-        let markdown = "Hi **bold**, *italic*, `a < b` and [docs](https://x.io/?a=1&b=\"2\").";
+        let markdown = "Hi **bold**, *italic*, `a < b` and [docs](https://example.com/?a=1&b=\"2\").";
         assert_eq!(
             to_html(markdown),
             "<p style=\"margin:0 0 12px\">Hi <strong>bold</strong>, <em>italic</em>, \
              <code style=\"font-family:Menlo,Consolas,monospace;font-size:90%;background:#f4f4f5;padding:1px 4px;border-radius:3px\">a &lt; b</code> \
-             and <a href=\"https://x.io/?a=1&amp;b=&quot;2&quot;\">docs</a>.</p>"
+             and <a href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\">docs</a>.</p>"
         );
         assert_eq!(
             to_text(markdown),
-            "Hi bold, italic, a < b and docs (https://x.io/?a=1&b=\"2\")."
+            "Hi bold, italic, a < b and docs (https://example.com/?a=1&b=\"2\")."
         );
     }
 
     #[test]
     fn a_link_without_a_scheme_gets_one() {
         assert_eq!(
-            to_html("[docs](example.com/a) and [Ann](ann@x.io)"),
+            to_html("[docs](example.com/a) and [Ann](ann@example.com)"),
             "<p style=\"margin:0 0 12px\"><a href=\"https://example.com/a\">docs</a> \
-             and <a href=\"mailto:ann@x.io\">Ann</a></p>"
+             and <a href=\"mailto:ann@example.com\">Ann</a></p>"
         );
         assert_eq!(
             to_text("[docs](example.com/a)"),
@@ -292,8 +292,8 @@ mod tests {
 
     #[test]
     fn a_link_with_its_url_as_text_shows_once() {
-        assert_eq!(to_text("<https://x.io>"), "https://x.io");
-        assert_eq!(to_text("<ann@x.io>"), "ann@x.io");
+        assert_eq!(to_text("<https://example.com>"), "https://example.com");
+        assert_eq!(to_text("<ann@example.com>"), "ann@example.com");
     }
 
     #[test]

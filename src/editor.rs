@@ -174,17 +174,18 @@ pub fn js_string(s: &str) -> String {
 fn page() -> &'static str {
     static PAGE: OnceLock<String> = OnceLock::new();
     PAGE.get_or_init(|| {
-        let fonts: [(&[u8], u16, &str); 4] = [
-            (include_bytes!("../assets/fonts/Inter-Regular.ttf"), 400, "normal"),
-            (include_bytes!("../assets/fonts/Inter-Italic.ttf"), 400, "italic"),
-            (include_bytes!("../assets/fonts/Inter-SemiBold.ttf"), 600, "normal"),
-            (include_bytes!("../assets/fonts/Inter-SemiBoldItalic.ttf"), 600, "italic"),
+        let fonts: [(&str, &[u8], u16, &str); 5] = [
+            ("Inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"), 400, "normal"),
+            ("Inter", include_bytes!("../assets/fonts/Inter-Italic.ttf"), 400, "italic"),
+            ("Inter", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"), 600, "normal"),
+            ("Inter", include_bytes!("../assets/fonts/Inter-SemiBoldItalic.ttf"), 600, "italic"),
+            ("Geist Mono", include_bytes!("../assets/fonts/GeistMono-Regular.ttf"), 400, "normal"),
         ];
         let faces: String = fonts
             .iter()
-            .map(|(bytes, weight, style)| {
+            .map(|(family, bytes, weight, style)| {
                 format!(
-                    "@font-face {{ font-family: Inter; font-weight: {weight}; font-style: {style}; \
+                    "@font-face {{ font-family: '{family}'; font-weight: {weight}; font-style: {style}; \
                      src: url(data:font/ttf;base64,{}) format('truetype'); }}\n",
                     base64::engine::general_purpose::STANDARD.encode(bytes)
                 )
@@ -199,13 +200,7 @@ fn page() -> &'static str {
     })
 }
 
-fn css_color(color: Hsla) -> String {
-    let Rgba { r, g, b, a } = color.to_rgb();
-    let byte = |c: f32| (c * 255.).round() as u8;
-    format!("rgba({}, {}, {}, {a:.3})", byte(r), byte(g), byte(b))
-}
-
-/// The custom properties of the page, from the Linear tokens.
+/// The custom properties of the page, from the Vendure tokens in `theme.rs`.
 fn properties(kind: Kind, p: Palette, dark: bool) -> String {
     let (padding, placeholder) = match kind {
         Kind::Compose => ("16px 24px 24px", "Write your message. Markdown works."),
@@ -217,12 +212,14 @@ fn properties(kind: Kind, p: Palette, dark: bool) -> String {
         ("text", p.text),
         ("secondary", p.text_secondary),
         ("tertiary", p.text_tertiary),
+        ("faint", p.text_quaternary),
         ("border", p.border_strong),
-        ("link", p.accent),
+        ("code-border", p.border),
+        ("link", p.brand_text),
         ("scrollbar", p.scrollbar),
         ("selection", p.brand.opacity(0.36)),
-        // As the code of the GPUI theme in `theme::apply`.
-        ("code", if dark { p.selected } else { p.hover }),
+        ("code", p.code),
+        ("accent", p.accent),
     ];
     let mut css = format!(
         ":root {{ color-scheme: {}; --padding: {padding}; --placeholder: {}; \
@@ -233,7 +230,7 @@ fn properties(kind: Kind, p: Palette, dark: bool) -> String {
         f32::from(theme::LINE_REGULAR),
     );
     for (name, color) in colors {
-        css.push_str(&format!(" --{name}: {};", css_color(color)));
+        css.push_str(&format!(" --{name}: {};", theme::css(color)));
     }
     css.push_str(" }");
     css

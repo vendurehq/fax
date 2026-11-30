@@ -1,19 +1,67 @@
 # Fax
 
-A native Gmail client for macOS, written in Rust with GPUI. The interface uses the Linear design tokens. Jev sorts the inbox into two sections:
+Fax is a native Gmail client for macOS, written in Rust with GPUI. It talks to the Gmail API directly from your Mac. The interface uses the tokens of the [Vendure design system](https://github.com/vendurehq/design), version 3, at commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b` (`src/theme.rs`). Jev, an optional classification model, sorts the inbox into two sections:
 
 - **Action required**: mail that waits for you.
 - **Everything else**: newsletters, receipts, notifications and other mail. Fax gives each thread a category label.
 
-## Setup
+![Fax](docs/screenshot.png)
 
-Fax ships with no credentials. You supply your own.
+<!-- The owner adds docs/screenshot.png. -->
 
-1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the Gmail API.
-2. Configure the OAuth consent screen. While the app is in testing, add your Gmail address as a test user.
-3. Create an OAuth client ID of type **Desktop app**. Copy the client ID and the client secret.
-4. In the [TypeSafe console](https://console.typesafe.ai/), create an API key for Jev.
-5. Write `~/Library/Application Support/fax/config.json`:
+## State
+
+Fax is in early development. One Gmail account at a time. No releases yet: build it from source. The sections below and [Limits](#limits) say what works and what does not.
+
+## Requirements
+
+- macOS 13 or later.
+- Rust stable with edition 2024 (`rustup`).
+- Xcode Command Line Tools (`xcode-select --install`).
+- A Gmail or Google Workspace account, and a Google Cloud project for the OAuth client. See [Google setup](#google-setup).
+- Optional: a TypeSafe API key for Jev. See [Jev](#jev).
+
+## Build from source
+
+```sh
+git clone https://github.com/vendurehq/fax.git
+cd fax
+cargo run --release
+```
+
+A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup), paste the client ID and the client secret, and click **Save**. Fax writes them to `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
+
+`scripts/build-app` builds `Fax.app` in `dist/`. See [Builds with a Google client](#builds-with-a-google-client).
+
+## Google setup
+
+Fax uses the OAuth flow for installed apps: a loopback redirect with PKCE. Each organization or person uses an OAuth client of their own. Fax ships with none.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project.
+2. Enable the Gmail API for the project.
+3. Configure the OAuth consent screen (Google Auth Platform, "Audience"):
+   - **Internal**, for a Google Workspace organization. Only the users of the organization can sign in. The project must belong to the organization.
+   - **External**, for a personal Gmail account. Keep the publishing status "Testing", and add each address that signs in as a test user.
+4. Add the two Gmail scopes to the consent screen (Google Auth Platform, "Data Access"): `https://www.googleapis.com/auth/gmail.modify` and `https://www.googleapis.com/auth/gmail.settings.basic`.
+5. Create an OAuth client ID of type **Desktop app**. Copy the client ID and the client secret.
+6. Give them to Fax: on the setup screen, in `config.json`, in the environment variables, or in a build. See [Configuration](#configuration).
+
+What Google says about these choices:
+
+- **The client secret of a desktop app is not a secret.** "Desktop apps are public clients and cannot keep secrets confidential. Always use PKCE" ([OAuth 2.0 for iOS & Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app)). "In this context, the client secret is obviously not treated as a secret" ([Using OAuth 2.0](https://developers.google.com/identity/protocols/oauth2)). The same page marks `client_secret` as "Optional" in the token requests. Fax always sends it.
+- **Both scopes are restricted.** The [Gmail API scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) page lists `gmail.modify` ("Read, compose, and send emails from your Gmail account") and `gmail.settings.basic` ("See, edit, create, or change your email settings and filters in Gmail") in the table of restricted scopes. Restricted scopes "provide wide access to Google user data and require restricted scope OAuth App Verification". Fax needs `gmail.modify` to read, label, archive, trash and send mail. It does not permit a permanent delete, so Fax never deletes mail. `gmail.settings.basic` is for Gmail filters.
+- **Internal.** "For apps used only internally by your Google Workspace organization, scopes aren't listed on the consent screen and use of restricted or sensitive scopes doesn't require further review by Google" ([Configure the OAuth consent screen](https://developers.google.com/workspace/guides/configure-oauth-consent)).
+- **External in testing.** At most 100 test users. "Authorizations by a test user will expire seven days from the time of consent", and so does the refresh token ([Manage App Audience](https://support.google.com/cloud/answer/15549945), [token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)). You must sign in again each week.
+- **External in production.** A restricted scope needs OAuth app verification, again each year ([Unverified apps](https://support.google.com/cloud/answer/9110914)). An app that can reach the data through a server of its own also needs a security assessment (CASA) each year ([Restricted scope verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification)). Until then, Google shows the "unverified app" screen, and at most 100 new users can sign in ([Unverified apps](https://support.google.com/cloud/answer/7454865)).
+
+So: an organization on Google Workspace uses an Internal client. A single person uses an External client in testing, with their own address as the test user, and signs in again every 7 days.
+
+## Configuration
+
+Fax reads the Google client from the first source that has a client ID:
+
+1. The environment variables `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET`.
+2. `~/Library/Application Support/fax/config.json`:
 
    ```json
    {
@@ -23,15 +71,53 @@ Fax ships with no credentials. You supply your own.
    }
    ```
 
-   The environment variables `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` and `TYPESAFE_API_KEY` override the file.
+3. The client of the build, if the build has one.
 
-6. Start the app and sign in:
+The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. The sign-out button removes it.
 
-   ```sh
-   cargo run --release
-   ```
+### Builds with a Google client
 
-Fax requests the `gmail.modify` scope: read, label, archive, trash and send. This scope does not permit a permanent delete, so Fax never deletes mail. Gmail deletes a thread 30 days after it goes to the trash. It keeps the refresh token in the macOS keychain. If `typesafe_api_key` is absent, the mail stays in an "Unsorted" section.
+A build can carry the client of an organization, so that its users do not do the setup:
+
+```sh
+FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
+```
+
+`cargo build` reads the two variables at compile time and puts the values into the binary. Cargo builds again when they change. The script prints only "set" or "not set" for each value. The binary contains the values, and `strings` shows them. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization.
+
+`scripts/build-app` writes `dist/Fax.app` with an `Info.plist` and the license files, and signs it. Its variables:
+
+| Variable | Use |
+| --- | --- |
+| `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of the build. Set both or neither. |
+| `FAX_BUNDLE_ID` | The bundle identifier. Default `io.vendure.fax`. |
+| `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
+| `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
+| `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |
+
+The workflow "Build app" (`.github/workflows/build-app.yml`) runs the script with the repository secrets `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET`, and uploads `Fax.zip`. In a public repository, each signed-in GitHub user can download the artifacts of a run. The artifact stays for 1 day.
+
+The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. The repository has no app icon yet.
+
+## Jev
+
+Jev is a classification model of TypeSafe (`api.typesafe.ai`). Each call costs money, so a build never contains a Jev key. Each user adds a key of their own:
+
+1. In the [TypeSafe console](https://console.typesafe.ai/), create an API key.
+2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar. Paste the key and click **Save to keychain**.
+
+Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. The dialog removes only a key in the keychain. Without a key, the sidebar says "Jev is off. Add key", and the inbox threads stay in an "Unsorted" section.
+
+## Privacy
+
+Fax has no server. It sends data to these services only:
+
+- **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there.
+- **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](#triage).
+- **Image hosts**: remote images of a mail load only when you click the image button of the thread. The images of your Gmail signature load in the editor.
+- **Your browser** opens the links that you click.
+
+Fax keeps these files on your Mac: `config.json`, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token and the Jev key are in the keychain. Fax writes no mail content to its log on stderr.
 
 ## Triage
 
@@ -45,6 +131,16 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 ## Gmail labels
 
 The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
+
+- **Create.** Click `+` at "Labels" or press `⇧L`. Type a name, pick a color if you want one, and press Enter. A slash nests a label: `Clients/Acme` shows as "Acme" below "Clients". In the label picker (`l`), type a name that no label has, and the last row creates the label and adds it to the open thread or to the selection, as in Gmail web.
+- **Rename.** Point at a label in the sidebar and click the pencil, or open the label and press `⇧R`. You can also change its color. The nested labels get the new name too, as in Gmail web. The new name shows at once. If Gmail refuses it, the old name comes back and the status line says why.
+- **Delete.** Click the trash icon of the label, or open the label and press `⇧D`. Fax asks first. Gmail takes the label off each conversation, and the conversations stay. You cannot undo a delete. When the open view is that label, Fax goes to the inbox. Nested labels stay, with their full names.
+- Fax refuses an empty name, a name with an empty part between slashes, a name of a Gmail system label such as Inbox, a name that a label has already (in upper or lower case), and names that start with `Fax/`. Fax keeps its categories in the `Fax/*` labels, so it does not show them under "Labels" and you cannot rename or delete them in Fax. If you rename or delete one in Gmail web, Fax makes it again at the next sync.
+- A change in Fax shows in Gmail web at once. A change in Gmail web shows in Fax at the next sync (`⌘R`). Each create, rename and delete is one request of 5 quota units. A rename with nested labels is one request for each label.
+
+## Filters
+
+Press `⇧F` or click the funnel at the bottom of the sidebar to see your Gmail filters in plain words, such as "From billing@example.com → Apply the label Receipts, skip the inbox". The list is one request of 1 quota unit. Gmail applies a filter on its server to new mail, so it works in each client and while Fax is closed. Fax cannot create, change or delete a filter: the Gmail API allows that only with the permission `gmail.settings.basic`, and Fax does not ask for it. Use Gmail on the web: Settings › Filters and Blocked Addresses.
 
 ## Search
 
@@ -155,7 +251,7 @@ Fax saves each new message, each answer and the text of the reply box as a Gmail
 - **States.** The footer says "Saving…", "Saved", or "Not saved. Retry in N s". A failed save tries again after 5, 15 and 30 seconds, then each minute. When Fax does not know if Gmail created the draft, it looks for the draft before it creates one again. So a failed save does not make a second draft.
 - **Send.** A send waits for a save that runs. Then Fax sends the draft with its final content (`drafts.send`), and Gmail removes the draft.
 - **Drafts view.** The sidebar has Drafts with the count of your drafts. A row shows the recipients and the subject. Enter or a click opens the draft in the composer, or in the reply box of its thread when it is a reply. In a thread, a draft shows in red with "Edit draft". A draft changes no answer, no read mark and no triage. Jev does not sort a thread that has only drafts.
-- **Discard.** Press `⌘⇧D` or click the trash button in the footer of the composer. In the Drafts view, press `#` or click the trash button of a row. A selection discards each selected draft. Fax asks first, and the prompt says that Gmail deletes the draft permanently. `drafts.delete` is the only permanent delete in Fax. There is no Undo.
+- **Discard.** Press `⌘⇧D` or click the trash button in the footer of the composer. In the Drafts view, press `#` or click the trash button of a row. A selection discards each selected draft. Fax asks first, and the prompt says that Gmail deletes the draft permanently. `drafts.delete` is the only call in Fax that deletes mail permanently. There is no Undo.
 - **Round trip.** A draft keeps the recipients, the subject, the text with its format, the signature as you edited it, the quote and its open or closed state, and the files. A private header `X-Fax-Draft` keeps the state that Gmail does not have. A sent mail does not have this header. A draft from Gmail web goes through the clean step of pasted HTML. If it has formats that the editor does not keep, such as colors, tables or images in the text, the footer says what a save loses.
 - **Conflicts.** Before each update, Fax compares the draft in Gmail with the last version that it saved. If you changed the draft in another app, Fax asks: open the Gmail version, or keep yours. If the draft was sent or discarded in another app, Fax offers to save your text as a new draft.
 - **Quota.** The first save costs 10 units. Each next save costs 20: 5 for a list and 15 for the update. One hour of continuous writing costs about 2,400 units, far below the limit of 6,000 units per minute. Each update uploads the files again. Open costs 20 units. The count costs 1 unit at each sync.
@@ -199,6 +295,9 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⇧U` / `⇧I` | Mark as unread or as read |
 | `s` | Star or unstar |
 | `l` | Labels |
+| `⇧L` | New label |
+| `⇧R` / `⇧D` | Rename or delete the label of the open view |
+| `⇧F` | Filters |
 | `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows |
@@ -213,7 +312,8 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘R` | Sync |
-| `Esc` | Close the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `⌘,` | Add or remove the Jev key |
+| `Esc` | Close a dialog, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 
@@ -234,7 +334,8 @@ In a new message:
 - Fax keeps no list of recent searches.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
 - `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
-- Fax does not create or delete labels.
+- Fax does not create or delete filters. It shows them only.
+- Fax has no label settings of Gmail web: "Show in label list", "Show in message list", and "Show if unread". It creates each label as shown. Gmail web collapses nested labels. Fax always shows them open.
 - Fax does not show a preview of an attachment in the app. It does not attach a file as a Google Drive link.
 - A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
 - A `cid:` image that loads after the answer opened is not in its quote.
@@ -246,12 +347,8 @@ In a new message:
 
 ## Development
 
-```sh
-cargo test
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md): the build, the tests, the screenshot rule and the editor checks. To report a security problem, see [SECURITY.md](SECURITY.md).
 
-The tests include headless UI tests of the inbox sections, the keyboard and the composer. The Inter font in `assets/fonts` has the SIL Open Font License (`assets/fonts/OFL.txt`).
+## License
 
-### Screenshots
-
-`cargo run -- --demo inbox` starts the app with invented fixture data and no network. `scripts/screenshot all --both` renders each scene to a PNG file in `screenshots/`, in dark and light. A change to the UI must be checked on these images. `AGENTS.md` gives the rule, the scenes and the limits.
+Fax is under the [Apache License 2.0](LICENSE). Copyright Vendure GmbH. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the licenses of the crates, the fonts and the icons in the app.

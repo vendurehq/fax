@@ -281,7 +281,7 @@ impl Fax {
     /// Change the local data of a thread, in the view and in the store, and mark it as
     /// stale so that the next sync loads it again. In demo mode, the fixture takes the
     /// change too.
-    fn edit(&mut self, id: &str, ops: &[Op]) {
+    pub(super) fn edit(&mut self, id: &str, ops: &[Op]) {
         let stored = self.store.values_mut().map(|stored| &mut stored.thread);
         let threads = self
             .threads
@@ -508,11 +508,9 @@ impl Fax {
             .h(px(36.))
             .pl(px(12.))
             .pr(px(if notice.undo.is_some() || notice.reveal.is_some() { 4. } else { 12. }))
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border_strong)
+            .rounded(theme::RADIUS_12)
             .bg(p.menu)
-            .shadow_lg()
+            .shadow(p.overlay_shadow())
             .child(notice.text.clone())
             .when(notice.undo.is_some(), |notice| {
                 notice.child(
@@ -583,7 +581,7 @@ fn undo_of(ops: &[Op]) -> Vec<Op> {
         .collect()
 }
 
-/// A key hint, as Linear shows it in menus and tooltips.
+/// A key hint: the `Kbd` of Vendure.
 pub(super) fn kbd(key: &'static str, p: Palette) -> Div {
     div()
         .flex()
@@ -595,8 +593,9 @@ pub(super) fn kbd(key: &'static str, p: Palette) -> Div {
         .px(px(4.))
         .rounded(px(4.))
         .border_1()
-        .border_color(p.border_strong)
-        .text_size(theme::TEXT_MICRO)
+        .border_color(p.border)
+        .bg(p.selected)
+        .text_size(theme::TEXT_MINI)
         .font_weight(theme::WEIGHT_MEDIUM)
         .text_color(p.text_tertiary)
         .child(key)
@@ -618,15 +617,22 @@ impl Render for Tip {
             .h(px(28.))
             .px(px(8.))
             .rounded(theme::RADIUS_6)
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.menu)
-            .shadow_md()
+            // The tooltip of Vendure: `bg-foreground text-background`.
+            .bg(p.text)
             .font_family(theme::FONT)
+            .font_features(theme::font_features())
             .text_size(theme::TEXT_MINI)
-            .text_color(p.text)
+            .font_weight(theme::WEIGHT_MEDIUM)
+            .text_color(p.bg)
             .child(self.text)
-            .when(!self.key.is_empty(), |tip| tip.child(kbd(self.key, p)))
+            .when(!self.key.is_empty(), |tip| {
+                tip.child(
+                    kbd(self.key, p)
+                        .bg(p.bg.opacity(0.2))
+                        .border_color(gpui_kit::transparent_black())
+                        .text_color(p.bg),
+                )
+            })
     }
 }
 

@@ -93,6 +93,10 @@ pub enum Step {
     /// The draft of the open composer changes in another app. With `true`, the
     /// other app sends or discards it.
     Elsewhere(bool),
+    /// Show the setup screen, as a start without a Google client does.
+    Setup,
+    /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
+    JevOff,
 }
 
 /// The signature that `Sends` expects.
@@ -574,6 +578,77 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "reply-draft",
         steps: &[Open("contract"), Press("r"), Type("I agree with 30 days."), Save],
+    },
+    // Setup: the screen without a Google client, and the Jev key.
+    Scene {
+        name: "setup",
+        steps: &[Setup],
+    },
+    Scene {
+        name: "setup-filled",
+        steps: &[
+            Setup,
+            Type("123456789012-demo.apps.googleusercontent.com"),
+            Press("tab"),
+            Type("demo-secret"),
+        ],
+    },
+    Scene {
+        name: "jev-off",
+        steps: &[JevOff],
+    },
+    Scene {
+        name: "jev-key",
+        steps: &[JevOff, Press("cmd-,"), Type("ts_demo_0000000000")],
+    },
+    Scene {
+        name: "jev-key-saved",
+        steps: &[Open("contract"), Press("cmd-,")],
+    },
+    // Labels and filters.
+    Scene {
+        name: "label-create",
+        steps: &[Open("contract"), Press("l"), Type("Pending review")],
+    },
+    Scene {
+        name: "label-created",
+        steps: &[Open("contract"), Press("l"), Type("Pending review"), Press("enter")],
+    },
+    Scene {
+        name: "label-new",
+        steps: &[Press("shift-l"), Type("Clients/Acme")],
+    },
+    Scene {
+        name: "label-taken",
+        steps: &[Press("shift-l"), Type("clients"), Press("enter")],
+    },
+    Scene {
+        name: "label-nested",
+        steps: &[
+            Press("shift-l"),
+            Type("Clients/Acme"),
+            Press("enter"),
+            Press("shift-l"),
+            Type("Clients/Acme/2026"),
+            Press("enter"),
+            View("L-clients"),
+        ],
+    },
+    Scene {
+        name: "label-rename",
+        steps: &[View("L-clients"), Press("shift-r")],
+    },
+    Scene {
+        name: "label-delete",
+        steps: &[View("L-clients"), Press("shift-d")],
+    },
+    Scene {
+        name: "label-deleted",
+        steps: &[View("L-clients"), Press("shift-d"), Press("enter")],
+    },
+    Scene {
+        name: "filters",
+        steps: &[Press("shift-f")],
     },
 ];
 
@@ -1324,6 +1399,7 @@ impl Fax {
         // Drafts stay in memory. The step `Drafts` adds those of the fixture.
         fax.demo_drafts(false, cx);
         fax.status = "Demo data".into();
+        fax.setup.demo_key = Some(crate::config::KeySource::Keychain);
 
         let progress = Arc::new(AtomicUsize::new(0));
         if screenshot.is_some() {
@@ -1615,6 +1691,15 @@ fn play(
         Save => this.update(cx, |fax, cx| fax.save_now(cx))?,
         SaveError(error) => this.update(cx, |fax, _| fax.demo_save_error(*error))?,
         Elsewhere(gone) => this.update(cx, |fax, _| fax.demo_draft_elsewhere(*gone))?,
+        Setup => this.update(cx, |fax, cx| {
+            fax.gmail = None;
+            fax.config = Err("No Google OAuth client".into());
+            fax.open_setup(window, cx);
+        })?,
+        JevOff => this.update(cx, |fax, cx| {
+            fax.setup.demo_key = None;
+            cx.notify();
+        })?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

@@ -1051,7 +1051,7 @@ impl Composer {
                                 .h(CHIP_HEIGHT)
                                 .line_height(CHIP_HEIGHT)
                                 .text_size(theme::TEXT_SMALL)
-                                .when(state.invalid, |input| input.text_color(p.red))
+                                .when(state.invalid, |input| input.text_color(p.destructive_text))
                                 // A single-line input drops line breaks, so a
                                 // pasted list of lines becomes a list with commas.
                                 .on_paste(move |item, window, cx| {
@@ -1086,11 +1086,9 @@ impl Composer {
                 .max_w(px(440.))
                 .p(px(4.))
                 .occlude()
-                .rounded(theme::RADIUS_8)
-                .border_1()
-                .border_color(p.border_strong)
+                .rounded(theme::RADIUS_12)
                 .bg(p.menu)
-                .shadow_lg()
+                .shadow(p.overlay_shadow())
                 .children(popup.items.iter().enumerate().map(|(index, recipient)| {
                     div()
                         .id(("compose-suggestion", index))
@@ -1193,10 +1191,14 @@ impl Composer {
                 .child(
                     footer_button("compose-discard", right)
                         .map(|button| {
-                            let color = if delete { p.red } else { p.brand };
-                            button.bg(color).border_color(color)
+                            let (fill, text) = if delete {
+                                (p.destructive, p.destructive_foreground)
+                            } else {
+                                (p.primary, p.primary_text)
+                            };
+                            button.bg(fill).border_color(fill).text_color(text)
                         })
-                        .text_color(gpui_kit::white())
+                        .shadow(p.control_shadow())
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
                         .test_support(),
@@ -1206,7 +1208,7 @@ impl Composer {
         let ready = self.has_recipient(cx) && !self.waiting && problem.is_none();
         // The first thing that keeps the message from going out.
         let note = match (&self.note, problem, self.waiting) {
-            (Some(note), _, _) => Some((note.clone(), p.red)),
+            (Some(note), _, _) => Some((note.clone(), p.destructive_text)),
             (None, Some(problem), _) => {
                 // Grey while files load. A file that did not load is an error.
                 let has = |loading: bool| {
@@ -1216,7 +1218,7 @@ impl Composer {
                         _ => false,
                     })
                 };
-                let color = if has(true) && !has(false) { p.text_tertiary } else { p.red };
+                let color = if has(true) && !has(false) { p.text_tertiary } else { p.destructive_text };
                 Some((problem, color))
             }
             (None, None, true) => Some(("Loading the original…".to_string(), p.text_tertiary)),
@@ -1264,16 +1266,22 @@ impl Composer {
                     .map(|button| {
                         if ready {
                             button
-                                .bg(p.brand)
-                                .border_color(p.brand)
-                                .text_color(gpui_kit::white())
+                                .bg(p.primary)
+                                .border_color(p.primary)
+                                .shadow(p.control_shadow())
+                                .text_color(p.primary_text)
                                 .cursor_pointer()
-                                .hover(|style| style.bg(p.accent).border_color(p.accent))
+                                .hover(|style| {
+                                    style.bg(p.primary_hover).border_color(p.primary_hover)
+                                })
                         } else {
+                            // A disabled button is the button at half opacity. GPUI
+                            // fades the border and the fill one by one, so the
+                            // border is clear.
                             button
-                                .bg(p.hover)
-                                .border_color(p.border)
-                                .text_color(p.text_tertiary)
+                                .bg(p.primary.opacity(0.5))
+                                .border_color(gpui_kit::transparent_black())
+                                .text_color(p.primary_text.opacity(0.5))
                         }
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
@@ -1373,7 +1381,7 @@ impl Render for Composer {
             .justify_center()
             .pt(px(96.))
             .pb(px(48.))
-            .bg(p.overlay)
+            .bg(p.scrim)
             .font_family(theme::FONT)
             .text_size(theme::TEXT_SMALL)
             .text_color(p.text)
@@ -1393,10 +1401,8 @@ impl Render for Composer {
                     .h(px(640.))
                     .max_h_full()
                     .rounded(theme::RADIUS_12)
-                    .border_1()
-                    .border_color(p.border_strong)
                     .bg(p.elevated)
-                    .shadow_lg()
+                    .shadow(p.overlay_shadow())
                     .overflow_hidden()
                     .child(header)
                     .child(body)
@@ -1482,33 +1488,33 @@ mod tests {
     #[test]
     fn reads_and_writes_addresses() {
         assert_eq!(
-            split_addresses("a@x.io, \"Lee, Ann\" <ann@x.io>; <b,c@x.io>\nrest"),
-            ["a@x.io", " \"Lee, Ann\" <ann@x.io>", " <b,c@x.io>", "rest"]
+            split_addresses("a@example.com, \"Lee, Ann\" <ann@example.com>; <b,c@example.com>\nrest"),
+            ["a@example.com", " \"Lee, Ann\" <ann@example.com>", " <b,c@example.com>", "rest"]
         );
-        assert_eq!(parse_address(" a@x.io "), Some(recipient("", "a@x.io")));
+        assert_eq!(parse_address(" a@example.com "), Some(recipient("", "a@example.com")));
         assert_eq!(
-            parse_address("Ann Lee <ann@x.io>"),
-            Some(recipient("Ann Lee", "ann@x.io"))
+            parse_address("Ann Lee <ann@example.com>"),
+            Some(recipient("Ann Lee", "ann@example.com"))
         );
         assert_eq!(
-            parse_address("\"Lee, Ann\" <ann@x.io>"),
-            Some(recipient("Lee, Ann", "ann@x.io"))
+            parse_address("\"Lee, Ann\" <ann@example.com>"),
+            Some(recipient("Lee, Ann", "ann@example.com"))
         );
         for bad in [
             "ann",
             "ann@x",
-            "a b@x.io",
-            "a@x.io.",
+            "a b@example.com",
+            "a@example.com.",
             "Ann <ann>",
-            "a@@x.io",
+            "a@@example.com",
         ] {
             assert_eq!(parse_address(bad), None, "{bad}");
         }
-        assert_eq!(address(&recipient("", "a@x.io")), "a@x.io");
-        assert_eq!(address(&recipient("Ann Lee", "a@x.io")), "Ann Lee <a@x.io>");
+        assert_eq!(address(&recipient("", "a@example.com")), "a@example.com");
+        assert_eq!(address(&recipient("Ann Lee", "a@example.com")), "Ann Lee <a@example.com>");
         assert_eq!(
-            address(&recipient("Lee, \"Ann\"", "a@x.io")),
-            "\"Lee, \\\"Ann\\\"\" <a@x.io>"
+            address(&recipient("Lee, \"Ann\"", "a@example.com")),
+            "\"Lee, \\\"Ann\\\"\" <a@example.com>"
         );
     }
 
@@ -1572,10 +1578,10 @@ mod tests {
         assert!(to_chips(cx).is_empty());
 
         // A list of addresses becomes several chips.
-        input(cx, window, "a@x.io; \"Lee, Bo\" <bo@y.io>, ");
+        input(cx, window, "a@example.com; \"Lee, Bo\" <bo@example.org>, ");
         assert_eq!(
             to_chips(cx),
-            [recipient("", "a@x.io"), recipient("Lee, Bo", "bo@y.io")]
+            [recipient("", "a@example.com"), recipient("Lee, Bo", "bo@example.org")]
         );
 
         // Arrow keys move through the suggestions and Enter accepts one.
@@ -1650,19 +1656,19 @@ mod tests {
         assert!(shown(cx, window, "compose-show-bcc"));
         click(cx, window, "compose-show-cc");
         assert!(cx.read(|cx| composer.read(cx).fields[1].shown));
-        input(cx, window, "Cc Person <cc@x.io>,");
+        input(cx, window, "Cc Person <cc@example.com>,");
         press(cx, window, "cmd-shift-b");
         assert!(cx.read(|cx| composer.read(cx).fields[2].shown));
         assert!(!shown(cx, window, "compose-show-bcc"));
-        input(cx, window, "bcc@x.io");
+        input(cx, window, "bcc@example.com");
 
         press(cx, window, "cmd-enter");
         assert_eq!(
             *events.borrow(),
             [ComposerEvent::Send(Outgoing {
                 to: vec!["Ann Lee <ann@example.com>".into()],
-                cc: vec!["Cc Person <cc@x.io>".into()],
-                bcc: vec!["bcc@x.io".into()],
+                cc: vec!["Cc Person <cc@example.com>".into()],
+                bcc: vec!["bcc@example.com".into()],
                 subject: "Hello".into(),
                 text: "Hi there\n\n-- \nAnn Lee".into(),
                 html: "<p style=\"margin:0 0 12px\">Hi there</p><br><div class=\"gmail_signature\"><p>Ann Lee</p></div>"
