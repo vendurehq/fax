@@ -147,10 +147,10 @@ impl Fax {
             .h_7()
             .pl(px(6.))
             .pr(px(4.))
-            .rounded(theme::RADIUS_6)
+            .rounded(theme::RADIUS_8)
             .border_1()
-            .border_color(p.border_strong)
-            .bg(p.elevated)
+            .border_color(p.border)
+            .bg(p.field)
             .child(icon("search", p.text_tertiary))
             .child(
                 div().flex_1().min_w_0().child(

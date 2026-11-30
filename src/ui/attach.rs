@@ -202,7 +202,7 @@ pub(crate) fn render<T: 'static>(
         .children(list.files.iter().zip(&list.focus).enumerate().map(|(index, (file, focus))| {
             let (detail, color) = match &file.source {
                 Source::Loading { .. } => ("Loading…".to_string(), p.text_tertiary),
-                Source::Failed(_) => ("Not loaded".to_string(), p.red),
+                Source::Failed(_) => ("Not loaded".to_string(), p.destructive_text),
                 _ => (attachments::size(file.size), p.text_tertiary),
             };
             div()
@@ -219,7 +219,7 @@ pub(crate) fn render<T: 'static>(
                 .rounded(theme::RADIUS_6)
                 .border_1()
                 .border_color(p.border)
-                .focus(|style| style.border_color(p.accent))
+                .focus(|style| style.border_color(p.brand))
                 .bg(p.selected)
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     if matches!(event.keystroke.key.as_str(), "backspace" | "delete") {
@@ -257,7 +257,7 @@ pub(crate) fn render<T: 'static>(
             div()
                 .flex_none()
                 .text_size(theme::TEXT_MINI)
-                .text_color(if over { p.red } else { p.text_tertiary })
+                .text_color(if over { p.destructive_text } else { p.text_tertiary })
                 .child(format!("{count}, {}", attachments::size(total))),
         )
 }
