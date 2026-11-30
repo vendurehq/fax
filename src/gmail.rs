@@ -16,7 +16,11 @@ use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
-const PAGE_SIZE: &str = "50";
+/// Threads in a page of `threads.list`. Gmail allows up to 500 in one request, at the
+/// same cost of 10 units.
+pub const PAGE_SIZE: usize = 50;
+/// The most threads that one `threads.list` request gives: the maximum of `maxResults`.
+pub const MAX_RESULTS: usize = 500;
 const FETCH_THREADS: usize = 6;
 /// The first build of the address book reads this many sent messages.
 const SENT_MESSAGES: usize = 200;
@@ -517,13 +521,81 @@ fn parse_refs(list: &Value) -> Vec<ThreadRef> {
         .collect()
 }
 
-/// The query of `threads.list`. The list leaves out spam and trash unless
-/// `includeSpamTrash` is set, so the views of those two set it.
-fn list_query(label_id: &str) -> Vec<(&str, &str)> {
-    let mut query = vec![("labelIds", label_id), ("maxResults", PAGE_SIZE)];
-    if [SPAM, TRASH].contains(&label_id) {
+/// The threads that a list shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// The threads that have this label id.
+    Label(String),
+    /// All Mail: each thread except spam and trash, as in Gmail.
+    All,
+    /// The threads that match a Gmail search query.
+    Search(String),
+}
+
+impl From<&str> for Source {
+    fn from(label_id: &str) -> Self {
+        Source::Label(label_id.to_string())
+    }
+}
+
+impl PartialEq<&str> for Source {
+    fn eq(&self, label_id: &&str) -> bool {
+        matches!(self, Source::Label(id) if id == label_id)
+    }
+}
+
+/// For the log: a label id, `ALL` or `SEARCH`. It never shows the query, because
+/// a query can contain addresses.
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Source::Label(id) => f.write_str(id),
+            Source::All => f.write_str("ALL"),
+            Source::Search(_) => f.write_str("SEARCH"),
+        }
+    }
+}
+
+/// The places that a search query names with `in:` or `label:`, in lower case, such
+/// as `inbox`, `trash` or `anywhere`. Text in quotes and negated terms do not count.
+pub fn query_places(query: &str) -> Vec<String> {
+    query
+        .split('"')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .filter(|term| !term.starts_with('-'))
+        .filter_map(|term| {
+            let term = term.trim_start_matches(['(', '{']).to_lowercase();
+            let place = term
+                .strip_prefix("in:")
+                .or_else(|| term.strip_prefix("label:"))?;
+            Some(place.trim_end_matches([')', '}']).to_string())
+        })
+        .collect()
+}
+
+/// The query of `threads.list` for `size` threads, from the page `page` on. The list
+/// leaves out spam and trash unless `includeSpamTrash` is set. The views of those two
+/// set it, and so does a search that names them or `in:anywhere`, as Gmail web does.
+fn list_query<'a>(source: &'a Source, size: &'a str, page: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut query = vec![("maxResults", size)];
+    let spam_trash = match source {
+        Source::Label(id) => {
+            query.push(("labelIds", id.as_str()));
+            [SPAM, TRASH].contains(&id.as_str())
+        }
+        Source::All => false,
+        Source::Search(q) => {
+            query.push(("q", q.as_str()));
+            query_places(q)
+                .iter()
+                .any(|place| ["spam", "trash", "anywhere"].contains(&place.as_str()))
+        }
+    };
+    if spam_trash {
         query.push(("includeSpamTrash", "true"));
     }
+    query.extend(page.map(|token| ("pageToken", token)));
     query
 }
 
@@ -962,11 +1034,21 @@ impl Gmail {
             .to_string())
     }
 
-    /// The newest threads with this label, newest first. Their data comes from `threads`.
-    pub fn thread_refs(&self, label_id: &str, tally: &Tally) -> Result<Vec<ThreadRef>> {
+    /// The newest `size` threads of `source`, newest first, from the page `page` on, and
+    /// the token of the page after them. Their data comes from `threads`.
+    pub fn thread_refs(
+        &self,
+        source: &Source,
+        size: usize,
+        page: Option<&str>,
+        tally: &Tally,
+    ) -> Result<(Vec<ThreadRef>, Option<String>)> {
         let call = Call::view(THREADS_LIST);
-        let list: Value = self.get_with(call, "/threads", &list_query(label_id), tally)?;
-        Ok(parse_refs(&list))
+        let size = size.to_string();
+        let query = list_query(source, &size, page);
+        let list: Value = self.get_with(call, "/threads", &query, tally)?;
+        let next = list["nextPageToken"].as_str().map(str::to_string);
+        Ok((parse_refs(&list), next))
     }
 
     /// One thread. With `full`, it has the bodies and costs three times as much quota.
@@ -1786,13 +1868,46 @@ mod tests {
 
     #[test]
     fn lists_spam_and_trash_only_in_their_views() {
-        assert!(!list_query(INBOX).contains(&("includeSpamTrash", "true")));
-        assert!(!list_query(STARRED).contains(&("includeSpamTrash", "true")));
+        let query = |source: &Source| {
+            list_query(source, "50", None)
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let spam_trash = ("includeSpamTrash".to_string(), "true".to_string());
+        assert!(!query(&INBOX.into()).contains(&spam_trash));
+        assert!(!query(&STARRED.into()).contains(&spam_trash));
         for label in [SPAM, TRASH] {
-            let query = list_query(label);
-            assert!(query.contains(&("labelIds", label)));
-            assert!(query.contains(&("includeSpamTrash", "true")));
+            let query = query(&label.into());
+            assert!(query.contains(&("labelIds".into(), label.into())));
+            assert!(query.contains(&spam_trash));
         }
+        // All Mail has no label and leaves out spam and trash.
+        assert_eq!(query(&Source::All), [("maxResults".into(), "50".into())]);
+        // A search goes to Gmail unchanged. It has spam and trash only when it names them.
+        let search = |q: &str| query(&Source::Search(q.into()));
+        let text = "from:maya \"in:trash\" has:attachment -in:spam";
+        assert!(search(text).contains(&("q".into(), text.into())));
+        assert!(!search(text).contains(&spam_trash));
+        for q in ["in:trash invoice", "IN:Spam", "(in:anywhere movie)", "label:trash"] {
+            assert!(search(q).contains(&spam_trash), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_next_page_sends_its_token() {
+        let query = list_query(&Source::All, "120", Some("p2"));
+        assert_eq!(query, [("maxResults", "120"), ("pageToken", "p2")]);
+    }
+
+    #[test]
+    fn finds_the_places_of_a_query() {
+        assert_eq!(
+            query_places("in:inbox from:x \"in:spam\" -in:trash {label:Work in:sent}"),
+            ["inbox", "work", "sent"]
+        );
+        // The log shows no query.
+        assert_eq!(Source::Search("from:ann@example.com".into()).to_string(), "SEARCH");
     }
 
     #[test]
