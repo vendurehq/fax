@@ -360,7 +360,7 @@ In a new message:
 - Fax keeps no list of recent searches.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
 - `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
-- Fax does not create or delete filters. It shows them only.
+- Fax does not change or delete Gmail filters. It creates a Gmail filter only for the sender of a smart filter (`⌘⇧G`).
 - Fax has no label settings of Gmail web: "Show in label list", "Show in message list", and "Show if unread". It creates each label as shown. Gmail web collapses nested labels. Fax always shows them open.
 - Fax does not show a preview of an attachment in the app. It does not attach a file as a Google Drive link.
 - A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
