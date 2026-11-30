@@ -76,6 +76,11 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `inline-image` | An HTML mail with an inline `cid:` image and one attachment |
 | `attachment-busy` | The file list while a save loads its bytes |
 | `attachment-saved` | The notice after a save to Downloads, with "Show in Finder" |
+| `select-one` | One row selected with `x`: the panel for one conversation |
+| `select` | Three rows selected with `x` and `⇧J`: the checkboxes, the tint and the panel with the actions |
+| `select-labels` | The label picker (`l`) for two selected threads |
+| `select-archive` | Two selected threads archived with `e`, and the notice with Undo |
+| `select-all-mail` | All Mail with each row selected with `⌘A`, and actions off with their reason |
 
 `cargo run -- --scenes` lists them.
 

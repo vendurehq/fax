@@ -78,6 +78,7 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
 - **Search and pages.** A search, All Mail and each next page cost 10 units for the list and 40 for each thread that Fax does not have yet: at most 2,010 for 50 threads. A page waits for the quota as each view load does. A row that loads again costs 40 units.
 - **Label changes.** After Jev or an action changes the labels of a thread, the next sync loads that thread again.
 - **Actions.** A label change (`threads.modify`) costs 10 units, a star (`messages.modify`) 5, `threads.trash` 20 and `threads.untrash` 10. Undo sends the inverse request at the same cost. A message can arrive before the change, and Fax cannot tell that from the answer of Gmail.
+- **Bulk actions.** A bulk action sends the request of each thread, one thread after the other: 10 units for each thread for a label change, 20 for a delete, 5 for a star. `threads.modify` changes each message that the thread has when Gmail does the request, also messages that Fax did not load. Bulk requests stay under 3,600 units per minute and the minute as a whole under 5,700, so 360 label changes or 180 deletes go in the first minute. They wait while a view loads, and background work waits while they run. When they wait, the status line says `Archive: 360 of 500 done. Gmail quota: next in 12 s`. A rate limit of Gmail makes the action wait and then continue with the same thread. When the connection breaks or Gmail answers with a server error, Gmail may have done the request. Fax does not send it again. It reads the thread (40 units) and counts it as done when Gmail has the change.
 - **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. When Gmail sends `Retry-After`, a request that you wait for fails at once if the wait is longer than 10 seconds (`Gmail asks to wait 120 s`). When Gmail limits the requests of a view, the list keeps its rows, the status line says `Gmail limits the requests. Next try in 5 s`, and the sync goes on after the wait. Background work waits for up to 5 minutes. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
 - **Log.** Fax writes one line to stderr at the end of each sync and each thread load, and one line for each rate limit. The lines have counts, label ids and times only:
 
@@ -156,12 +157,27 @@ The header of an open thread has buttons for archive, spam, delete, the read mar
 
 Each change shows at once. If Gmail refuses it, the thread goes back as it was and the error shows in the status line. After each action, a notice at the bottom of the list offers "Undo" for 6 seconds. Jev does not label a thread again after you archive it, delete it or mark it as spam.
 
+## Selection and bulk actions
+
+Select several conversations and use the keys of the thread actions on all of them.
+
+- **Select.** `x` selects or deselects the open row. `⇧J` / `⇧K` (or `⇧↓` / `⇧↑`) extend a range from there. They do not open the threads, so they load no bodies and mark nothing as read. `⌘`-click selects or deselects one row, `⇧`-click selects the range to a row, and `⌘A` selects each row of the view that has data. A plain click opens a thread and clears the selection. `Esc` clears it.
+- **Rows.** A selected row has a tint and a checked box. The box shows on hover, and on each row while a selection exists.
+- **Panel.** While a selection exists, the detail pane shows "N conversations selected" and the actions with their keys. An action that changes none of the selected threads is off and says why, for example "Not in the Inbox". When the view has more pages, the panel says that only the loaded rows are selected.
+- **Actions.** `e` archives, `⇧E` moves to the inbox, `#` deletes, `!` reports spam, `⇧I` and `⇧U` mark as read and unread, `s` stars and `l` opens the label picker. Each action changes only the threads that it applies to: archive takes the threads of the inbox, a star and a label go on the threads that do not have them, and when each thread has them, `s` and the label remove them. When each selected thread is in the trash, `#` moves them to the inbox. When each one is spam, `!` marks them as not spam. In the label picker, a dash shows a label that only some of the threads have.
+- **Rules.** The selection belongs to the open view. A sync and a next page keep it. A thread that leaves the view leaves the selection. A view change or a new search clears it. In All Mail and in a search, the archived threads stay and stay selected.
+- **Undo and failures.** One notice and one Undo cover the whole set. Undo before the requests are done stops the requests that did not go yet. When Gmail refuses some threads, only those go back as they were, and the notice says how many failed, for example "12 conversations archived. 2 failed". The status line has the first error.
+
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | `j` / `k`, `↓` / `↑` | Next or previous thread |
+| `x` | Select or deselect the open row |
+| `⇧J` / `⇧K`, `⇧↓` / `⇧↑` | Extend the selection |
+| `⌘A` | Select each loaded row of the view |
 | `e` | Archive |
+| `⇧E` | Move to inbox |
 | `#` | Delete. In Trash: move to inbox |
 | `!` | Report spam. In Spam: not spam |
 | `⇧U` / `⇧I` | Mark as unread or as read |
@@ -179,7 +195,7 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘⇧O` | Open or close the quoted original |
 | `⌘R` | Sync |
-| `Esc` | Close the label picker or the file list, then leave the search field or the text field. In the results of a search: go back to the view before |
+| `Esc` | Close the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 
@@ -197,6 +213,8 @@ In a new message:
 - The open view keeps the data of at most 300 threads. Far rows load again when you scroll to them.
 - Jev sorts the 50 newest threads of the inbox only.
 - Fax keeps no list of recent searches.
+- Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
+- `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
 - Fax does not create or delete labels.
 - Fax does not send attachments. It does not show a preview of an attachment in the app.
 - Fax does not save drafts. A closed message is gone.

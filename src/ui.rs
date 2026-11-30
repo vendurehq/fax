@@ -31,11 +31,13 @@ use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
 mod actions;
+mod bulk;
 mod files;
 mod labels;
 mod respond;
 pub mod scenes;
 mod search;
+mod select;
 
 use actions::{Kind, Tip};
 
@@ -295,6 +297,11 @@ pub struct Fax {
     /// The actions whose requests run, and the one that the notice can undo.
     actions: HashMap<u64, actions::Done>,
     next_action: u64,
+    /// The bulk actions whose requests run, and the one that the notice can undo. They
+    /// share the ids of `actions`.
+    bulks: HashMap<u64, bulk::Bulk>,
+    /// The selected threads of the open view, for a bulk action.
+    selection: select::Selection,
     notice: Option<actions::Notice>,
     picker: Option<labels::Picker>,
     search: search::Search,
@@ -373,6 +380,8 @@ impl Fax {
             removed: Arc::default(),
             actions: HashMap::new(),
             next_action: 0,
+            bulks: HashMap::new(),
+            selection: select::Selection::default(),
             notice: None,
             picker: None,
             search: search::Search::default(),
@@ -543,6 +552,8 @@ impl Fax {
         self.contacts = Rc::default();
         self.signature = None;
         self.actions.clear();
+        self.bulks.clear();
+        self.selection.clear();
         self.notice = None;
         self.picker = None;
         self.search = search::Search::default();
@@ -1196,6 +1207,7 @@ impl Fax {
     /// Take a thread out of the open view, into the store. Another view can list it.
     fn take_out(&mut self, id: &str) {
         self.listed.retain(|r| r.id != id);
+        self.keep_selection();
         if let Some(index) = self.threads.iter().position(|t| t.id == id) {
             let thread = self.threads.remove(index);
             let meta = self.meta.remove(id);
@@ -1301,6 +1313,7 @@ impl Fax {
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.selection.clear();
         if self.view.source() != self.loaded {
             self.open_source(cx);
         }
@@ -1339,6 +1352,7 @@ impl Fax {
 
     fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
         self.threads = threads;
+        self.keep_selection();
         self.trim();
         self.triage = self
             .threads
@@ -1380,7 +1394,7 @@ impl Fax {
                 .map(|(at, r)| (r.id.as_str(), at))
                 .collect();
             let distance = |t: &Thread| match rank.get(t.id.as_str()) {
-                _ if self.selected.as_ref() == Some(&t.id) => 0,
+                _ if self.selected.as_ref() == Some(&t.id) || self.selection.contains(&t.id) => 0,
                 Some(&at) if at < gmail::PAGE_SIZE => 0,
                 Some(&at) => at.abs_diff(self.seen),
                 None => usize::MAX,
@@ -2021,6 +2035,10 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() {
+            self.select_all(cx);
+            return cx.stop_propagation();
+        }
         // Single letters are shortcuts only while no text field has the focus. GPUI
         // reports a shifted symbol as the symbol without shift, on each layout: `#`
         // is shift-3 on a US keyboard and a key of its own on a German one.
@@ -2028,10 +2046,16 @@ impl Fax {
         if !self.focus.is_focused(window) || other || self.gmail.is_none() {
             return;
         }
+        if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
+            return cx.stop_propagation();
+        }
         let selected = self.selected.clone();
         match (key, modifiers.shift, selected) {
             ("j" | "down", false, _) => self.step(1, window, cx),
             ("k" | "up", false, _) => self.step(-1, window, cx),
+            ("j" | "down", true, _) => self.extend_selection(1, cx),
+            ("k" | "up", true, _) => self.extend_selection(-1, cx),
+            ("x", false, _) => self.toggle_open(cx),
             ("c", false, _) => {
                 self.open_compose(window, cx);
             }
@@ -2061,6 +2085,7 @@ impl Fax {
         let thread = self.selected_thread()?;
         Some(match (key, shift) {
             ("e", false) => Kind::Archive,
+            ("e", true) => Kind::MoveToInbox,
             ("#", false) if thread.has_label(TRASH) => Kind::Restore,
             ("#", false) => Kind::Delete,
             ("!", false) if thread.has_label(SPAM) => Kind::NotSpam,
@@ -2073,8 +2098,8 @@ impl Fax {
     }
 
     /// Escape closes the label picker or the file list, then leaves the search field,
-    /// then leaves a text field. On the list of a search, it goes back to the view
-    /// before the search.
+    /// then leaves a text field. On the list, it clears the selection, and then, in the
+    /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             return self.close_labels(window, cx);
@@ -2084,6 +2109,9 @@ impl Fax {
         }
         if self.search.is_open() {
             return self.close_search(window, cx);
+        }
+        if self.focus.is_focused(window) && !self.selection.is_empty() {
+            return self.clear_selection(cx);
         }
         if self.focus.is_focused(window) && matches!(self.view, View::Search(_)) {
             return self.leave_search(cx);
@@ -2250,7 +2278,7 @@ fn move_actions(thread: &Thread) -> Vec<ActionSpec> {
         specs.push(if thread.has_label(INBOX) {
             spec(Kind::Archive, "archive", "Archive", "E")
         } else {
-            spec(Kind::MoveToInbox, "inbox", "Move to inbox", "")
+            spec(Kind::MoveToInbox, "inbox", "Move to inbox", "⇧E")
         });
     }
     specs.push(if spam {
@@ -2788,6 +2816,39 @@ impl Fax {
         };
         let id = thread.id.clone();
         let hovered = self.hovered.as_ref() == Some(&thread.id);
+        let checked = self.selection.contains(&thread.id);
+        // The checkbox shows on hover, and on each row while a selection exists. It
+        // takes the place of the unread dot.
+        let selecting = !self.selection.is_empty();
+        let check_id = thread.id.clone();
+        let checkbox = div()
+            .id(SharedString::from(format!("check-{id}")))
+            .absolute()
+            .top(px(9.))
+            .left(px(3.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(14.))
+            .rounded(px(4.))
+            .border_1()
+            .map(|check| {
+                if checked {
+                    check
+                        .border_color(p.brand)
+                        .bg(p.brand)
+                        .child(icon("check", gpui_kit::white()).size(px(10.)))
+                } else {
+                    check.border_color(p.text_quaternary).bg(p.panel)
+                }
+            })
+            .when(!selecting && !hovered, |check| {
+                check.invisible().group_hover("row", |style| style.visible())
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_row(&check_id, cx);
+            }));
         let mut hover_actions = move_actions(thread);
         hover_actions.retain(|spec| matches!(spec.kind, Kind::Archive | Kind::Delete | Kind::Restore));
         hover_actions.push(read_action(thread));
@@ -2839,14 +2900,24 @@ impl Fax {
             .group("row")
             .when(selected, |row| row.bg(p.selected))
             .when(hovered && !selected, |row| row.bg(p.hover))
-            .hover(|style| style.bg(if selected { p.selected } else { p.hover }))
-            .on_click(cx.listener(move |this, _, window, cx| this.select(&id, window, cx)))
+            // A selected row has a brand tint, above the mark of the open row.
+            .when(checked, |row| row.bg(p.brand.opacity(0.16)))
+            .hover(move |style| {
+                style.bg(match (checked, selected) {
+                    (true, _) => p.brand.opacity(0.22),
+                    (false, true) => p.selected,
+                    (false, false) => p.hover,
+                })
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_row(&id, event.modifiers(), window, cx)
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(dot(if unread {
+                    .child(dot(if unread && !checked && !selecting {
                         p.brand
                     } else {
                         gpui_kit::transparent_black()
@@ -2900,6 +2971,7 @@ impl Fax {
                     .children(triage_pill(category, p).map(hide_on_hover)),
             )
             .child(hover_actions)
+            .child(checkbox)
             // Lets UI tests find the row. It does nothing in release builds.
             .test_support()
             .into_any_element()
@@ -2994,6 +3066,9 @@ impl Fax {
 
     fn render_detail(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let pane = div().flex().flex_col().flex_1().min_w_0().h_full();
+        if let Some(panel) = self.render_selection(p, cx) {
+            return pane.child(panel);
+        }
         let Some(thread) = self.selected_thread() else {
             return pane.child(empty_state("mail", "No conversation selected", p));
         };
@@ -3179,7 +3254,8 @@ impl Render for Fax {
             self.selected_thread().is_some()
                 && self.compose.is_none()
                 && self.picker.is_none()
-                && self.files.picker.is_none();
+                && self.files.picker.is_none()
+                && self.selection.is_empty();
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
         }
@@ -5050,5 +5126,281 @@ mod tests {
         cx.read(|cx| assert!(fax.read(cx).files.picker.is_some()));
         press(cx, window, "escape");
         cx.read(|cx| assert!(fax.read(cx).files.picker.is_none()));
+    }
+
+    // ---- selection and bulk actions ----
+
+    fn selection(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Vec<String> {
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let mut ids: Vec<String> = fax
+                .threads
+                .iter()
+                .filter(|t| fax.selection.contains(&t.id))
+                .map(|t| t.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        })
+    }
+
+    fn notice(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<(String, bool)> {
+        cx.read(|cx| {
+            let notice = fax.read(cx).notice.as_ref()?;
+            Some((notice.text.to_string(), notice.undo.is_some()))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn keys_select_rows_and_one_undo_reverses_the_bulk_action(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "x");
+        press(cx, window, "shift-j");
+        assert_eq!(selection(cx, &fax), ["a", "b"]);
+        // The range does not open the threads.
+        assert_eq!(cx.read(|cx| fax.read(cx).selected.clone()).as_deref(), Some("a"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("bulk-archive")).is_some());
+        })
+        .unwrap();
+        press(cx, window, "e");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["c"]);
+            assert!(fax.selection.is_empty(), "the archived threads left the view");
+            assert_eq!(fax.selected.as_deref(), Some("c"), "no thread of the set opened");
+            assert!(fax.removed.lock().unwrap().contains("a"));
+        });
+        assert_eq!(notice(cx, &fax), Some(("2 conversations archived".into(), true)));
+        press(cx, window, "z");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads.iter().all(|t| t.has_label("INBOX")));
+            assert_eq!(fax.selected.as_deref(), Some("a"));
+            assert!(fax.bulks.is_empty());
+            assert!(!fax.removed.lock().unwrap().contains("a"));
+        });
+        assert_eq!(notice(cx, &fax), Some(("Action undone".into(), false)));
+    }
+
+    #[gpui_kit::test]
+    fn a_partial_failure_puts_back_only_the_threads_that_failed(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.select("a", window, cx);
+                fax.select_all(cx);
+                fax.bulk_act(super::Kind::Archive, window, cx);
+                assert!(fax.threads.is_empty());
+                let action = fax.next_action - 1;
+                let session = fax.gmail.clone().unwrap();
+                let ops = [crate::gmail::Op::labels(&[], &["INBOX"])];
+                let fail = || Err(anyhow::anyhow!("HTTP 404 notFound: Requested entity was not found."));
+                fax.bulk_item(action, false, 0, "a", &ops, &session, Ok(()), cx);
+                fax.bulk_item(action, false, 1, "b", &ops, &session, fail(), cx);
+                fax.bulk_item(action, false, 2, "c", &ops, &session, Ok(()), cx);
+                // Only "b" is back, in the place that it had.
+                assert_eq!(ids(fax), ["b"]);
+                assert!(fax.threads[0].has_label("INBOX"));
+                assert!(!fax.removed.lock().unwrap().contains("b"));
+                assert!(fax.removed.lock().unwrap().contains("a"));
+                fax.bulk_end(action, false, &session, cx);
+                assert_eq!(fax.notice.as_ref().unwrap().text, "3 conversations archived. 1 failed");
+                assert_eq!(
+                    fax.status,
+                    "1 of 3 not changed: HTTP 404 notFound: Requested entity was not found."
+                );
+                // The requests of the task go to the old account and are dropped.
+                fax.gmail = Some(Arc::new(Gmail::offline()));
+                // Undo puts back the threads that Gmail changed. "b" stays as it is.
+                fax.undo(window, cx);
+                assert_eq!(ids(fax), ["a", "b", "c"]);
+                assert!(fax.threads.iter().all(|t| t.has_label("INBOX")));
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_bulk_action_puts_each_thread_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "b");
+        press(cx, window, "cmd-a");
+        press(cx, window, "#");
+        assert!(cx.read(|cx| fax.read(cx).threads.is_empty()));
+        // The offline account fails each request.
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads.iter().all(|t| !t.has_label("TRASH")));
+            assert!(fax.notice.is_none(), "nothing to undo");
+            assert_eq!(fax.status, "3 of 3 not changed: Demo mode has no network");
+            assert!(fax.bulks.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_undo_while_a_bulk_action_runs_stops_its_requests(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "cmd-a");
+        press(cx, window, "e");
+        // Undo before the first request goes. The threads come back at once.
+        press(cx, window, "z");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx))), ["a", "b", "c"]);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // No request went, so none failed and none is undone.
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads.iter().all(|t| t.has_label("INBOX")));
+            assert!(fax.bulks.is_empty());
+            assert_eq!(fax.status, "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_range_goes_over_the_page_boundary_and_loads_no_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let all = names(0..60);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let data = all.iter().map(|id| fetched(id, "1", false)).collect();
+                fax.set_listed(refs_of(&all), data, cx);
+                fax.next_page = Some("p3".into());
+                fax.select("t048", window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        for _ in 0..3 {
+            press(cx, window, "shift-down");
+        }
+        // The first page ends at t049. "Older" has the second page.
+        assert_eq!(selection(cx, &fax), names(48..52));
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.selected.as_deref(), Some("t048"));
+            assert!(!fax.loading.contains("t050"), "a range loads no bodies");
+        });
+        press(cx, window, "shift-k");
+        assert_eq!(selection(cx, &fax), names(48..51));
+        // ⌘A selects the loaded rows only, and the panel says so.
+        press(cx, window, "cmd-a");
+        assert_eq!(selection(cx, &fax).len(), 60);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("bulk-clear")).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_selection_survives_a_sync_and_clears_on_a_view_change(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.click_row("a", gpui_kit::Modifiers::command(), window, cx);
+                fax.click_row("c", gpui_kit::Modifiers::command(), window, cx);
+                // A sync where "a" left the view and "d" is new.
+                fax.set_listed(
+                    vec![listed("d", "1"), listed("b", "1"), listed("c", "2")],
+                    vec![fetched("d", "1", true), fetched("c", "2", true)],
+                    cx,
+                );
+                assert_eq!(fax.selection.len(), 1);
+                assert!(fax.selection.contains("c"));
+                // A Shift-click selects the range from the last toggled row.
+                fax.click_row("d", gpui_kit::Modifiers::shift(), window, cx);
+                assert_eq!(fax.selection.len(), 3);
+                // A plain click opens a thread and clears the selection.
+                fax.click_row("b", gpui_kit::Modifiers::default(), window, cx);
+                assert!(fax.selection.is_empty());
+                assert_eq!(fax.selected.as_deref(), Some("b"));
+                fax.select_all(cx);
+                fax.set_view(View::Label("L1".into()), cx);
+                assert!(fax.selection.is_empty());
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_picker_then_clears_the_selection_then_leaves_a_search(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.set_view(View::Search("subject".into()), cx);
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                let mut labeled = fetched("a", "1", true);
+                labeled.thread.messages[0].label_ids.push("L1".into());
+                fax.place(vec![labeled]);
+            })
+        })
+        .unwrap();
+        open(cx, window, "a");
+        press(cx, window, "x");
+        press(cx, window, "shift-j");
+        press(cx, window, "l");
+        // "Clients" (L1) is on "a" only. Enter adds it to "b", and again removes it from both.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.threads[..2].iter().all(|t| t.has_label("L1")));
+            assert_eq!(fax.notice.as_ref().unwrap().text, "Label Clients added to 1 conversation");
+        });
+        press(cx, window, "enter");
+        cx.read(|cx| assert!(fax.read(cx).threads.iter().all(|t| !t.has_label("L1"))));
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.picker.is_none());
+            assert_eq!(fax.selection.len(), 2);
+        });
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.selection.is_empty());
+            assert!(matches!(fax.view, View::Search(_)));
+        });
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).view == View::Inbox));
+    }
+
+    #[gpui_kit::test]
+    fn the_bulk_rules_hold_in_all_mail(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.set_view(View::All, cx);
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                fax.act("a", super::Kind::Archive, window, cx);
+                fax.select_all(cx);
+                // Archive changes "b" and "c". All Mail keeps them.
+                fax.bulk_act(super::Kind::Archive, window, cx);
+                assert_eq!(ids(fax), ["a", "b", "c"]);
+                assert!(fax.threads.iter().all(|t| !t.has_label("INBOX")));
+                assert_eq!(fax.notice.as_ref().unwrap().text, "2 conversations archived");
+                assert_eq!(fax.selection.len(), 3);
+                // Now none is in the inbox: the panel has Archive off, and the key does nothing.
+                let selected = fax.selected_threads();
+                let choices = super::bulk::choices(&selected, true);
+                assert!(choices.iter().any(|c| c.kind == Some(super::Kind::Archive) && c.off.is_some()));
+                fax.bulk_act(super::Kind::MoveToInbox, window, cx);
+                assert!(fax.threads.iter().all(|t| t.has_label("INBOX")));
+                // Delete takes them out of All Mail and out of the selection.
+                fax.bulk_act(super::Kind::Delete, window, cx);
+                assert!(fax.threads.is_empty() && fax.selection.is_empty());
+            })
+        })
+        .unwrap();
     }
 }
