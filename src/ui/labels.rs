@@ -1,5 +1,7 @@
 //! The label picker (`l`): the user's own labels, with a filter. Enter adds or
-//! removes the highlighted label, Escape closes the picker.
+//! removes the highlighted label, Escape closes the picker. With a selection, it
+//! changes the selected threads. A label that only some of them have shows a dash,
+//! and Enter adds it to the others.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder;
@@ -15,7 +17,8 @@ const ROWS: f32 = 8.;
 const ROW_HEIGHT: Pixels = px(32.);
 
 pub(super) struct Picker {
-    thread: String,
+    /// The thread that the picker changes, or `None` for the selection.
+    thread: Option<String>,
     input: Entity<InputState>,
     highlight: usize,
     _events: Subscription,
@@ -23,9 +26,17 @@ pub(super) struct Picker {
 
 impl Fax {
     pub(super) fn open_labels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.selected.clone() else {
-            return;
+        let thread = if self.selection.is_empty() {
+            let Some(thread) = self.selected.clone() else {
+                return;
+            };
+            Some(thread)
+        } else {
+            None
         };
+        if thread.is_none() && self.user_labels.is_empty() {
+            return;
+        }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter labels…"));
         let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
@@ -77,6 +88,14 @@ impl Fax {
         let Some(thread) = self.picker.as_ref().map(|picker| picker.thread.clone()) else {
             return;
         };
+        let Some(thread) = thread else {
+            self.bulk_act(Kind::Label(id), window, cx);
+            // Without the label, the threads can leave the list of the label view.
+            if self.selection.is_empty() {
+                self.close_labels(window, cx);
+            }
+            return;
+        };
         self.act(&thread, Kind::Label(id), window, cx);
         // Without the label, the thread can leave the list of the label view.
         if !self.threads.iter().any(|t| t.id == thread) {
@@ -98,11 +117,16 @@ impl Fax {
     /// it shows, because GPUI cannot draw above it.
     pub(super) fn render_labels(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let picker = self.picker.as_ref()?;
-        let thread = self.threads.iter().find(|t| t.id == picker.thread)?;
+        let threads = match &picker.thread {
+            Some(id) => vec![self.threads.iter().find(|t| &t.id == id)?],
+            None => self.selected_threads(),
+        };
         let labels = self.picker_labels(cx);
         let rows = labels.iter().enumerate().map(|(index, label)| {
             let id = label.id.clone();
-            let checked = thread.has_label(&label.id);
+            let with = threads.iter().filter(|t| t.has_label(&label.id)).count();
+            let checked = with > 0 && with == threads.len();
+            let mixed = with > 0 && !checked;
             div()
                 .id(SharedString::from(format!("pick-{}", label.id)))
                 .flex()
@@ -129,11 +153,12 @@ impl Fax {
                         .rounded(px(4.))
                         .border_1()
                         .map(|check| {
-                            if checked {
+                            if checked || mixed {
+                                let mark = if checked { "check" } else { "minus" };
                                 check
                                     .border_color(p.primary)
                                     .bg(p.primary)
-                                    .child(icon("check", p.primary_text).size(px(12.)))
+                                    .child(icon(mark, p.primary_text).size(px(12.)))
                             } else {
                                 check.border_color(p.control_border)
                             }

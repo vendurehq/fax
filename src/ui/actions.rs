@@ -33,16 +33,16 @@ pub(super) enum Kind {
 }
 
 /// The requests of an action, the requests that undo it, and its notice.
-struct Plan {
-    ops: Vec<Op>,
+pub(super) struct Plan {
+    pub(super) ops: Vec<Op>,
     undo: Vec<Op>,
-    text: String,
+    pub(super) text: String,
     /// The user took the thread out of the inbox. Jev must not label it again.
     leaves_inbox: bool,
 }
 
 /// The plan of `kind` for `thread`. `None` when the action changes nothing.
-fn plan(kind: &Kind, thread: &Thread, label_name: &str) -> Option<Plan> {
+pub(super) fn plan(kind: &Kind, thread: &Thread, label_name: &str) -> Option<Plan> {
     let inbox = thread.has_label(INBOX);
     let plan = |ops, undo, text: &str| Plan {
         ops,
@@ -192,9 +192,9 @@ pub(super) enum Status {
 #[derive(Clone)]
 pub(super) struct Done {
     pub(super) thread: String,
-    undo: Vec<Op>,
+    pub(super) undo: Vec<Op>,
     /// The position in the list and the data of the thread before the action.
-    index: usize,
+    pub(super) index: usize,
     before: Thread,
     /// The meta entry before the action: `Some(bodies)`, or `None` for no entry.
     bodies: Option<bool>,
@@ -220,22 +220,37 @@ impl Fax {
     /// Do `kind` on the thread `id`: the change shows at once, the requests run in
     /// the background, and a notice offers to undo it.
     pub(super) fn act(&mut self, id: &str, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.threads.iter().position(|t| t.id == id) else {
+        let Some((done, plan)) = self.begin(id, &kind, window, cx) else {
             return;
         };
-        let name = match &kind {
-            Kind::Label(label) => self.label(label).map(|l| l.name.clone()).unwrap_or_default(),
-            _ => String::new(),
-        };
-        let Some(plan) = plan(&kind, &self.threads[index], &name) else {
-            return;
-        };
-        let at = self.listed.iter().position(|r| r.id == id).unwrap_or(index);
         let action = self.next_action;
         self.next_action += 1;
+        // A notice replaces the last one, and its action can no longer be undone.
+        self.actions.retain(|_, done| done.status == Status::Running);
+        self.bulks.retain(|_, bulk| bulk.running());
+        self.actions.insert(action, done);
+        self.show_notice(plan.text, Some(action), cx);
+        self.send_ops(id, plan.ops, Some(action), cx);
+        cx.notify();
+    }
+
+    /// Make the change of `kind` on the thread `id` in the local data. The result is the
+    /// record that reverts it and the plan with the requests. `None` when the action
+    /// changes nothing.
+    pub(super) fn begin(
+        &mut self,
+        id: &str,
+        kind: &Kind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Done, Plan)> {
+        let index = self.threads.iter().position(|t| t.id == id)?;
+        let name = self.label_name(kind);
+        let plan = plan(kind, &self.threads[index], &name)?;
+        let at = self.listed.iter().position(|r| r.id == id).unwrap_or(index);
         let done = Done {
             thread: id.to_string(),
-            undo: plan.undo,
+            undo: plan.undo.clone(),
             index: at,
             before: self.threads[index].clone(),
             bodies: self.meta.get(id).map(|meta| meta.bodies),
@@ -252,12 +267,15 @@ impl Fax {
         if !in_view(&self.threads[index], &self.loaded) {
             self.drop_thread(id, window, cx);
         }
-        // A notice replaces the last one, and its action can no longer be undone.
-        self.actions.retain(|_, done| done.status == Status::Running);
-        self.actions.insert(action, done);
-        self.show_notice(plan.text, Some(action), cx);
-        self.send_ops(id, plan.ops, Some(action), cx);
-        cx.notify();
+        Some((done, plan))
+    }
+
+    /// The name of the label of `kind`, for its notice.
+    pub(super) fn label_name(&self, kind: &Kind) -> String {
+        match kind {
+            Kind::Label(label) => self.label(label).map(|l| l.name.clone()).unwrap_or_default(),
+            _ => String::new(),
+        }
     }
 
     /// Change the local data of a thread, in the view and in the store, and mark it as
@@ -393,7 +411,7 @@ impl Fax {
 
     /// Put the thread back as it was before the action. When it left the list, it goes
     /// back to its place, unless a sync replaced the list since then.
-    fn revert(&mut self, done: &Done) {
+    pub(super) fn revert(&mut self, done: &Done) {
         if done.leaves_inbox {
             self.removed.lock().unwrap().remove(&done.thread);
         }
@@ -423,6 +441,9 @@ impl Fax {
         let Some(action) = self.notice.as_ref().and_then(|notice| notice.undo) else {
             return;
         };
+        if self.bulks.contains_key(&action) {
+            return self.undo_bulk(action, window, cx);
+        }
         let Some(done) = self.actions.get_mut(&action) else {
             return;
         };
@@ -444,7 +465,7 @@ impl Fax {
         cx.notify();
     }
 
-    fn show_notice(&mut self, text: String, undo: Option<u64>, cx: &mut Context<Self>) {
+    pub(super) fn show_notice(&mut self, text: String, undo: Option<u64>, cx: &mut Context<Self>) {
         let id = self.notice.as_ref().map_or(0, |notice| notice.id + 1);
         let hide = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
@@ -452,6 +473,7 @@ impl Fax {
                 if this.notice.as_ref().is_some_and(|notice| notice.id == id) {
                     this.notice = None;
                     this.actions.retain(|_, done| done.status == Status::Running);
+                    this.bulks.retain(|_, bulk| bulk.running());
                     cx.notify();
                 }
             })

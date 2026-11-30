@@ -65,6 +65,10 @@ const BACKGROUND_UNITS: u32 = 3_600;
 /// Gmail allows 6,000. The rest is a margin for the actions of the user, which never
 /// wait, and for a clock of Gmail that counts the minute in a different way.
 const VIEW_UNITS: u32 = 5_700;
+/// The requests of a bulk action stay under this many units per minute. A cold view
+/// (2,010 units) then still fits under `VIEW_UNITS`. The minute as a whole stays under
+/// `VIEW_UNITS` too.
+const BULK_UNITS: u32 = 3_600;
 /// How often background work looks again while a view loads.
 const HOLD_POLL: Duration = Duration::from_millis(200);
 const WINDOW: Duration = Duration::from_secs(60);
@@ -211,6 +215,11 @@ pub enum Op {
 }
 
 impl Op {
+    /// The quota units of the requests `ops` of one thread.
+    pub fn cost(ops: &[Op]) -> u32 {
+        ops.iter().map(|op| op.request("").0).sum()
+    }
+
     pub fn labels(add: &[&str], remove: &[&str]) -> Self {
         let owned = |labels: &[&str]| labels.iter().map(|l| l.to_string()).collect();
         Op::Labels {
@@ -739,6 +748,10 @@ struct Budget {
     spent: VecDeque<(Instant, u32)>,
     /// View loads that run. Background work waits while there is one.
     held: usize,
+    /// The units of the requests of bulk actions in the last minute. They are in `spent` too.
+    bulk_spent: VecDeque<(Instant, u32)>,
+    /// Bulk actions that run. Background work waits while there is one.
+    bulks: usize,
 }
 
 impl Budget {
@@ -747,7 +760,7 @@ impl Budget {
     /// long it must wait, and nothing is recorded then.
     fn reserve(&mut self, now: Instant, units: u32, background: bool) -> Option<Duration> {
         self.forget(now);
-        if background && self.held > 0 {
+        if background && (self.held > 0 || self.bulks > 0) {
             return Some(HOLD_POLL);
         }
         if background && let Some(wait) = self.wait(now, units, BACKGROUND_UNITS) {
@@ -763,31 +776,49 @@ impl Budget {
         self.wait(now, units, VIEW_UNITS)
     }
 
+    /// How long the next request of a bulk action must wait before it spends `units`.
+    /// It gives way to a view load. It records nothing.
+    fn bulk_room(&mut self, now: Instant, units: u32) -> Option<Duration> {
+        self.forget(now);
+        if self.held > 0 {
+            return Some(HOLD_POLL);
+        }
+        let own = wait_in(&self.bulk_spent, now, units, BULK_UNITS);
+        own.max(self.wait(now, units, VIEW_UNITS))
+    }
+
     fn forget(&mut self, now: Instant) {
-        while self
-            .spent
-            .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
-        {
-            self.spent.pop_front();
+        for spent in [&mut self.spent, &mut self.bulk_spent] {
+            while spent
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+            {
+                spent.pop_front();
+            }
         }
     }
 
     /// The wait until `units` more keep the last minute at `limit` or below.
     fn wait(&self, now: Instant, units: u32, limit: u32) -> Option<Duration> {
-        let mut total: u32 = self.spent.iter().map(|(_, units)| units).sum();
-        if total == 0 || total + units <= limit {
-            return None;
-        }
-        // Wait until enough of the oldest spending has left the window.
-        for (at, old) in &self.spent {
-            total -= old;
-            if total == 0 || total + units <= limit {
-                return Some((*at + WINDOW).saturating_duration_since(now));
-            }
-        }
-        None
+        wait_in(&self.spent, now, units, limit)
     }
+}
+
+/// The wait until `units` more keep the units of `spent` in the last minute at `limit`
+/// or below.
+fn wait_in(spent: &VecDeque<(Instant, u32)>, now: Instant, units: u32, limit: u32) -> Option<Duration> {
+    let mut total: u32 = spent.iter().map(|(_, units)| units).sum();
+    if total == 0 || total + units <= limit {
+        return None;
+    }
+    // Wait until enough of the oldest spending has left the window.
+    for (at, old) in spent {
+        total -= old;
+        if total == 0 || total + units <= limit {
+            return Some((*at + WINDOW).saturating_duration_since(now));
+        }
+    }
+    None
 }
 
 /// Background work waits while this lives. A view load holds it.
@@ -796,6 +827,15 @@ pub struct Hold(Arc<Gmail>);
 impl Drop for Hold {
     fn drop(&mut self) {
         self.0.budget.lock().unwrap().held -= 1;
+    }
+}
+
+/// Background work waits while this lives. A bulk action holds it.
+pub struct Busy(Arc<Gmail>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.budget.lock().unwrap().bulks -= 1;
     }
 }
 
@@ -888,6 +928,8 @@ fn read_sent(
 struct Call {
     units: u32,
     background: bool,
+    /// A request of a bulk action. Its units count for `BULK_UNITS`.
+    bulk: bool,
     wait: net::Wait,
 }
 
@@ -897,6 +939,7 @@ impl Call {
         Self {
             units,
             background: false,
+            bulk: false,
             wait: net::Wait::Short,
         }
     }
@@ -905,6 +948,7 @@ impl Call {
         Self {
             units,
             background: true,
+            bulk: false,
             wait: net::Wait::Long,
         }
     }
@@ -912,6 +956,16 @@ impl Call {
     /// A request of a view load. The view shows a rate limit and tries again itself.
     fn view(units: u32) -> Self {
         Self {
+            wait: net::Wait::Shown,
+            ..Self::now(units)
+        }
+    }
+
+    /// A request of a bulk action. The caller waits for `Gmail::bulk_wait` first. A rate
+    /// limit ends it at once with `Limited`, so that the action can show the wait.
+    fn bulk(units: u32) -> Self {
+        Self {
+            bulk: true,
             wait: net::Wait::Shown,
             ..Self::now(units)
         }
@@ -951,11 +1005,14 @@ impl Gmail {
     fn start(&self, call: Call, tally: &Tally) -> Result<String> {
         let token = self.access_token()?;
         loop {
-            let wait =
-                self.budget
-                    .lock()
-                    .unwrap()
-                    .reserve(Instant::now(), call.units, call.background);
+            let wait = {
+                let (mut budget, now) = (self.budget.lock().unwrap(), Instant::now());
+                let wait = budget.reserve(now, call.units, call.background);
+                if wait.is_none() && call.bulk {
+                    budget.bulk_spent.push_back((now, call.units));
+                }
+                wait
+            };
             match wait {
                 Some(wait) => {
                     tally.budget(wait);
@@ -970,6 +1027,17 @@ impl Gmail {
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.budget.lock().unwrap().held += 1;
         Hold(self.clone())
+    }
+
+    /// Background work waits until the result is dropped. A bulk action holds it.
+    pub fn busy(self: &Arc<Self>) -> Busy {
+        self.budget.lock().unwrap().bulks += 1;
+        Busy(self.clone())
+    }
+
+    /// How long the next request of a bulk action must wait before it spends `units`.
+    pub fn bulk_wait(&self, units: u32) -> Option<Duration> {
+        self.budget.lock().unwrap().bulk_room(Instant::now(), units)
     }
 
     /// How long a view load must wait before it fetches threads that cost `units`.
@@ -1013,9 +1081,13 @@ impl Gmail {
 
     /// A post is not repeated after a server error, because Gmail may have done it.
     fn post<T: DeserializeOwned>(&self, units: u32, path: &str, body: Value) -> Result<T> {
+        self.post_with(Call::now(units), path, body)
+    }
+
+    fn post_with<T: DeserializeOwned>(&self, call: Call, path: &str, body: Value) -> Result<T> {
         let tally = Tally::default();
-        let token = self.start(Call::now(units), &tally)?;
-        let reply = net::call(false, net::Wait::Short, &tally, || {
+        let token = self.start(call, &tally)?;
+        let reply = net::call(false, call.wait, &tally, || {
             let request = net::agent()
                 .post(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
@@ -1193,6 +1265,17 @@ impl Gmail {
         for op in ops {
             let (units, path, body) = op.request(thread_id);
             let _: Value = self.post(units, &path, body)?;
+        }
+        Ok(())
+    }
+
+    /// Send the requests of `ops` for one thread of a bulk action, in their order. It
+    /// stops at the first that fails. A rate limit fails with `net::Limited`, and Gmail
+    /// did not do that request.
+    pub fn change_bulk(&self, thread_id: &str, ops: &[Op]) -> Result<()> {
+        for op in ops {
+            let (units, path, body) = op.request(thread_id);
+            let _: Value = self.post_with(Call::bulk(units), &path, body)?;
         }
         Ok(())
     }
@@ -1714,6 +1797,72 @@ mod tests {
             Some(WINDOW - 2 * second)
         );
         assert_eq!(budget.room(start + WINDOW, 12 * THREAD_METADATA), None);
+    }
+
+    /// Spend the units of one bulk request, as `Gmail::start` does.
+    fn spend_bulk(budget: &mut Budget, now: Instant, units: u32) {
+        assert_eq!(budget.reserve(now, units, false), None, "a bulk request never waits here");
+        budget.bulk_spent.push_back((now, units));
+    }
+
+    #[test]
+    fn a_bulk_action_on_200_threads_goes_at_once_and_leaves_room_for_a_view() {
+        let start = Instant::now();
+        let mut budget = Budget {
+            bulks: 1,
+            ..Budget::default()
+        };
+        for _ in 0..200 {
+            assert_eq!(budget.bulk_room(start, THREAD_MODIFY), None);
+            spend_bulk(&mut budget, start, THREAD_MODIFY);
+        }
+        // Background work waits while the bulk action runs.
+        assert_eq!(budget.reserve(start, 40, true), Some(HOLD_POLL));
+        // A cold view of 50 threads still fits in the same minute.
+        assert_eq!(budget.room(start, THREADS_LIST + 50 * THREAD_METADATA), None);
+        budget.bulks = 0;
+        assert_eq!(budget.reserve(start, 40, true), None);
+    }
+
+    #[test]
+    fn a_bulk_action_waits_for_its_share_of_the_minute() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut budget = Budget::default();
+        // 360 label changes fit in a minute. The next one waits until the first leaves it.
+        for _ in 0..BULK_UNITS / THREAD_MODIFY {
+            assert_eq!(budget.bulk_room(start, THREAD_MODIFY), None);
+            spend_bulk(&mut budget, start, THREAD_MODIFY);
+        }
+        assert_eq!(
+            budget.bulk_room(start + second, THREAD_MODIFY),
+            Some(WINDOW - second)
+        );
+        assert_eq!(budget.bulk_room(start + WINDOW, THREAD_MODIFY), None);
+        // It gives way to a view load.
+        budget.held = 1;
+        assert_eq!(budget.bulk_room(start + WINDOW, THREAD_MODIFY), Some(HOLD_POLL));
+    }
+
+    #[test]
+    fn a_bulk_action_keeps_the_minute_under_the_limit_of_gmail() {
+        let start = Instant::now();
+        let mut budget = Budget::default();
+        // Background work spent its share before the action.
+        assert_eq!(budget.reserve(start, BACKGROUND_UNITS, true), None);
+        let fits = (VIEW_UNITS - BACKGROUND_UNITS) / THREAD_MODIFY;
+        for _ in 0..fits {
+            assert_eq!(budget.bulk_room(start, THREAD_MODIFY), None);
+            spend_bulk(&mut budget, start, THREAD_MODIFY);
+        }
+        assert!(budget.bulk_room(start, THREAD_MODIFY).is_some());
+    }
+
+    #[test]
+    fn the_cost_of_the_requests_of_a_thread() {
+        assert_eq!(Op::cost(&[Op::labels(&[], &[INBOX])]), THREAD_MODIFY);
+        assert_eq!(Op::cost(&[Op::Untrash, Op::labels(&[INBOX], &[])]), 20);
+        assert_eq!(Op::cost(&[Op::Trash]), THREAD_TRASH);
     }
 
     #[test]
