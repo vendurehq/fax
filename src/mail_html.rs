@@ -244,13 +244,24 @@ fn answer_links(id: &str, token: &str) -> String {
     format!("<nav class=\"answer\">{links}</nav>")
 }
 
+/// The letter of an avatar: the first letter or digit of `name`, else of
+/// `email`, in upper case. Google Groups writes names such as
+/// `'Ann Lee' via Team`, so the first character can be a quote.
+pub fn initial(name: &str, email: &str) -> String {
+    name.chars()
+        .chain(email.chars())
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
 fn message(message: &Message, date: &str, page: &Page) -> String {
     let name = if message.from_name.is_empty() {
         &message.from_email
     } else {
         &message.from_name
     };
-    let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+    let initial = initial(name, &message.from_email);
     let body = match &message.html {
         // A shadow root keeps the styles of one mail away from the next
         // mail and from this page. The parser builds it without JavaScript.
@@ -336,6 +347,17 @@ mod tests {
         assert!(page.contains("<div class=\"avatar\">A</div>"));
         assert!(page.contains(&format!("<a href=\"fax:{TOKEN}/reply-all/m\" title=\"Reply all\">")));
         assert!(page.contains(&format!("<a href=\"fax:{TOKEN}/forward/m\" title=\"Forward\">")));
+    }
+
+    #[test]
+    fn the_initial_is_the_first_letter_or_digit() {
+        assert_eq!(initial("'Sam Rivera' via Team", "team@example.com"), "S");
+        assert_eq!(initial("\"ana\"", "x@example.com"), "A");
+        assert_eq!(initial("9 Lives Shop", "shop@example.com"), "9");
+        assert_eq!(initial("élise", "e@example.com"), "É");
+        assert_eq!(initial("", "_noreply@example.com"), "N");
+        assert_eq!(initial("--", "'quote'@example.com"), "Q");
+        assert_eq!(initial("", ""), "");
     }
 
     #[test]

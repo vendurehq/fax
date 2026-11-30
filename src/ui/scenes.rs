@@ -151,6 +151,10 @@ pub const SCENES: &[Scene] = &[
         steps: &[Open("contract")],
     },
     Scene {
+        name: "thread-group",
+        steps: &[Open("standup")],
+    },
+    Scene {
         name: "thread-wide",
         steps: &[Wide, Open("weekly"), Press("r"), Type("Thanks, I will read it tonight.")],
     },

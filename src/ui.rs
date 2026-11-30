@@ -2568,7 +2568,7 @@ fn selected_marker(p: Palette) -> Div {
 }
 
 fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
-    let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+    let initial = mail_html::initial(name, "");
     div()
         .flex()
         .flex_none()

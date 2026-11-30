@@ -36,6 +36,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `inbox` | The inbox with both sections, no thread open |
 | `thread` | An HTML mail open |
 | `thread-text` | A plain-text thread with three messages open |
+| `thread-group` | A mail from a Google group: the name of the sender starts with a quote, and the avatar shows the first letter |
 | `thread-wide` | The HTML mail open in a window of 1720 × 900 points, with text in the reply box: the parts of the thread view have the same edges |
 | `compose-empty` | A new, empty message |
 | `compose-filled` | Chips in To and Cc, a subject, a body with each Markdown format, the signature |
