@@ -151,11 +151,7 @@ fn alpha(color: Oklch, alpha: f32) -> Hsla {
 fn mix(a: Oklch, b: Oklch, t: f64) -> Hsla {
     let lab = |Oklch(l, c, h): Oklch| (l, c * h.to_radians().cos(), c * h.to_radians().sin());
     let ((l1, a1, b1), (l2, a2, b2)) = (lab(a), lab(b));
-    let (l, a, b) = (
-        l1 + (l2 - l1) * t,
-        a1 + (a2 - a1) * t,
-        b1 + (b2 - b1) * t,
-    );
+    let (l, a, b) = (l1 + (l2 - l1) * t, a1 + (a2 - a1) * t, b1 + (b2 - b1) * t);
     solid(Oklch(l, a.hypot(b), b.atan2(a).to_degrees()))
 }
 
@@ -562,13 +558,21 @@ mod tests {
             }
             let pairs = [
                 ("primary_text on primary", p.primary_text, p.primary),
-                ("primary_text on primary_hover", p.primary_text, p.primary_hover),
+                (
+                    "primary_text on primary_hover",
+                    p.primary_text,
+                    p.primary_hover,
+                ),
                 (
                     "destructive_foreground on destructive",
                     p.destructive_foreground,
                     p.destructive,
                 ),
-                ("brand_foreground on brand_fill", p.brand_foreground, p.brand_fill),
+                (
+                    "brand_foreground on brand_fill",
+                    p.brand_foreground,
+                    p.brand_fill,
+                ),
                 // The tooltip: `bg-foreground text-background`.
                 ("bg on text", p.bg, p.text),
             ];

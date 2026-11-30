@@ -908,14 +908,17 @@ impl Composer {
                                 .shadow(p.control_shadow())
                                 .text_color(p.primary_text)
                                 .cursor_pointer()
-                                .hover(|style| style.bg(p.primary_hover).border_color(p.primary_hover))
+                                .hover(|style| {
+                                    style.bg(p.primary_hover).border_color(p.primary_hover)
+                                })
                         } else {
-                            // A disabled button is the button at half opacity.
+                            // A disabled button is the button at half opacity. GPUI
+                            // fades the border and the fill one by one, so the
+                            // border is clear.
                             button
-                                .bg(p.primary)
-                                .border_color(p.primary)
-                                .text_color(p.primary_text)
-                                .opacity(0.5)
+                                .bg(p.primary.opacity(0.5))
+                                .border_color(gpui_kit::transparent_black())
+                                .text_color(p.primary_text.opacity(0.5))
                         }
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
