@@ -480,6 +480,7 @@ mod tests {
         let to = ["ann@example.com".to_string()];
         f(&Draft {
             from: None,
+            reply_address: None,
             marker: Some(&marker),
             to: &to,
             cc: &[],

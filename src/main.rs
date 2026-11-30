@@ -10,6 +10,7 @@ mod editor;
 mod filters;
 mod focus_guard;
 mod gmail;
+mod hold;
 mod jev;
 mod mail_html;
 mod markdown;

@@ -36,6 +36,7 @@ mod bulk;
 mod drafts;
 mod files;
 mod filter_list;
+pub(crate) mod from;
 mod label_edit;
 mod labels;
 mod profile;
@@ -46,6 +47,7 @@ mod select;
 mod smart;
 mod smart_log;
 mod setup;
+mod undo_send;
 mod update;
 
 use actions::{Kind, Tip};
@@ -248,7 +250,7 @@ pub struct Fax {
     config: Result<Config, String>,
     gmail: Option<Arc<Gmail>>,
     me: String,
-    /// The display name of the account, from `Gmail::send_as`. It can be empty.
+    /// The display name of the primary send-as address. It can be empty.
     me_name: String,
     /// Gmail label name to label id, for the `Fax/*` labels.
     labels: Arc<HashMap<String, String>>,
@@ -304,6 +306,12 @@ pub struct Fax {
     contacts: Rc<OnceCell<Contacts>>,
     /// The default Gmail signature.
     signature: Option<Signature>,
+    /// The send-as addresses of the account.
+    aliases: Vec<crate::gmail::Alias>,
+    /// The From address that the user chose in the reply box of the open thread.
+    reply_from: Option<String>,
+    /// The open list of the From addresses of the reply box.
+    reply_picker: Option<from::Picker>,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -407,6 +415,9 @@ impl Fax {
             compose: None,
             contacts: Rc::default(),
             signature: None,
+            aliases: Vec::new(),
+            reply_from: None,
+            reply_picker: None,
             web: None,
             images: false,
             removed: Arc::default(),
@@ -478,17 +489,20 @@ impl Fax {
             self.contacts.set(saved).ok();
         }
         self.sync(cx);
-        self.load_signature(gmail, cx);
+        self.load_aliases(gmail, cx);
+        self.drafts.undo_send = crate::config::undo_send_seconds();
+        self.drafts.held = crate::hold::Records::load();
+        self.unsent_at_start(cx);
     }
 
-    /// Load the signature and the name of the account. It is cheap, so it
-    /// loads apart from the sync.
-    fn load_signature(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
+    /// Load the send-as addresses and their signatures. It is cheap and only helps
+    /// the composer, so it loads apart from the sync.
+    fn load_aliases(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let session = gmail.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { gmail.send_as() })
+                .spawn(async move { gmail.aliases() })
                 .await;
             this.update(cx, |this, cx| {
                 // After a sign-out, the answer belongs to the old account.
@@ -496,10 +510,7 @@ impl Fax {
                     return;
                 }
                 match result {
-                    Ok(send_as) => {
-                        this.me_name = send_as.name;
-                        this.set_signature(send_as.signature, cx);
-                    }
+                    Ok(aliases) => this.set_aliases(aliases, cx),
                     Err(error) => this.set_status(format!("No signature: {error}"), cx),
                 }
             })
@@ -567,6 +578,7 @@ impl Fax {
                 .view
                 .update(cx, |composer, cx| composer.set_signature(signature, cx));
         }
+        let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.set_signature(signature, cx));
     }
@@ -587,6 +599,8 @@ impl Fax {
         self.clear_drafts();
         self.me.clear();
         self.me_name.clear();
+        self.aliases.clear();
+        self.reply_from = None;
         self.user_labels.clear();
         self.view = View::Inbox;
         self.loaded = INBOX.into();
@@ -1743,7 +1757,9 @@ impl Fax {
         self.close_reply(cx);
         self.selected = Some(id.to_string());
         self.images = false;
-        let signature = self.signature.clone();
+        self.reply_from = None;
+        self.reply_picker = None;
+        let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.reply_files = attach::FileList::default();
@@ -1995,14 +2011,16 @@ impl Fax {
             return None;
         };
         let quote = self.reply.read(cx).quote().cloned();
+        let files = self.reply_files.take();
         let reply = drafts::reply_message(
             thread.last(),
             &self.my_addresses(),
+            self.reply_alias(thread.last()),
             parts,
             quote.as_ref(),
-            self.reply_files.take(),
+            files,
         );
-        let signature = self.signature.clone();
+        let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.focus.focus(window, cx);
@@ -2033,8 +2051,10 @@ impl Fax {
         });
         let signature = self.signature.clone();
         let demo = self.fixture.is_some();
+        let aliases = self.aliases.clone();
         let view = cx.new(|cx| {
             let mut composer = Composer::new(suggest, signature, window, cx);
+            composer.set_aliases(aliases, cx);
             if demo {
                 composer.set_demo();
             }
@@ -2077,7 +2097,7 @@ impl Fax {
         &mut self,
         view: Entity<Composer>,
         message: Outgoing,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(compose) = self.compose.as_mut().filter(|compose| compose.view == view) else {
@@ -2088,6 +2108,10 @@ impl Fax {
         }
         compose.sending = true;
         self.send_composer(message, cx);
+        // Undo Send closes the composer at once.
+        if self.compose.is_none() {
+            self.focus.focus(window, cx);
+        }
     }
 
     // ---- keyboard ----
@@ -2103,6 +2127,10 @@ impl Fax {
         }
         if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() {
             return self.attach_to_reply(window, cx);
+        }
+        if modifiers.platform && modifiers.shift && key == "f" && self.compose.is_none() && self.selected.is_some() {
+            self.toggle_reply_from(window, cx);
+            return cx.stop_propagation();
         }
         if key == "escape" {
             return self.escape(window, cx);
@@ -2149,6 +2177,9 @@ impl Fax {
         }
         if self.smart.log_view.is_some() {
             self.log_key(key, cx);
+            return cx.stop_propagation();
+        }
+        if !modifiers.shift && self.reopen_key(key, window, cx) {
             return cx.stop_propagation();
         }
         if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
@@ -2430,7 +2461,7 @@ fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> 
 
 // ---- rendering ----
 
-fn icon(name: &str, color: Hsla) -> Icon {
+pub(crate) fn icon(name: &str, color: Hsla) -> Icon {
     Icon::empty()
         .path(format!("icons/{name}.svg"))
         .size_4()
@@ -3325,6 +3356,20 @@ impl Fax {
             return pane.child(empty_state("mail", "No conversation selected", p));
         };
         let last = thread.last();
+        let reply_from_list = self.reply_picker.as_ref().map(|picker| {
+            div().flex().px(px(10.)).pb(px(4.)).child(
+                from::list(
+                    "reply-from-list",
+                    &self.aliases,
+                    picker,
+                    p,
+                    cx,
+                    Self::pick_reply_from,
+                    Self::reply_from_key,
+                )
+                .test_support(),
+            )
+        });
         let reply_height = self
             .reply
             .read(cx)
@@ -3504,6 +3549,26 @@ impl Fax {
                                             }),
                                         ),
                                     )
+                                    .children(
+                                        self.reply_from_alias()
+                                            .filter(|_| self.aliases.len() > 1)
+                                            .map(|alias| {
+                                                div()
+                                                    .flex()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(div().text_color(p.text_tertiary).child("From"))
+                                                    .child(
+                                                        from::button("reply-from", alias, p)
+                                                            .min_w_0()
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.toggle_reply_from(window, cx)
+                                                            }))
+                                                            .test_support(),
+                                                    )
+                                            }),
+                                    )
                                     .child(div().flex_1())
                                     .children(self.reply_saved().map(|saved| {
                                         div()
@@ -3521,7 +3586,8 @@ impl Fax {
                                     .child(primary_button("send-reply", "Reply", p).on_click(
                                         cx.listener(|this, _, _, cx| this.send_reply(cx)),
                                     )),
-                            ),
+                            )
+                            .children(reply_from_list),
                     ),
                 )),
         )
@@ -4390,6 +4456,55 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_reply_goes_from_the_address_that_got_the_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let alias = |email: &str, signature: &str| crate::gmail::Alias {
+            email: email.into(),
+            name: "Ann Lee".into(),
+            reply_to: (email == "team@example.com").then(|| "help@example.com".into()),
+            signature: Some(signature.into()),
+            default: email == "me@example.com",
+            primary: email == "me@example.com",
+        };
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.threads[1].messages[0].to = "Team <team@example.com>".into();
+                fax.set_aliases(vec![alias("me@example.com", "<p>Me</p>"), alias("team@example.com", "<p>Team</p>")], cx);
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
+        assert_eq!(reply.reply_address, None);
+        assert!(reply.html.contains("<p>Me</p>"));
+
+        open(cx, window, "b");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <team@example.com>"));
+        assert_eq!(reply.reply_address.as_deref(), Some("help@example.com"));
+        assert!(reply.html.contains("<p>Team</p>") && !reply.html.contains("<p>Me</p>"));
+        // The aliases are addresses of the user.
+        assert_eq!(reply.to, ["Ann Lee <ann@example.com>"]);
+
+        // The key opens the list of the reply box. The choice changes the signature.
+        press(cx, window, "r");
+        press(cx, window, "cmd-shift-f");
+        assert!(cx.read(|cx| fax.read(cx).reply_picker.is_some()));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| fax.read(cx).reply_picker.is_none()));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
+        assert!(reply.html.contains("<p>Me</p>") && !reply.html.contains("<p>Team</p>"));
+    }
+
+    #[gpui_kit::test]
     fn a_reply_has_the_signature_until_the_user_removes_it(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
         cx.update(|cx| {
@@ -4415,6 +4530,8 @@ mod tests {
         assert_eq!(
             reply,
             compose::Outgoing {
+                from: None,
+                reply_address: None,
                 to: vec!["Ann Lee <ann@example.com>".into()],
                 cc: vec![],
                 bcc: vec![],
@@ -6313,6 +6430,75 @@ mod tests {
         let after = demo_drafts(cx, &fax);
         assert_eq!(after[0].0.message_id, drafts[0].0.message_id);
         assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn undo_send_holds_the_message_as_a_draft_and_brings_it_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+            })
+        });
+        let send = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(SharedString::from("compose-send"), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let reopen = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).notice.as_ref().and_then(|n| n.reopen));
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        send(cx);
+        // The composer closes, the message is a draft, and nothing went out.
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert!(outbox(cx, &fax).is_empty());
+        assert!(matches!(reopen(cx), Some(super::actions::Reopen::Undo(_))));
+
+        // Undo: the message is back in the composer, with its draft.
+        press(cx, window, "z");
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+        cx.executor().advance_clock(std::time::Duration::from_secs(11));
+        cx.run_until_parked();
+        assert!(outbox(cx, &fax).is_empty());
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+
+        // At the end of the hold, the message goes. Demo mode has no network, so
+        // the send fails, the draft stays, and Open brings the message back.
+        send(cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(outbox(cx, &fax).is_empty());
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(outbox(cx, &fax).len(), 1);
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert!(matches!(reopen(cx), Some(super::actions::Reopen::Open(_))));
+        press(cx, window, "o");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn a_hold_that_the_app_did_not_finish_shows_at_the_start(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.drafts.held.add("r-1", 1);
+                fax.unsent_at_start(cx);
+            })
+        });
+        let notice = cx.read(|cx| fax.read(cx).notice.as_ref().map(|n| (n.text.to_string(), n.reopen)));
+        assert_eq!(
+            notice,
+            Some(("A message was not sent. It is in Drafts".into(), Some(super::actions::Reopen::Drafts)))
+        );
+        assert!(cx.read(|cx| fax.read(cx).drafts.held.entries().is_empty()));
     }
 
     #[gpui_kit::test]

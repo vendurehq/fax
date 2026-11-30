@@ -12,7 +12,7 @@
 //! app: its HTML goes into the body through the clean step of a paste.
 
 use crate::attachments;
-use crate::compose::Recipient;
+use crate::compose::{Outgoing, Recipient};
 use crate::gmail::Attachment;
 use crate::gmail::drafts::Opened;
 use crate::mail_html::escape;
@@ -186,6 +186,8 @@ pub fn lossy(html: &str) -> Vec<&'static str> {
 /// What the composer needs to open a draft.
 #[derive(Clone, Debug)]
 pub struct Content {
+    /// The address of the `From` header. It is empty when the draft has none.
+    pub from: String,
     pub to: Vec<Recipient>,
     pub cc: Vec<Recipient>,
     pub bcc: Vec<Recipient>,
@@ -227,6 +229,7 @@ pub fn content(opened: &Opened) -> Content {
         .iter()
         .partition(|attachment| !shown.iter().any(|id| attachment.content_id.as_deref() == Some(id)));
     let mut content = Content {
+        from: message.from_email.clone(),
         to: reply::addresses(&message.to),
         cc: reply::addresses(&message.cc),
         bcc: reply::addresses(&opened.bcc),
@@ -265,6 +268,55 @@ pub fn content(opened: &Opened) -> Content {
         }
     }
     content
+}
+
+/// The content of a message that Fax still has in memory, for the composer: after
+/// Undo Send. The HTML part is the one that Fax wrote, so it splits as a draft of
+/// Fax does. The inline images of the quote come back as `data:` URLs.
+pub fn of_outgoing(message: &Outgoing, marker: &Marker) -> Content {
+    let pieces = split(&message.html, marker.kind);
+    let list = |items: &[String]| items.iter().flat_map(|item| reply::addresses(item)).collect();
+    let quote = match (marker.kind, pieces.quote) {
+        (Some(kind), Some((head_html, mut quoted))) => {
+            let mut images = Vec::new();
+            for file in &message.inline {
+                let (Some(id), Some(url)) = (&file.content_id, attachments::data_url(&file.data)) else {
+                    continue;
+                };
+                quoted = quoted.replace(&crate::mime::cid_url(id), &url);
+                images.push(reply::QuoteImage {
+                    content_id: id.clone(),
+                    name: file.name.clone(),
+                    url,
+                });
+            }
+            let quote = Quote {
+                kind,
+                head_text: html_text(&head_html),
+                head_html,
+                text: html_text(&quoted),
+                html: quoted,
+                images,
+            };
+            Some((quote, message.quote.unwrap_or(false)))
+        }
+        _ => None,
+    };
+    Content {
+        from: message.from.as_deref().map(crate::gmail::parse_address).map(|(_, email)| email).unwrap_or_default(),
+        to: list(&message.to),
+        cc: list(&message.cc),
+        bcc: list(&message.bcc),
+        subject: message.subject.clone(),
+        body: pieces.body,
+        signature: pieces.signature,
+        quote,
+        marker: marker.clone(),
+        foreign: false,
+        lossy: Vec::new(),
+        files: Vec::new(),
+        images_lost: false,
+    }
 }
 
 #[cfg(test)]
@@ -397,6 +449,71 @@ mod tests {
     }
 
     #[test]
+    fn a_held_message_comes_back_in_its_pieces() {
+        let body = "<p>Hi <strong>Ann</strong></p>";
+        let png = b"\x89PNG\r\n\x1a\nimage".to_vec();
+        for kind in [Respond::Reply, Respond::Forward] {
+            let mut quote = Quote::new(&original(), kind);
+            quote.html.push_str(&format!("<img src=\"{}\">", crate::mime::cid_url("logo")));
+            let message = Outgoing {
+                from: None,
+                reply_address: None,
+                to: vec!["\"Lee, Ann\" <ann@example.com>".into(), "bo@example.com".into()],
+                cc: vec!["Cy <cy@example.com>".into()],
+                bcc: Vec::new(),
+                subject: "Re: Plan".into(),
+                text: "Hi Ann".into(),
+                html: mail(body, Some("<p>Alex</p>"), Some(&quote)),
+                inline: vec![crate::mime::File {
+                    name: "logo.png".into(),
+                    mime_type: "image/png".into(),
+                    content_id: Some("logo".into()),
+                    data: std::sync::Arc::new(png.clone()),
+                }],
+                files: Vec::new(),
+                quote: Some(true),
+            };
+            let marker = Marker::new(Some(kind));
+            let content = of_outgoing(&message, &marker);
+            assert_eq!(content.body, body);
+            assert_eq!(content.signature.as_deref(), Some("<p>Alex</p>"));
+            assert_eq!(content.subject, "Re: Plan");
+            let emails = |list: &[Recipient]| list.iter().map(|r| r.email.clone()).collect::<Vec<_>>();
+            assert_eq!(emails(&content.to), ["ann@example.com", "bo@example.com"]);
+            assert_eq!(content.to[0].name, "Lee, Ann");
+            assert_eq!(emails(&content.cc), ["cy@example.com"]);
+            let (back, open) = content.quote.expect("a quote");
+            assert!(open);
+            assert_eq!(back.kind, kind);
+            assert_eq!(back.head_html, quote.head_html);
+            let url = attachments::data_url(&png).unwrap();
+            assert!(back.html.contains(&url) && !back.html.contains("cid:logo"));
+            assert_eq!(back.images.len(), 1);
+            assert_eq!(back.images[0].content_id, "logo");
+            // The next send embeds the image again.
+            let (html, files) = back.embed(back.html.clone());
+            assert!(html.contains("cid:logo"));
+            assert_eq!(files[0].data.as_slice(), png.as_slice());
+        }
+        // A new message without a quote.
+        let message = Outgoing {
+            from: None,
+            reply_address: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: String::new(),
+            text: String::new(),
+            html: mail(body, None, None),
+            inline: Vec::new(),
+            files: Vec::new(),
+            quote: None,
+        };
+        let content = of_outgoing(&message, &Marker::new(None));
+        assert_eq!((content.body.as_str(), content.signature, content.quote.is_none()), (body, None, true));
+    }
+
+    #[test]
     fn a_draft_keeps_its_recipients_and_subject() {
         let content = content(&opened("<p>x</p>", Some(&Marker::new(None))));
         let emails = |list: &[Recipient]| list.iter().map(|r| r.email.clone()).collect::<Vec<_>>();
@@ -418,6 +535,7 @@ mod tests {
         let to = ["ann@example.com".to_string()];
         let draft = Draft {
             from: None,
+            reply_address: None,
             marker: Some(&marker),
             to: &to,
             cc: &[],

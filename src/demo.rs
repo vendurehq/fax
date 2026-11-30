@@ -15,6 +15,24 @@ pub const ME: &str = "alex.morgan@example.com";
 /// The display name of the account `ME`.
 pub const NAME: &str = "Alex Morgan";
 
+/// The signature of the send-as address billing@example.com.
+pub const BILLING_SIGNATURE: &str = "<p><b>Fernhill Billing</b><br>Invoices and payments<br>billing@example.com</p>";
+
+/// The send-as addresses of demo mode, as `settings.sendAs.list` gives them: the
+/// account, a team address with a `Reply-To` and no signature, a billing address
+/// with its own signature, and an address that waits for its verification.
+pub fn aliases() -> Vec<crate::gmail::Alias> {
+    crate::gmail::parse_aliases(&serde_json::json!({"sendAs": [
+        {"sendAsEmail": ME, "displayName": "Alex Morgan", "isPrimary": true, "isDefault": true,
+         "signature": SIGNATURE, "verificationStatus": "accepted"},
+        {"sendAsEmail": "team@example.com", "displayName": "Fernhill Team",
+         "replyToAddress": "hello@example.com", "verificationStatus": "accepted"},
+        {"sendAsEmail": "billing@example.com", "displayName": "Fernhill Billing",
+         "signature": BILLING_SIGNATURE, "verificationStatus": "accepted"},
+        {"sendAsEmail": "new@example.com", "displayName": "New Address", "verificationStatus": "pending"},
+    ]}))
+}
+
 /// A signature as signature generators write it: nested tables, inline
 /// styles and a logo. The logo is a `data:` image, so a capture needs no
 /// network.
@@ -627,6 +645,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     );
     let new = Draft {
         from: None,
+        reply_address: None,
         marker: Some(&new_marker),
         to: &new_to,
         cc: &[],
@@ -651,6 +670,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     let reply_text = format!("Hi Maya,\n\nLegal agrees with *30 days*. I send the signed copy today.{quote_text}");
     let reply = Draft {
         from: None,
+        reply_address: None,
         marker: Some(&reply_marker),
         to: &reply_to,
         cc: &[],
@@ -668,6 +688,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     let web_to = ["Theo Brandt <theo.brandt@example.com>".to_string()];
     let web = Draft {
         from: None,
+        reply_address: None,
         marker: None,
         to: &web_to,
         cc: &[],
@@ -687,6 +708,7 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     // A draft of another app with script in it. It must run no script in the editor.
     let hostile = Draft {
         from: None,
+        reply_address: None,
         marker: None,
         to: &[],
         cc: &[],

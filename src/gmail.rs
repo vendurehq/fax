@@ -697,36 +697,64 @@ fn parse_filters(list: &Value) -> Vec<Filter> {
         .collect()
 }
 
-/// The HTML signature of the default send-as address, or of the primary one.
-fn parse_signature(send_as: &Value) -> Option<String> {
-    let entries = send_as["sendAs"].as_array()?;
-    let flagged = |flag: &str| entries.iter().find(|entry| entry[flag] == true);
-    let signature = flagged("isDefault").or_else(|| flagged("isPrimary"))?["signature"].as_str()?;
-    (!signature.trim().is_empty()).then(|| signature.to_string())
+/// A send-as address of the account (`settings.sendAs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alias {
+    pub email: String,
+    /// The display name. It can be empty.
+    pub name: String,
+    /// The `Reply-To` address of the alias.
+    pub reply_to: Option<String>,
+    /// The HTML signature. An empty signature is `None`.
+    pub signature: Option<String>,
+    /// Gmail web uses this address for a new message.
+    pub default: bool,
+    /// The address of the account.
+    pub primary: bool,
 }
 
-/// The display name of the primary send-as address, without the spaces at
-/// its ends. It is empty when the account has no name.
-fn parse_name(send_as: &Value) -> String {
+/// The send-as addresses that can send: not those that wait for a verification,
+/// and none with an address that is not valid. A line break in a name becomes a
+/// space.
+pub fn parse_aliases(send_as: &Value) -> Vec<Alias> {
+    let text = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().trim().to_string();
     send_as["sendAs"]
         .as_array()
-        .and_then(|entries| entries.iter().find(|entry| entry["isPrimary"] == true))
-        .and_then(|primary| primary["displayName"].as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["verificationStatus"] != "pending")
+        .filter_map(|entry| {
+            let email = text(entry, "sendAsEmail");
+            let reply_to = text(entry, "replyToAddress");
+            let signature = entry["signature"].as_str().unwrap_or_default();
+            crate::compose::valid_email(&email).then(|| Alias {
+                email,
+                name: text(entry, "displayName").replace(['\r', '\n'], " "),
+                reply_to: crate::compose::valid_email(&reply_to).then_some(reply_to),
+                signature: (!signature.trim().is_empty()).then(|| signature.to_string()),
+                default: entry["isDefault"] == true,
+                primary: entry["isPrimary"] == true,
+            })
+        })
+        .collect()
 }
 
-/// The parts of `users.settings.sendAs.list` that the app shows.
-pub struct SendAs {
-    pub signature: Option<String>,
-    /// The name of the account. See `parse_name`.
-    pub name: String,
+/// The address of a new message: the default send-as address, or else the
+/// primary one.
+pub fn default_alias(aliases: &[Alias]) -> Option<&Alias> {
+    aliases.iter().find(|a| a.default).or_else(|| primary_alias(aliases))
+}
+
+/// The address of the account, with its display name.
+pub fn primary_alias(aliases: &[Alias]) -> Option<&Alias> {
+    aliases.iter().find(|a| a.primary)
 }
 
 pub struct Draft<'a> {
     /// The `From` header. `None` lets Gmail use the default send-as address.
     pub from: Option<&'a str>,
+    /// The `Reply-To` header of the send-as address.
+    pub reply_address: Option<&'a str>,
     /// The `X-Fax-Draft` header of a saved draft. See `crate::drafts::Marker`.
     pub marker: Option<&'a str>,
     /// Each item is one address or `Name <address>`.
@@ -792,6 +820,9 @@ impl Draft<'_> {
         let address_list = |list: &[String]| one_line(&list.join(", "));
         if let Some(from) = self.from {
             out.push_str(&format!("From: {}\r\n", one_line(from)));
+        }
+        if let Some(reply_address) = self.reply_address {
+            out.push_str(&format!("Reply-To: {}\r\n", one_line(reply_address)));
         }
         let subject = one_line(self.subject);
         let subject = if subject.is_ascii() {
@@ -1412,12 +1443,10 @@ impl Gmail {
         Ok(())
     }
 
-    pub fn send_as(&self) -> Result<SendAs> {
+    /// The send-as addresses, with their signatures.
+    pub fn aliases(&self) -> Result<Vec<Alias>> {
         let send_as: Value = self.get(1, "/settings/sendAs", &[])?;
-        Ok(SendAs {
-            signature: parse_signature(&send_as),
-            name: parse_name(&send_as),
-        })
+        Ok(parse_aliases(&send_as))
     }
 
     /// The To, Cc and Bcc headers of sent mail. Without `after`, they are those of the
@@ -1760,6 +1789,7 @@ mod tests {
     fn draft<'a>(to: &'a [String], body: &'a str) -> Draft<'a> {
         Draft {
             from: None,
+            reply_address: None,
             marker: None,
             to,
             cc: &[],
@@ -1878,13 +1908,17 @@ mod tests {
         assert!(!headers.contains("\r\nBcc:"));
     }
 
+    fn signature(send_as: &Value) -> Option<String> {
+        default_alias(&parse_aliases(send_as)).and_then(|alias| alias.signature.clone())
+    }
+
     #[test]
     fn picks_the_default_signature() {
         let send_as = json!({"sendAs": [
             {"sendAsEmail": "a@example.com", "isPrimary": true, "signature": "<b>Primary</b>"},
             {"sendAsEmail": "b@example.com", "isDefault": true, "signature": "<i>Default</i>"},
         ]});
-        assert_eq!(parse_signature(&send_as).as_deref(), Some("<i>Default</i>"));
+        assert_eq!(signature(&send_as).as_deref(), Some("<i>Default</i>"));
     }
 
     #[test]
@@ -1893,7 +1927,7 @@ mod tests {
             {"sendAsEmail": "b@example.com", "signature": "<i>Alias</i>"},
             {"sendAsEmail": "a@example.com", "isPrimary": true, "signature": "<b>Primary</b>"},
         ]});
-        assert_eq!(parse_signature(&send_as).as_deref(), Some("<b>Primary</b>"));
+        assert_eq!(signature(&send_as).as_deref(), Some("<b>Primary</b>"));
     }
 
     #[test]
@@ -1901,30 +1935,69 @@ mod tests {
         let empty = json!({"sendAs": [
             {"sendAsEmail": "a@example.com", "isDefault": true, "isPrimary": true, "signature": ""},
         ]});
-        assert_eq!(parse_signature(&empty), None);
+        assert_eq!(signature(&empty), None);
         let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isDefault": true}]});
-        assert_eq!(parse_signature(&missing), None);
-        assert_eq!(parse_signature(&json!({})), None);
+        assert_eq!(signature(&missing), None);
+        assert_eq!(signature(&json!({})), None);
     }
 
     #[test]
-    fn takes_the_name_of_the_primary_address() {
+    fn reads_the_aliases_that_can_send() {
         let send_as = json!({"sendAs": [
-            {"sendAsEmail": "b@example.com", "isDefault": true, "displayName": "Alias"},
-            {"sendAsEmail": "a@example.com", "isPrimary": true, "displayName": " Alex Morgan "},
+            {"sendAsEmail": "me@example.com", "displayName": "Ann\nLee", "isPrimary": true,
+             "verificationStatus": "accepted"},
+            {"sendAsEmail": "team@example.com", "displayName": "Team", "isDefault": true,
+             "replyToAddress": "help@example.com", "signature": "<p>Team</p>"},
+            {"sendAsEmail": "new@example.com", "verificationStatus": "pending"},
+            {"sendAsEmail": "not an address"},
+            {"sendAsEmail": "odd@example.com", "replyToAddress": "x\r\nBcc: evil@example.com"},
         ]});
-        assert_eq!(parse_name(&send_as), "Alex Morgan");
+        let aliases = parse_aliases(&send_as);
+        let emails: Vec<_> = aliases.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, ["me@example.com", "team@example.com", "odd@example.com"]);
+        assert_eq!(aliases[0].name, "Ann Lee");
+        assert_eq!(aliases[1].reply_to.as_deref(), Some("help@example.com"));
+        assert_eq!(aliases[2].reply_to, None);
+        assert_eq!(default_alias(&aliases).unwrap().email, "team@example.com");
+        let primary = primary_alias(&aliases).unwrap();
+        assert_eq!((primary.name.as_str(), primary.email.as_str()), ("Ann Lee", "me@example.com"));
+        assert!(parse_aliases(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn writes_from_and_reply_to_on_one_line() {
+        let from = crate::compose::address(&crate::compose::Recipient {
+            name: "Ann \"A, B\" Lée\r\nBcc: evil@example.com".into(),
+            email: "team@example.com".into(),
+        });
+        let to = ["bob@example.com".to_string()];
+        let raw = Draft {
+            from: Some(&from),
+            reply_address: Some("help@example.com\r\nBcc: evil@example.com"),
+            ..draft(&to, "Hi")
+        }
+        .rfc822();
+        let (headers, _) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(
+                "From: \"Ann \\\"A, B\\\" Lée  Bcc: evil@example.com\" <team@example.com>\r\n\
+                 Reply-To: help@example.com  Bcc: evil@example.com\r\n"
+            ),
+            "{headers}"
+        );
+        assert!(!headers.contains("\r\nBcc:"));
+        let (_, parsed) = parse_address(headers.lines().next().unwrap().strip_prefix("From: ").unwrap());
+        assert_eq!(parsed, "team@example.com");
     }
 
     #[test]
     fn gives_no_name_when_the_primary_address_has_none() {
-        let blank = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true, "displayName": "  "}]});
-        assert_eq!(parse_name(&blank), "");
-        let missing = json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true}]});
-        assert_eq!(parse_name(&missing), "");
-        let alias_only = json!({"sendAs": [{"sendAsEmail": "b@example.com", "displayName": "Alias"}]});
-        assert_eq!(parse_name(&alias_only), "");
-        assert_eq!(parse_name(&json!({})), "");
+        let name = |send_as: Value| {
+            primary_alias(&parse_aliases(&send_as)).map(|a| a.name.clone()).unwrap_or_default()
+        };
+        assert_eq!(name(json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true, "displayName": "  "}]})), "");
+        assert_eq!(name(json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true}]})), "");
+        assert_eq!(name(json!({"sendAs": [{"sendAsEmail": "b@example.com", "displayName": "Alias"}]})), "");
     }
 
     /// A `threads.get` answer with `format=metadata`: no body, no parts.
