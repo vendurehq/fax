@@ -558,8 +558,13 @@ pub fn short_name(name: &str, max: usize) -> String {
 
 /// The Lucide icon for the type of an attachment.
 pub fn icon_name(attachment: &Attachment) -> &'static str {
-    let mime = attachment.mime_type.to_ascii_lowercase();
-    let extension = extension(&attachment.name);
+    icon_for(&attachment.mime_type, &attachment.name)
+}
+
+/// The Lucide icon for a file of this type and name.
+pub fn icon_for(mime_type: &str, name: &str) -> &'static str {
+    let mime = mime_type.to_ascii_lowercase();
+    let extension = extension(name);
     if mime.starts_with("image/") {
         "file-image"
     } else if mime.starts_with("video/") {

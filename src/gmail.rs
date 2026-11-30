@@ -12,10 +12,12 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::attachments;
+use crate::mime;
 use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+const UPLOAD_API: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 const PAGE_SIZE: &str = "50";
 const FETCH_THREADS: usize = 6;
 /// The first build of the address book reads this many sent messages.
@@ -54,6 +56,14 @@ const THREAD_TRASH: u32 = 20;
 const THREAD_UNTRASH: u32 = 10;
 const MESSAGE_MODIFY: u32 = 5;
 const SEND: u32 = 100;
+/// The largest message that `messages.send` takes: `maxSize` of its media
+/// upload in the Gmail discovery document, 35 MiB. Base64 makes a file
+/// about 37% larger, so 25 MiB of files fill most of it.
+pub const MAX_MESSAGE: usize = 36_700_160;
+/// An upload of a large message can take minutes on a slow line.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// The boundary of an upload. No line of a message starts with it.
+const UPLOAD: &str = "=_fax_upload_-";
 /// Background work stays under this many units per minute, the calls of the
 /// inbox and of an open thread included. That leaves 40% for them to burst.
 const BACKGROUND_UNITS: u32 = 3_600;
@@ -588,36 +598,54 @@ pub struct Draft<'a> {
     /// The message that this draft answers or forwards. It gives
     /// `In-Reply-To` and `References`.
     pub reply_to: Option<&'a Message>,
-}
-
-/// A boundary cannot occur in base64 text, because `_` and `-` are not in its alphabet.
-const BOUNDARY: &str = "=_fax_alternative_-";
-
-fn push_base64_part(out: &mut String, content_type: &str, text: &str) {
-    out.push_str(&format!(
-        "Content-Type: {content_type}; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
-    ));
-    for line in STANDARD.encode(text).as_bytes().chunks(76) {
-        out.push_str(std::str::from_utf8(line).unwrap());
-        out.push_str("\r\n");
-    }
+    /// The images that the HTML shows with `cid:`.
+    pub inline: &'a [mime::File],
+    pub files: &'a [mime::File],
 }
 
 impl Draft<'_> {
     /// The headers, then the text part and the HTML part, without an
-    /// encoding. Demo mode keeps it for the checks of the scenes.
+    /// encoding, and one line for each file and image. Demo mode keeps it
+    /// for the checks of the scenes.
     pub fn readable(&self) -> String {
-        let raw = self.rfc822();
-        let headers = raw.split("MIME-Version:").next().unwrap_or_default();
-        format!(
+        let mut headers = String::new();
+        self.write_headers(&mut headers);
+        let mut out = format!(
             "{headers}\r\n{}\r\n\r\n{}",
             self.body,
             self.html.unwrap_or_default()
-        )
+        );
+        for (kind, file) in self
+            .inline
+            .iter()
+            .map(|file| ("Inline", file))
+            .chain(self.files.iter().map(|file| ("Attachment", file)))
+        {
+            let id = file.content_id.as_deref().unwrap_or_default();
+            out.push_str(&format!(
+                "\r\n{kind}: {} <{id}> {} {} bytes",
+                file.name,
+                file.mime_type,
+                file.data.len()
+            ));
+        }
+        out
     }
 
-    /// RFC 5322 text for `messages.send`.
-    fn rfc822(&self) -> String {
+    /// RFC 5322 text for `messages.send`, and for drafts.
+    pub fn rfc822(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    /// Add the RFC 5322 text to `out`.
+    fn write(&self, out: &mut String) {
+        self.write_headers(out);
+        mime::write_body(out, self.body, self.html, self.inline, self.files);
+    }
+
+    fn write_headers(&self, out: &mut String) {
         let one_line = |text: &str| text.replace(['\r', '\n'], " ");
         let address_list = |list: &[String]| one_line(&list.join(", "));
         let subject = one_line(self.subject);
@@ -626,7 +654,7 @@ impl Draft<'_> {
         } else {
             format!("=?UTF-8?B?{}?=", STANDARD.encode(subject))
         };
-        let mut out = format!("To: {}\r\n", address_list(self.to));
+        out.push_str(&format!("To: {}\r\n", address_list(self.to)));
         if !self.cc.is_empty() {
             out.push_str(&format!("Cc: {}\r\n", address_list(self.cc)));
         }
@@ -643,21 +671,6 @@ impl Draft<'_> {
                 references.trim()
             ));
         }
-        out.push_str("MIME-Version: 1.0\r\n");
-        match self.html {
-            None => push_base64_part(&mut out, "text/plain", self.body),
-            Some(html) => {
-                out.push_str(&format!(
-                    "Content-Type: multipart/alternative; boundary=\"{BOUNDARY}\"\r\n\r\n"
-                ));
-                out.push_str(&format!("--{BOUNDARY}\r\n"));
-                push_base64_part(&mut out, "text/plain", self.body);
-                out.push_str(&format!("--{BOUNDARY}\r\n"));
-                push_base64_part(&mut out, "text/html", html);
-                out.push_str(&format!("--{BOUNDARY}--\r\n"));
-            }
-        }
-        out
     }
 }
 
@@ -1175,12 +1188,36 @@ impl Gmail {
         })
     }
 
+    /// Send the draft. A message with files or images goes as a multipart
+    /// upload: a JSON part with the thread id, and the message as bytes. So
+    /// the message is not in base64 a second time, as in the `raw` field.
     pub fn send(&self, draft: &Draft, thread_id: Option<&str>) -> Result<()> {
-        let mut body = json!({ "raw": URL_SAFE.encode(draft.rfc822()) });
-        if let Some(thread_id) = thread_id {
-            body["threadId"] = json!(thread_id);
-        }
-        let sent: Result<Value> = self.post(SEND, "/messages/send", body);
+        let metadata = match thread_id {
+            Some(thread_id) => json!({ "threadId": thread_id }),
+            None => json!({}),
+        };
+        let sent: Result<Value> = if draft.files.is_empty() && draft.inline.is_empty() {
+            let mut body = metadata;
+            body["raw"] = json!(URL_SAFE.encode(draft.rfc822()));
+            self.post(SEND, "/messages/send", body)
+        } else {
+            let mut body = format!(
+                "--{UPLOAD}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
+                 --{UPLOAD}\r\nContent-Type: message/rfc822\r\n\r\n"
+            );
+            let start = body.len();
+            draft.write(&mut body);
+            let size = body.len() - start;
+            if size > MAX_MESSAGE {
+                anyhow::bail!(
+                    "The message has {}. Gmail sends at most {} with its attachments",
+                    attachments::size(size as u64),
+                    attachments::size(MAX_MESSAGE as u64)
+                );
+            }
+            body.push_str(&format!("\r\n--{UPLOAD}--\r\n"));
+            self.upload(SEND, "/messages/send", body.into_bytes())
+        };
         sent.map(|_| ()).map_err(|error| match error.downcast::<net::Unsure>() {
             Ok(net::Unsure(cause)) => net::Unsure(format!(
                 "Gmail may have sent the message. Check the Sent folder before you send it again ({cause})"
@@ -1189,6 +1226,97 @@ impl Gmail {
             Err(error) => error,
         })
     }
+
+    /// A multipart upload (`uploadType=multipart`). It is one post, so it is
+    /// not repeated after a server error, as `post`.
+    fn upload<T: DeserializeOwned>(&self, units: u32, path: &str, body: Vec<u8>) -> Result<T> {
+        let tally = Tally::default();
+        let token = self.start(Call::now(units), &tally)?;
+        let reply = net::call(false, net::Wait::Short, &tally, || {
+            let request = net::agent()
+                .post(format!("{UPLOAD_API}{path}"))
+                .query("uploadType", "multipart")
+                .header("Authorization", format!("Bearer {token}"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/related; boundary=\"{UPLOAD}\""),
+                )
+                .config()
+                .timeout_global(Some(UPLOAD_TIMEOUT))
+                .build();
+            net::reply(request.send(&body[..]))
+        })?;
+        serde_json::from_str(&reply.body)
+            .map_err(|error| net::Unsure(format!("unreadable answer: {error}")).into())
+    }
+}
+
+/// Parse a message as Gmail does after a send, with the parts that it
+/// gives in `format=full`. The tests of the MIME builder use it.
+#[cfg(test)]
+pub fn parse_rfc822(raw: &str) -> Message {
+    fn read(raw: &str, id: String) -> Part {
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+        let head = head.replace("\r\n ", " ");
+        let headers: Vec<Header> = head
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| Header {
+                name: name.trim().into(),
+                value: value.trim().into(),
+            })
+            .collect();
+        let mut out = Part {
+            part_id: id.clone(),
+            headers,
+            ..Default::default()
+        };
+        let content_type = out.header("Content-Type").to_string();
+        out.mime_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if out.mime_type.starts_with("multipart/") {
+            let boundary = content_type
+                .split("boundary=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("a boundary");
+            let delimiter = format!("\r\n--{boundary}");
+            let body = format!("\r\n{body}");
+            for (index, chunk) in body.split(&delimiter).skip(1).enumerate() {
+                if chunk.starts_with("--") {
+                    break;
+                }
+                let chunk = chunk.strip_prefix("\r\n").expect("a line break");
+                let child = if id.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{id}.{index}")
+                };
+                out.parts.push(read(chunk, child));
+            }
+        } else {
+            let bytes = STANDARD
+                .decode(body.replace("\r\n", ""))
+                .expect("base64 content");
+            out.body = PartBody {
+                data: Some(URL_SAFE.encode(&bytes)),
+                attachment_id: None,
+                size: bytes.len() as u64,
+            };
+        }
+        out
+    }
+    parse_message(RawMessage {
+        id: "m".into(),
+        label_ids: Vec::new(),
+        snippet: String::new(),
+        internal_date: "0".into(),
+        payload: read(raw, String::new()),
+    })
 }
 
 #[cfg(test)]
@@ -1306,6 +1434,8 @@ mod tests {
             body,
             html: None,
             reply_to: None,
+            inline: &[],
+            files: &[],
         }
     }
 
@@ -1357,9 +1487,10 @@ mod tests {
         let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("To: Ann Lee <ann@example.com>, bob@example.com\r\n"));
         assert!(headers.ends_with(&format!(
-            "Content-Type: multipart/alternative; boundary=\"{BOUNDARY}\""
+            "Content-Type: multipart/alternative; boundary=\"{}\"",
+            mime::ALTERNATIVE
         )));
-        let parts: Vec<&str> = body.split(&format!("--{BOUNDARY}")).collect();
+        let parts: Vec<&str> = body.split(&format!("--{}", mime::ALTERNATIVE)).collect();
         assert_eq!(parts.len(), 4, "{body}");
         assert!(parts[3].starts_with("--"));
         let decode = |part: &str| {

@@ -1,3 +1,4 @@
+mod attach;
 mod attachments;
 mod compose;
 mod config;
@@ -8,6 +9,7 @@ mod gmail;
 mod jev;
 mod mail_html;
 mod markdown;
+mod mime;
 mod net;
 mod oauth;
 mod reply;

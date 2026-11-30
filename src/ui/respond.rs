@@ -5,8 +5,11 @@
 use gpui_kit::*;
 
 use super::Fax;
+use super::attach as attach_ui;
+use crate::attach::Attached;
 use crate::compose::Outgoing;
 use crate::gmail::{Draft, Message};
+use crate::mime;
 use crate::reply::{self, Quote, Respond};
 
 /// The message that the open composer answers.
@@ -36,8 +39,13 @@ pub fn parse_link(url: &str, token: &str) -> Option<(Respond, String)> {
     plain.then(|| (kind, id.to_string()))
 }
 
-/// The draft of `message`. `original` is the message that it answers or forwards.
-pub fn draft<'a>(message: &'a Outgoing, original: Option<&'a Message>) -> Draft<'a> {
+/// The draft of `message`. `original` is the message that it answers or
+/// forwards. `files` are the loaded files of `message`.
+pub fn draft<'a>(
+    message: &'a Outgoing,
+    original: Option<&'a Message>,
+    files: &'a [mime::File],
+) -> Draft<'a> {
     Draft {
         to: &message.to,
         cc: &message.cc,
@@ -46,6 +54,8 @@ pub fn draft<'a>(message: &'a Outgoing, original: Option<&'a Message>) -> Draft<
         body: &message.text,
         html: Some(&message.html),
         reply_to: original,
+        inline: &message.inline,
+        files,
     }
 }
 
@@ -55,22 +65,33 @@ impl Fax {
         vec![self.me.clone()]
     }
 
-    /// The quote of `message`, and the attachments that a forward does not
-    /// have. `None` while the bodies of the thread load.
+    /// The quote of `message` with the inline images that the mail view
+    /// has, and the attachments that a forward carries. `None` while the
+    /// bodies of the thread load.
     pub(super) fn quote_of(
         &self,
         thread_id: &str,
         message: &Message,
         kind: Respond,
-    ) -> Option<(Quote, Vec<String>)> {
+    ) -> Option<(Quote, Vec<Attached>)> {
         if self.partial(thread_id) {
             return None;
         }
-        let missing = match kind {
-            Respond::Forward => reply::forwarded_attachments(message),
+        let quote = Quote::new(message, kind).with_images(message, |id| {
+            self.files
+                .inline
+                .get(&(message.id.clone(), id.to_string()))
+                .cloned()
+        });
+        let files = match kind {
+            Respond::Forward => attach_ui::forwarded(
+                &message.id,
+                reply::forwarded_attachments(message, &quote),
+                self.fixture.is_some(),
+            ),
             _ => Vec::new(),
         };
-        Some((Quote::new(message, kind), missing))
+        Some((quote, files))
     }
 
     /// Open the composer for an answer to a message of the open thread:
@@ -98,6 +119,7 @@ impl Fax {
         let (to, cc) = reply::recipients(&message, &self.my_addresses(), kind);
         let subject = reply::subject(kind, &message.subject);
         let quote = self.quote_of(&thread_id, &message, kind);
+        let files = quote.as_ref().map(|(_, files)| files.clone()).unwrap_or_default();
         view.update(cx, |composer, cx| {
             composer.respond(to, cc, subject, quote, window, cx)
         });
@@ -108,6 +130,7 @@ impl Fax {
                 kind,
             });
         }
+        self.load_forwarded(&files, cx);
     }
 
     /// A link of the mail view. Links of the mail itself and links of an
@@ -144,6 +167,7 @@ impl Fax {
             return;
         };
         let quote = self.quote_of(id, message, answer.kind);
+        let files = quote.as_ref().map(|(_, files)| files.clone()).unwrap_or_default();
         let message = message.clone();
         let view = compose.view.clone();
         if let Some(answer) = self.compose.as_mut().and_then(|c| c.answer.as_mut()) {
@@ -151,18 +175,29 @@ impl Fax {
             answer.message = message;
         }
         view.update(cx, |composer, cx| composer.set_quote(quote, cx));
+        self.load_forwarded(&files, cx);
     }
 
     /// Demo mode keeps each message that it would send, for the checks of
     /// the scenes. It sends nothing.
-    pub(super) fn record(&mut self, draft: &Draft, thread_id: Option<&str>) {
-        if self.fixture.is_some() {
-            self.outbox.push(format!(
-                "threadId: {}\r\n{}",
-                thread_id.unwrap_or_default(),
-                draft.readable()
-            ));
+    pub(super) fn record(
+        &mut self,
+        message: &Outgoing,
+        original: Option<&Message>,
+        thread_id: Option<&str>,
+    ) {
+        if self.fixture.is_none() {
+            return;
         }
+        // Demo files are bytes in memory, so this reads no file.
+        let readable = match crate::attach::load(&message.files, &message.inline) {
+            Ok(files) => draft(message, original, &files).readable(),
+            Err(error) => format!("Not sent: {error}"),
+        };
+        self.outbox.push(format!(
+            "threadId: {}\r\n{readable}",
+            thread_id.unwrap_or_default()
+        ));
     }
 }
 
