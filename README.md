@@ -359,6 +359,18 @@ After `⌘↵`, Fax holds the message for 10 seconds before it sends it. A notic
 - **Why in Fax.** The Gmail API has no method to take back a sent message. So the hold is in Fax only, as in Gmail web, where it is in the browser.
 - **Quota.** The save costs 10 units, or 20 for a draft that exists (5 for a list and 15 for the update). The send costs 100. Undo costs nothing.
 
+## Send later
+
+Press `⌘⇧↵` or click **Send later** next to Send, in the composer or in the reply box. Choose "Tomorrow morning" (08:00), "This afternoon" (13:00, before 13:00 only), "Monday morning" (08:00), or type a date and time as `YYYY-MM-DD HH:MM`. The time is in the time zone of the Mac, and the picker shows the zone. A time in the past is not possible. A notice says "Scheduled for …", and `z` or **Undo** cancels the schedule.
+
+- **The message is a Gmail draft.** Fax saves the message as a draft and keeps the draft id, the time and the From address in `~/Library/Application Support/fax/scheduled.json`, with mode 0600 and no subject, recipient or text. Sign-out deletes the file.
+- **Fax sends it.** The Gmail API has no scheduled send. When the time comes and Fax is open, Fax reads the draft (`drafts.get`) and sends it (`drafts.send`). Gmail web and the phone show the message as a draft, not as scheduled.
+- **Changed elsewhere.** If you changed, sent or discarded the draft in another app after you scheduled it, Fax does not send it. A notice says "A scheduled message changed in a different client. It was not sent.", and `o` or **Open** opens the draft.
+- **Late.** At the start and after the Mac wakes from sleep, Fax sends a message that is late by 15 minutes or less, and the notice says the real time. For a message that is later, Fax asks: send now (`s`), change the time (`t`), or keep as a draft (`d`).
+- **Scheduled view.** The sidebar shows Scheduled with the count when a message is scheduled. A row shows the recipient, the subject and the time. `↵` opens the message in the composer and cancels the schedule, as in Gmail web. `t` changes the time, `s` sends now, and `⌫` cancels the schedule. The message then stays a draft.
+- **No double send.** Fax marks a message as sending before the request. If it does not know if Gmail sent it, it reads the draft before it tries again. A sent draft is gone from Gmail, so Fax does not send it two times.
+- **Quota.** The schedule costs the save of the draft: 10 units, or 20 for a draft that exists. The send costs 160: 60 for `drafts.get` and 100 for `drafts.send`. The Scheduled view reads each message once, for 60 units.
+
 ## Thread actions
 
 The header of an open thread has buttons for archive, spam, delete, the read mark, labels and the star. Their tooltips name the key. On a row, archive, delete and the read mark show when the pointer is on it. A click on them does not open the thread.
@@ -393,10 +405,13 @@ Select several conversations and use the keys of the thread actions on all of th
 | `e` | Archive |
 | `⇧E` | Move to inbox |
 | `#` | Delete. In Trash: move to inbox. In Drafts: discard |
-| `↵` | In Drafts: open the draft |
+| `↵` | In Drafts: open the draft. In Scheduled: open the message and cancel its schedule |
 | `!` | Report spam. In Spam: not spam |
 | `⇧U` / `⇧I` | Mark as unread or as read |
-| `s` | Star or unstar |
+| `s` | Star or unstar. In Scheduled, or in the question about a late message: send now |
+| `t` | In Scheduled, or in the question about a late message: change the time |
+| `⌫` | In Scheduled: cancel the schedule. The message stays a draft |
+| `d` | In the question about a late message: keep as a draft |
 | `l` | Labels |
 | `m` | More like this: add the open thread to a smart filter as an example, or make a new filter |
 | `n` | Not this: in the view of a smart filter, the open thread does not match |
@@ -407,14 +422,15 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⇧F` | Filters |
 | `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
-| `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send |
-| `o` | While a notice about a message that was not sent shows: open the message, or Drafts |
+| `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
+| `o` | While a notice about a message that was not sent shows: open the message, or Drafts. While the notice about a changed scheduled message shows: open the draft |
 | `r` | Reply to the newest message in the reply box |
 | `a` | Reply all to the newest message |
 | `f` | Forward the newest message |
 | `c` | New message |
 | `/` | Search |
 | `⌘↵` | Send the message or the reply |
+| `⌘⇧↵` | Send the message or the reply later: choose a time |
 | `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘⇧O` | Open or close the quoted original |
 | `⌘⇧A` | Attach files to the message or the reply |
@@ -456,6 +472,9 @@ In a new message:
 - The images in the quote of a draft do not come back when you open the draft.
 - An answer does not look at `Delivered-To`. A message that came to one of your addresses by Bcc or through a mailing list starts with the default address.
 - Fax does not add, edit or verify send-as addresses. Do that in the settings of Gmail web.
+- Fax sends a scheduled message only when it is open at that time. It does not keep the Mac awake, does not wake it, and has no background helper, login item or launch agent. A message that is late by more than 15 minutes waits for your answer.
+- Gmail web and the Gmail apps show a scheduled message as a draft. They do not show the time, and their Scheduled folder does not have it. If you send or change the draft there, Fax does not send it.
+- The schedule is on this Mac only. Fax on another Mac does not know it.
 
 ## Development
 
