@@ -485,6 +485,10 @@ pub fn open_dir() -> Result<PathBuf> {
     if cfg!(test) {
         bail!("A test build opens no files");
     }
+    // The app that opens the file would take the focus.
+    if crate::focus_guard::in_capture() {
+        bail!("A capture opens no files");
+    }
     let dir = std::env::temp_dir().join("fax-attachments");
     private_dir(&dir)?;
     Ok(dir)
@@ -516,7 +520,7 @@ fn private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Give the file to the default app of macOS, or show it in Finder. A test
-/// build does neither.
+/// build and a capture do neither.
 pub fn launch(path: &Path, reveal: bool) -> Result<()> {
     if cfg!(test) {
         bail!("A test build opens no files");
