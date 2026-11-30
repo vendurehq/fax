@@ -1,0 +1,36 @@
+# Tests, lints and a release build on each pull request and push.
+# The screenshot captures and the editor checks do not run here. See CONTRIBUTING.md.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Fetch crates
+        run: cargo fetch --locked
+      - name: Test
+        run: cargo test --locked --offline
+      - name: Clippy
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
+      - name: Release build
+        run: cargo build --locked --offline --release
