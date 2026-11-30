@@ -6,7 +6,8 @@
 #
 # Each image is <dir>/<scene>-<dark|light>.png. The default <dir> is
 # screenshots/ in the repository. The exit status is 1 when an image
-# is missing or when the app exits with an error.
+# is missing or when the app exits with an error. It stops at the first
+# scene that took the focus.
 
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,6 +35,8 @@ bin="$root/target/debug/fax-mail"
 [ "$scenes" = " all" ] && scenes=$("$bin" --scenes)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
 
 failed=0
 for scene in $scenes; do
@@ -42,7 +45,7 @@ for scene in $scenes; do
         rm -f "$file"
         flag=""
         [ "$mode" = light ] && flag=--light
-        "$bin" --demo "$scene" $flag --screenshot "$file" &
+        "$bin" --demo "$scene" $flag --screenshot "$file" 2>"$log" &
         pid=$!
         # The app exits by itself. Stop it if it hangs.
         waited=0
@@ -53,6 +56,11 @@ for scene in $scenes; do
         kill "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
         status=$?
+        cat "$log" >&2
+        if grep -q 'capture took the focus' "$log"; then
+            echo "stop: $scene ($mode) took the focus" >&2
+            exit 1
+        fi
         if [ ! -s "$file" ]; then
             echo "no image for $scene ($mode)" >&2
             failed=1
