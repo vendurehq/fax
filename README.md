@@ -1,6 +1,6 @@
 # Fax
 
-Fax is a native Gmail client for macOS, written in Rust with GPUI. It talks to the Gmail API directly from your Mac. Jev, an optional classification model, sorts the inbox into two sections:
+Fax is a native Gmail client for macOS, written in Rust with GPUI. It talks to the Gmail API directly from your Mac. The interface uses the tokens of the [Vendure design system](https://github.com/vendurehq/design), version 3, at commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b` (`src/theme.rs`). Jev, an optional classification model, sorts the inbox into two sections:
 
 - **Action required**: mail that waits for you.
 - **Everything else**: newsletters, receipts, notifications and other mail. Fax gives each thread a category label.
