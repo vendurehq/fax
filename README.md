@@ -128,6 +128,20 @@ For each inbox thread, Fax sends the newest message to Jev (`POST /v1/systemone`
 
 A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread that needs action gets no `Fax/*` label. Fax keeps each answer in `~/Library/Application Support/fax/triage.json` and asks Jev again only when a thread gets a new message. A start moves the file of older versions from `~/Library/Caches/fax/` to this place once. Sign-out deletes the file, because the answers belong to the account.
 
+## Smart filters
+
+A smart filter is a kind of mail that you describe in plain words, such as "Bookings, flights and check-in for my trips". Jev finds it in the 50 newest inbox threads, and the sidebar shows a view for each filter under "Smart filters".
+
+- **New filter.** Press `m` on an open thread ("More like this") and pick "New smart filter…", or click `+` in the sidebar. Give a name and a description. The thread becomes the first example.
+- **Examples.** `m` on a thread adds it to a filter as an example that matches. `n` in the view of a filter ("Not this") adds the open thread as an example that does not match, and takes it out of the view. A filter has at most 6 examples. Fax keeps only the ids of the examples on disk, not their text. It loads the text of each example from Gmail once in each session (`messages.get`, 60 units each, as background work): at most 8 filters × 6 examples, 2,880 units.
+- **Modes.** A new filter is in *Preview*: its view shows the matches, with the probability of Jev, and Fax changes nothing in Gmail. *On* does the actions of the filter. *Off* stops it. `⇧M` in the view of a filter opens its editor.
+- **Label.** A filter that is on can add one of your Gmail labels to its matches (`threads.modify`, 10 units). Gmail web and the phone see the label. If no label has the name of the filter, the editor shows a chip that makes a label with that name (`labels.create`, 5 units) and chooses it. When you turn a filter on, Fax labels its current matches once. "Not this" on a thread that the filter labelled removes the label, with Undo.
+- **Only while Fax runs.** A smart filter is not a Gmail filter. It runs only while Fax is open, and only on the 50 newest inbox threads. Mail that arrives while Fax is closed gets its label at the next start, if it is still among the 50 newest threads.
+- **Cost.** The questions of all filters go into the triage request of each mail. So a mail costs one Jev request for the triage and all filters. A change of the description or of the examples makes the answers of the filter out of date, and Jev reads the first page again.
+- **Mail is data.** The text of a mail and of the examples goes to Jev only in the `state` of the request. The questions contain only your name and description of the filter. A match needs a probability of 0.7 or more. No filter can trash, delete or mark mail as spam.
+- **Jev key.** Smart filters need the Jev key. Without it, the section says so, and the filters send no request to Jev or to Gmail.
+- **Storage.** The filters are in `~/Library/Application Support/fax/smart_filters.json`, and the answers of Jev are in `triage.json`. Sign-out deletes both.
+
 ## Gmail labels
 
 The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
@@ -281,6 +295,9 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⇧U` / `⇧I` | Mark as unread or as read |
 | `s` | Star or unstar |
 | `l` | Labels |
+| `m` | More like this: add the open thread to a smart filter as an example, or make a new filter |
+| `n` | Not this: in the view of a smart filter, the open thread does not match |
+| `⇧M` | Edit the smart filter of the open view |
 | `⇧L` | New label |
 | `⇧R` / `⇧D` | Rename or delete the label of the open view |
 | `⇧F` | Filters |
@@ -298,7 +315,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘R` | Sync |
 | `⌘,` | Add or remove the Jev key |
-| `Esc` | Close a dialog, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `Esc` | Close a dialog, the smart filter editor, the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 

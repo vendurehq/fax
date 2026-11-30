@@ -592,6 +592,22 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
     }
 }
 
+/// Two smart filters for the scenes. "Trips" is on and adds the label Travel. It has
+/// the flight as an example. "Money" is a preview.
+pub fn smart_filters() -> Vec<crate::smart::SmartFilter> {
+    use crate::smart::{Example, Mode, SmartFilter};
+    let mut trips = SmartFilter::new(1, "Trips", "Bookings, flights and check-in for my trips.");
+    trips.add_example(Example {
+        thread_id: "flight".into(),
+        message_id: "flight-0".into(),
+        matches: true,
+    });
+    trips.mode = Mode::On;
+    trips.actions.label = Some("L-travel".into());
+    let money = SmartFilter::new(2, "Money", "Invoices, receipts and plan renewals that cost me money.");
+    vec![trips, money]
+}
+
 /// The Gmail filters of the fixture account.
 pub fn filters() -> Vec<Filter> {
     let filter = |id: &str, criteria: Criteria, add: &[&str], remove: &[&str]| Filter {

@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::jev::Triage;
+use crate::smart::Answer;
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
     /// Newest message of the thread at triage time. A newer message voids the entry.
     message_id: String,
     triage: Triage,
+    /// The answers of the smart filters, by filter id.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    smart: HashMap<u32, Answer>,
 }
 
 /// The triage results. Without a path, as in demo mode and in tests, nothing goes to disk.
@@ -81,14 +85,46 @@ impl TriageStore {
             .map(|entry| entry.triage)
     }
 
+    /// A new message drops the answers of the smart filters.
     pub fn insert(&mut self, thread_id: &str, message_id: &str, triage: Triage) {
+        let smart = self
+            .entries
+            .remove(thread_id)
+            .filter(|entry| entry.message_id == message_id)
+            .map(|entry| entry.smart)
+            .unwrap_or_default();
         self.entries.insert(
             thread_id.to_string(),
             Entry {
                 message_id: message_id.to_string(),
                 triage,
+                smart,
             },
         );
+    }
+
+    /// The answers of the smart filters for the newest message `message_id`.
+    pub fn answers(&self, thread_id: &str, message_id: &str) -> Option<&HashMap<u32, Answer>> {
+        self.entries
+            .get(thread_id)
+            .filter(|entry| entry.message_id == message_id)
+            .map(|entry| &entry.smart)
+    }
+
+    /// Keep the answer of a smart filter. A thread needs its triage entry first.
+    pub fn set_answer(&mut self, thread_id: &str, message_id: &str, filter: u32, answer: Answer) {
+        if let Some(entry) = self.entries.get_mut(thread_id)
+            && entry.message_id == message_id
+        {
+            entry.smart.insert(filter, answer);
+        }
+    }
+
+    /// Forget the answers of a deleted filter.
+    pub fn forget(&mut self, filter: u32) {
+        for entry in self.entries.values_mut() {
+            entry.smart.remove(&filter);
+        }
     }
 
     /// Drop threads that left the inbox.
@@ -204,6 +240,39 @@ mod tests {
         let loaded = TriageStore::load_from(file, &dir.join("none.json"));
         assert_eq!(loaded.get("t1", "m1"), Some(TRIAGE));
         assert_eq!(loaded.get("t2", "m2"), None);
+    }
+
+    #[test]
+    fn keeps_the_answers_of_smart_filters_until_a_new_message() {
+        let dir = directory("smart");
+        let file = dir.join("triage.json");
+        let mut store = TriageStore::load_from(file.clone(), &dir.join("none.json"));
+        let answer = Answer {
+            revision: 2,
+            probability: 0.8,
+            acted: true,
+        };
+        // Without a triage entry, there is no place for the answer.
+        store.set_answer("t1", "m1", 7, answer);
+        assert!(store.answers("t1", "m1").is_none());
+        store.insert("t1", "m1", TRIAGE);
+        store.set_answer("t1", "m1", 7, answer);
+        store.set_answer("t1", "m0", 8, answer);
+        store.save();
+        let mut loaded = TriageStore::load_from(file.clone(), &dir.join("none.json"));
+        assert_eq!(loaded.answers("t1", "m1"), Some(&HashMap::from([(7, answer)])));
+        // The same message keeps the answers. A new one drops them.
+        loaded.insert("t1", "m1", TRIAGE);
+        assert_eq!(loaded.answers("t1", "m1").unwrap().len(), 1);
+        loaded.forget(7);
+        assert!(loaded.answers("t1", "m1").unwrap().is_empty());
+        loaded.set_answer("t1", "m1", 7, answer);
+        loaded.insert("t1", "m2", TRIAGE);
+        assert!(loaded.answers("t1", "m2").unwrap().is_empty());
+        // A file of an older version, without answers, loads.
+        std::fs::write(&file, r#"{"t1": {"message_id": "m1", "triage": {"action": 0.8, "category": "update"}}}"#).unwrap();
+        let old = TriageStore::load_from(file, &dir.join("none.json"));
+        assert_eq!(old.get("t1", "m1"), Some(TRIAGE));
     }
 
     #[test]
