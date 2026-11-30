@@ -44,29 +44,52 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 
 ## Gmail labels
 
-The sidebar shows Starred, Sent, Trash and Spam below the inbox group. It lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
+The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
+
+## Search
+
+Press `/` or click the magnifier in the header of the list to open the search field. Enter sends the query to Gmail unchanged, so each Gmail search operator works: `from:`, `to:`, `subject:`, `has:attachment`, `in:`, `label:`, `is:unread`, `older_than:`, `"exact phrase"`, `OR` and the others. The results are a view of their own with the title `Search: <query>`. The field stays open after Enter, so that you can change the query. `Esc` leaves the field, and a second `Esc` goes back to the view before the search. The arrow button in the header does the same.
+
+- **Spam and trash.** As in Gmail web, a search leaves out spam and trash. A query with `in:spam`, `in:trash`, `label:spam`, `label:trash` or `in:anywhere` includes them.
+- **Errors.** When Gmail refuses a query, the status line shows the error of Gmail, the field stays open and the list says "Gmail did not accept this search".
+- **Jev.** A search does not start Jev.
+- **Actions.** Each thread action works in the results. A thread that you archive stays in the results, unless the query has `in:inbox`. A thread that you delete or mark as spam leaves them, unless the query includes the trash or the spam. Other changes, for example a read mark in a search for `is:unread`, show at once, and the thread stays until the next sync.
+
+## Older threads
+
+A view loads 50 threads first. When you scroll to 30 rows before the end of the list, or move there with `j` or `↓`, Fax loads the next page of 50 with the `nextPageToken` of Gmail. Loading rows show at the end of the list while it loads. Paging goes on until Gmail sends no token, in the inbox, in each label, in All Mail and in the results of a search. The views of Jev (Action required, Everything else, the categories) show the first page only and do not page.
+
+- **Memory.** The list of thread ids grows with each page, about 100 bytes for each thread. The data of at most 300 threads stays in memory: the first page, the open thread and the threads nearest to the top row in view. The other rows lose their data and show as loading rows. When such a row comes within 30 rows of the top row in view, Fax loads it again (40 units for each thread). The list lays out only the rows in view, so a list of 100,000 threads stays fast.
+- **Sync.** `⌘R` and each view change list as many threads as the view has, at least 50 and at most 500, in one request. 500 is the maximum of `maxResults`. The sync then fetches the threads that are new or that changed, in the first page, near your place and among the threads that have data. Rows that are far from your place load when you come near them. So a sync costs 10 units for the list, and 40 for each thread that it fetches, at most about 400 threads.
+- **Longer lists.** When the view has more than 500 threads, the threads after the 500 keep their places from the last list. The last thread of the new list that the old list has too marks where the old list goes on. A thread above that place that the new list does not have left the view. So the list has no gap and no thread twice, and the open thread and your place stay. The token for the next page stays the token after the last page. The sync does not see changes after the first 500 threads, until you open the view again.
+- **View change.** Fax keeps the page token of the open view only. A view that you open again shows the first 500 threads of its last list at once, and its sync gives a new token.
+- **Inbox sections.** Jev sorts the first page of the inbox, the 50 newest threads, as before. The threads of later pages go to the section "Older", in the order of Gmail. So a scroll through old mail starts no Jev request.
+- **Actions.** Actions and Undo work on each row that has data, also far down the list. Undo puts a thread back in its place in the list. A page or a reload of rows does not change that place.
 
 ## Sync and Gmail quota
 
 Gmail allows 6,000 quota units per minute for one user. A thread with bodies costs 120 units, a thread with headers only costs 40, and a thread list costs 10.
 
 - **Sync.** A sync lists the 50 threads with their history ids. It loads the headers only of the threads that are new or that changed, so a sync that finds no change costs about 11 units. The first start costs about 2,010.
-- **Views.** Fax keeps the threads that it loaded for the session, up to 500. A view that you opened before shows its last list at once, and its sync then fetches only the new and changed threads. A view change starts its sync at once, also while another sync runs. The rows show in the order of Gmail, in pieces of 12 from the top down. A row whose thread loads shows grey bars.
+- **Views.** Fax keeps the threads of the views that you left, up to 500. The open view keeps the data of at most 300 threads. A view that you opened before shows its last list at once, and its sync then fetches only the new and changed threads. A view change starts its sync at once, also while another sync runs. The rows show in the order of Gmail, in pieces of 12 from the top down. A row whose thread loads shows grey bars.
 - **Open thread.** The header shows at once from the list data. The bodies load when you open the thread (120 units) and stay in memory until the thread changes or leaves the list.
 - **Jev.** For a thread that Jev must triage, Fax loads the newest message only (60 units).
 - **Pace.** Loads that nobody waits for (Jev and contacts) stay under 3,600 units per minute. They wait when the last minute is above that, the calls of the inbox included. They also wait while a view loads. A view waits for the quota when a piece would take the last minute above 5,700 units, and the status line says how long.
+- **Search and pages.** A search, All Mail and each next page cost 10 units for the list and 40 for each thread that Fax does not have yet: at most 2,010 for 50 threads. A page waits for the quota as each view load does. A row that loads again costs 40 units.
 - **Label changes.** After Jev or an action changes the labels of a thread, the next sync loads that thread again.
 - **Actions.** A label change (`threads.modify`) costs 10 units, a star (`messages.modify`) 5, `threads.trash` 20 and `threads.untrash` 10. Undo sends the inverse request at the same cost. A message can arrive before the change, and Fax cannot tell that from the answer of Gmail.
 - **Errors.** Fax tries a request again, after 1, 2 and 4 seconds, when Gmail answers 429, 403 with a rate-limit reason, 500, 502 or 503. When Gmail sends `Retry-After`, a request that you wait for fails at once if the wait is longer than 10 seconds (`Gmail asks to wait 120 s`). When Gmail limits the requests of a view, the list keeps its rows, the status line says `Gmail limits the requests. Next try in 5 s`, and the sync goes on after the wait. Background work waits for up to 5 minutes. Other errors show as `HTTP 403 rateLimitExceeded: Rate Limit Exceeded`.
 - **Log.** Fax writes one line to stderr at the end of each sync and each thread load, and one line for each rate limit. The lines have counts, label ids and times only:
 
   ```
-  fax: sync view=INBOX listed=50 fetched=3 requests=4 retries=0 retry_wait=0.0s budget_wait=0.0s total=0.71s outcome=done
+  fax: sync view=INBOX page=first listed=50 fetched=3 requests=4 retries=0 retry_wait=0.0s budget_wait=0.0s total=0.71s outcome=done
   fax: thread load requests=1 retries=0 retry_wait=0.0s budget_wait=0.0s total=0.38s outcome=done
   fax: gmail limit: HTTP 429 rateLimitExceeded retry_after=none mode=Shown
   ```
 
-  `outcome` is `done`, `failed`, `replaced` (a newer sync began) or `signed out`. Start Fax from a terminal to see them.
+  `view` is a label id, `ALL` for All Mail or `SEARCH` for a search. The line never has the query. `page` is `first` for a sync, `next` for the next page and `fill` for rows that load again near your place. `outcome` is `done`, `failed`, `replaced` (a newer sync began) or `signed out`. Start Fax from a terminal to see them.
+- **Attachments.** The list rows show a paperclip from the data that the list already loads: the `Content-Type` header of each message (`multipart/mixed`), which the headers fetch asks for at no extra cost. A bodies fetch knows the parts, so the paperclip then shows only for a real attachment. Open and Save load the bytes with one `messages.attachments.get` (20 units). A part whose bytes came with the message costs nothing.
+- **Inline images.** An open HTML mail that shows `cid:` images loads each image once with `messages.attachments.get` (20 units), one after the other, after its bodies. A thread with n such images costs 120 + 20 × n units. A thread with bodies that are there already loads no bodies again.
 - **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
 
 ## Mail rendering
@@ -77,6 +100,18 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - A Content-Security-Policy blocks all network loads. Remote images stay blocked until you click the image button in the thread header. That choice applies to the open thread only.
 - A click on a link opens the default browser.
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
+- A `cid:` image shows when it is a PNG, JPEG, GIF or WebP file of at most 5 MB, and the images of one thread together are at most 20 MB. Fax checks the type from the bytes, and puts the image into the page as a `data:` URL before the page loads. An SVG part never goes into the page, because SVG can hold script and links. Fax lists it as an attachment.
+
+## Attachments
+
+The attachments of a message show as rows below its body: an icon for the type, the name and the size. An image that the mail shows with `cid:` has no row. The paperclip button in the thread header and the key `v` open the file list of the thread.
+
+- **Open** (a click on the row, or `↵` in the file list) writes the file to a private folder in the temporary folder of macOS and opens it with the default app. Only pictures, movies, sounds, PDF, text and Office documents without macros, mail and calendar files open. These are the groups that Safari opens after a download with "Open safe files", without archives, HTML and SVG. Fax does not open other files, such as apps, scripts, installers, disk images, `.command`, `.terminal`, shortcuts and archives. Save them and open them in Finder.
+- **Save** (the download button of the row, or `⌘↵` in the file list) writes the file to `~/Downloads`. A file with the same name stays: the new one gets a number, as in `report (1).pdf`. A notice shows the name and "Show in Finder" (`⌥⌘R`), and the status line shows the path.
+- **Names.** A file name from a mail is not a path. Fax removes directory parts, control and text direction characters, colons and leading dots, and limits the name to 200 bytes.
+- **Quarantine.** Fax marks each file that it writes as downloaded from the internet (`com.apple.quarantine`), as Safari does. So Gatekeeper checks an app or an installer when you open it from Finder.
+- **Safety.** A row is a link with a random token that each page gets anew. A link in the mail cannot know it, so it cannot open or save a file. The rows are outside the part of the page that holds the mail, so the styles of the mail cannot change or cover them.
+- The status line shows `Saving report.pdf…` while the bytes load, and the error if a load fails. The bytes go to the file at once and leave memory.
 
 ## Editor
 
@@ -98,6 +133,16 @@ Press `c` or click the pen icon to write a new message.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
 
 The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
+
+## Reply all and forward
+
+Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients. Each link has a random token of the page, as the attachment rows have. A link, a form or a refresh in the mail does not know it, so it cannot open a composer.
+
+- **Reply all** puts the sender, or the Reply-To address, and the other To addresses in To, and the Cc addresses in Cc. Your address and duplicates are removed. An answer to your own message goes to its To and Cc.
+- **Forward** has empty recipients and the subject `Fwd: …`. The original follows the header block "Forwarded message" with From, Date, Subject, To and Cc.
+- **Thread.** Each answer and each forward stays in the thread. It has the thread id, `In-Reply-To` and `References` of the message that it answers.
+- **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL.
+- **Partial thread.** While the bodies of the thread load, the composer says "Loading the original…" and does not send.
 
 ## Thread actions
 
@@ -122,13 +167,19 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `⇧U` / `⇧I` | Mark as unread or as read |
 | `s` | Star or unstar |
 | `l` | Labels |
+| `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
+| `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows |
-| `r` | Reply |
+| `r` | Reply to the newest message in the reply box |
+| `a` | Reply all to the newest message |
+| `f` | Forward the newest message |
 | `c` | New message |
+| `/` | Search |
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧S` | Remove the signature from the message or the reply |
+| `⌘⇧O` | Open or close the quoted original |
 | `⌘R` | Sync |
-| `Esc` | Leave the text field |
+| `Esc` | Close the label picker or the file list, then leave the search field or the text field. In the results of a search: go back to the view before |
 
 In a new message:
 
@@ -142,13 +193,14 @@ In a new message:
 
 ## Limits
 
-- Fax loads the 50 newest threads of the inbox or of a label. Their bodies load when you open them.
+- A sync lists the first 500 threads of a view. Changes to threads after them show when you open the view again.
+- The open view keeps the data of at most 300 threads. Far rows load again when you scroll to them.
+- Jev sorts the 50 newest threads of the inbox only.
+- Fax keeps no list of recent searches.
 - Fax does not create or delete labels.
-- Fax does not show inline images that are attachments of the mail (`cid:` images).
-- Fax does not show or send attachments.
-- Fax does not search.
+- Fax does not send attachments. It does not show a preview of an attachment in the app.
 - Fax does not save drafts. A closed message is gone.
-- The reply box has no reply all and no forward. A reply does not quote the original mail.
+- A forward does not include the attachments of the original mail. The composer names them.
 
 ## Development
 

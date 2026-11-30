@@ -17,11 +17,14 @@
   // The document got a signature, or the user removed it. A signature
   // that arrives after that does not go in.
   let settled = false;
+  // The document got a quote, or the user removed it. As `settled`.
+  let quoteSettled = false;
   let lastEmpty = null;
   let lastHeight = 0;
 
   const signature = () => doc.querySelector('[data-fax-signature]');
-  const bodyNodes = () => [...doc.childNodes].filter((n) => n !== signature());
+  const quote = () => doc.querySelector('[data-fax-quote]');
+  const bodyNodes = () => [...doc.childNodes].filter((n) => n !== signature() && n !== quote());
   const esc = (s) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -49,7 +52,7 @@
         const bad =
           name.startsWith('on') ||
           ['srcdoc', 'formaction', 'contenteditable', 'id', 'class', 'srcset', 'ping',
-            'data-fax-signature', 'http-equiv'].includes(name) ||
+            'data-fax-signature', 'http-equiv'].includes(name) || name.startsWith('data-fax-') ||
           ((name === 'href' || name === 'xlink:href') && !SAFE_HREF.test(value)) ||
           (name === 'src' && !SAFE_SRC.test(value)) ||
           (name === 'background' && !SAFE_SRC.test(value)) ||
@@ -120,7 +123,8 @@
         }
         case 'BR': out += '<br>'; break;
         case 'IMG': {
-          const src = n.getAttribute('src') || '';
+          // A remote image of a quote keeps its URL in `data-fax-src`.
+          const src = n.getAttribute('src') || n.getAttribute('data-fax-src') || '';
           if (SAFE_SRC.test(src)) {
             out += `<img src="${esc(src)}" alt="${esc(n.getAttribute('alt') || '')}"` +
               (mail ? ' style="max-width:100%">' : '>');
@@ -280,12 +284,23 @@
     if (sig && !blank(sig)) {
       state = sig.innerHTML === original ? 'original' : { edited: sig.innerHTML };
     }
+    // The content of the quote as the user left it. The app adds the
+    // attribution line and the Gmail markup.
+    const content = quote() && quote().querySelector('[data-fax-quote-content]');
+    let quoted = null;
+    if (content && !blank(content)) {
+      quoted = {
+        html: blocks(content.childNodes, true, false),
+        text: textBlocks(parse(blocks(content.childNodes, false, false)).childNodes).join('\n\n'),
+      };
+    }
     return {
       t: 'output',
       html,
       text: textBlocks(parsed.childNodes).join('\n\n'),
       empty: !html,
       signature: state,
+      quote: quoted,
     };
   }
 
@@ -317,7 +332,7 @@
   // caret has a place for the text.
   function ensureParagraph() {
     const first = doc.firstChild;
-    if (!first || first === signature()) {
+    if (!first || first === signature() || first === quote()) {
       const p = document.createElement('p');
       p.appendChild(document.createElement('br'));
       doc.insertBefore(p, first);
@@ -338,8 +353,71 @@
     sig.setAttribute('data-fax-signature', '');
     const parsed = clean(parse(html));
     while (parsed.firstChild) sig.appendChild(parsed.firstChild);
-    doc.appendChild(sig);
+    // As in Gmail, the signature is above the quote.
+    doc.insertBefore(sig, quote());
     original = sig.innerHTML;
+  }
+
+  // ---- quote ----
+
+  // The original below the text: a bar with the "…" control, the
+  // attribution line and the content. Only the content is editable. A
+  // reply starts closed, a forward open. The content is hostile mail: it
+  // goes through the clean step of a paste, and a remote image keeps its
+  // URL in `data-fax-src`, so that the editor does not load it.
+  function addQuote(head, html, forward) {
+    const make = (tag, attr, textContent) => {
+      const el = document.createElement(tag);
+      el.setAttribute(attr, '');
+      if (textContent !== undefined) {
+        el.setAttribute('contenteditable', 'false');
+        el.textContent = textContent;
+      }
+      return el;
+    };
+    const box = make('div', 'data-fax-quote');
+    if (forward) box.setAttribute('data-open', '');
+    else box.setAttribute('data-reply', '');
+    const bar = make('div', 'data-fax-quote-bar', '');
+    const toggle = make('span', 'data-fax-quote-toggle', '\u2022\u2022\u2022');
+    toggle.title = 'Show the quoted text (\u2318\u21e7O)';
+    bar.append(toggle, make('span', 'data-fax-quote-remove', 'Remove quote'));
+    const content = make('div', 'data-fax-quote-content');
+    // Parsed documents are inert: nothing in them loads.
+    const parsed = parse(blocks(clean(parse(html)).childNodes, false, false));
+    for (const img of parsed.querySelectorAll('img[src^="https:" i]')) {
+      img.setAttribute('data-fax-src', img.getAttribute('src'));
+      img.removeAttribute('src');
+    }
+    content.append(...parsed.childNodes);
+    box.append(bar, make('div', 'data-fax-quote-head', head), content);
+    doc.appendChild(box);
+  }
+
+  function toggleQuote() {
+    const q = quote();
+    if (q) q.toggleAttribute('data-open');
+    changed();
+  }
+
+  function removeQuote() {
+    quoteSettled = true;
+    const q = quote();
+    if (q) q.remove();
+    ensureParagraph();
+    changed();
+  }
+
+  // A click on a control of the quote. The caret stays where it is.
+  function onMouseDown(e) {
+    const target = e.target.nodeType === 1 ? e.target : e.target.parentElement;
+    if (target.closest('[data-fax-quote-toggle]')) {
+      e.preventDefault();
+      toggleQuote();
+    } else if (target.closest('[data-fax-quote-remove]')) {
+      e.preventDefault();
+      removeQuote();
+    }
   }
 
   // ---- Markdown input rules ----
@@ -588,6 +666,7 @@
     ensureParagraph();
     doc.addEventListener('keydown', onKey);
     doc.addEventListener('input', onInput);
+    doc.addEventListener('mousedown', onMouseDown);
     doc.addEventListener('paste', (e) => onTransfer(e.clipboardData, e));
     doc.addEventListener('drop', (e) => onTransfer(e.dataTransfer, e));
     doc.addEventListener('focus', () => post({ t: 'focus', on: true }));
@@ -614,6 +693,16 @@
       addSignature(html);
       changed();
     },
+    // The quote of a reply or a forward. It goes at the end, but not after
+    // the user removed it.
+    setQuote(head, html, forward) {
+      if (quoteSettled) return;
+      quoteSettled = true;
+      addQuote(head, html, forward);
+      changed();
+    },
+    toggleQuote,
+    removeQuote,
     removeSignature() {
       settled = true;
       const sig = signature();
@@ -625,6 +714,7 @@
     reset(html) {
       doc.replaceChildren();
       settled = false;
+      quoteSettled = false;
       original = null;
       saved = null;
       if (html !== null) this.setSignature(html);
@@ -644,8 +734,8 @@
     setBody(html) {
       bodyNodes().forEach((n) => n.remove());
       const parsed = parse(blocks(clean(parse(html)).childNodes, false, false));
-      const sig = signature();
-      [...parsed.childNodes].forEach((n) => doc.insertBefore(n, sig));
+      const anchor = signature() || quote();
+      [...parsed.childNodes].forEach((n) => doc.insertBefore(n, anchor));
       ensureParagraph();
       changed();
     },

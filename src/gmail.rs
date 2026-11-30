@@ -11,11 +11,16 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::attachments;
 use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
-const PAGE_SIZE: &str = "50";
+/// Threads in a page of `threads.list`. Gmail allows up to 500 in one request, at the
+/// same cost of 10 units.
+pub const PAGE_SIZE: usize = 50;
+/// The most threads that one `threads.list` request gives: the maximum of `maxResults`.
+pub const MAX_RESULTS: usize = 500;
 const FETCH_THREADS: usize = 6;
 /// The first build of the address book reads this many sent messages.
 const SENT_MESSAGES: usize = 200;
@@ -28,9 +33,10 @@ const REFRESH_PAGES: usize = 20;
 /// with `format=metadata` costs 20, so this is 3,000 units per minute.
 const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
 /// The headers that the list and the thread header show.
-const LIST_HEADERS: [&str; 6] = [
+const LIST_HEADERS: [&str; 7] = [
     "From",
     "To",
+    "Cc",
     "Subject",
     "Message-ID",
     "References",
@@ -45,6 +51,7 @@ const THREAD_FULL: u32 = 120;
 const MESSAGES_LIST: u32 = 5;
 const MESSAGE_METADATA: u32 = 20;
 const MESSAGE_FULL: u32 = 60;
+const ATTACHMENT_GET: u32 = 20;
 const LABELS_CREATE: u32 = 5;
 const THREAD_MODIFY: u32 = 10;
 const THREAD_TRASH: u32 = 20;
@@ -68,6 +75,8 @@ pub struct Message {
     pub from_name: String,
     pub from_email: String,
     pub to: String,
+    /// The raw `Cc` header, as `to`.
+    pub cc: String,
     pub subject: String,
     /// Milliseconds since the Unix epoch.
     pub date: i64,
@@ -81,6 +90,38 @@ pub struct Message {
     pub rfc_id: String,
     pub references: String,
     pub reply_to: String,
+    /// Each MIME part that is not the text or the HTML body, in the order of
+    /// the payload, with the inline `cid:` parts. Empty after a metadata fetch.
+    pub attachments: Vec<Attachment>,
+    /// The message has an attachment that `attachments::listed` shows. After a
+    /// metadata fetch, the top-level Content-Type `multipart/mixed` tells it.
+    pub has_attachment: bool,
+}
+
+/// One part of a message that is not its text: a file or an inline image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub part_id: String,
+    /// The decoded file name. It is not a path: `attachments::safe_name` makes
+    /// a name for a file.
+    pub name: String,
+    pub mime_type: String,
+    /// Bytes of the decoded data.
+    pub size: u64,
+    /// The Content-ID, without `<` and `>`.
+    pub content_id: Option<String>,
+    /// Content-Disposition is `inline`, or the part has a Content-ID and no
+    /// disposition.
+    pub inline: bool,
+    pub body: AttachmentBody,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttachmentBody {
+    /// The id for `messages.attachments.get`.
+    Id(String),
+    /// Gmail sent the decoded bytes in the message.
+    Data(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +148,11 @@ impl Thread {
     /// Gmail shows a thread as starred when one of its messages has the star.
     pub fn starred(&self) -> bool {
         self.has_label(STARRED)
+    }
+
+    /// The list row shows a paperclip.
+    pub fn has_attachment(&self) -> bool {
+        self.messages.iter().any(|m| m.has_attachment)
     }
 
     /// Make the change of `op` in the local data, as Gmail makes it.
@@ -223,6 +269,10 @@ struct RawMessage {
 #[serde(rename_all = "camelCase")]
 struct Part {
     #[serde(default)]
+    part_id: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
     mime_type: String,
     #[serde(default)]
     headers: Vec<Header>,
@@ -239,8 +289,12 @@ struct Header {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct PartBody {
     data: Option<String>,
+    attachment_id: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 impl Part {
@@ -248,10 +302,77 @@ impl Part {
         if self.mime_type == mime_type
             && let Some(data) = &self.body.data
         {
-            // Gmail uses URL-safe base64. Padding is not guaranteed.
-            return URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok();
+            return decode_data(data);
         }
         self.parts.iter().find_map(|part| part.find(mime_type))
+    }
+
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map_or("", |h| h.value.as_str())
+    }
+
+    /// Add the parts that are not the body text to `out`, depth first.
+    fn attachments(&self, out: &mut Vec<Attachment>) {
+        let body = match (&self.body.attachment_id, &self.body.data) {
+            (Some(id), _) => Some(AttachmentBody::Id(id.clone())),
+            (None, Some(data)) => decode_data(data).map(AttachmentBody::Data),
+            (None, None) => None,
+        };
+        let mime_type = self.mime_type.to_ascii_lowercase();
+        // An attached message with a body of its own is one file. Without one,
+        // its parts are the attachments.
+        let message = mime_type == "message/rfc822" && body.is_some();
+        if !self.parts.is_empty() && !message {
+            for part in &self.parts {
+                part.attachments(out);
+            }
+            return;
+        }
+        let Some(body) = body else {
+            return;
+        };
+        if mime_type.starts_with("multipart/") {
+            return;
+        }
+        let disposition = self.header("Content-Disposition");
+        let named = attachments::part_name(
+            &self.filename,
+            disposition,
+            self.header("Content-Type"),
+        );
+        let attached = disposition
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("attachment");
+        // The text and the HTML of the mail.
+        if (mime_type == "text/plain" || mime_type == "text/html") && named.is_none() && !attached {
+            return;
+        }
+        let content_id = self.header("Content-ID").trim();
+        let content_id = content_id
+            .strip_prefix('<')
+            .and_then(|id| id.strip_suffix('>'))
+            .unwrap_or(content_id);
+        let content_id = (!content_id.is_empty()).then(|| content_id.to_string());
+        let inline = match disposition.trim() {
+            "" => content_id.is_some(),
+            value => value.to_ascii_lowercase().starts_with("inline"),
+        };
+        out.push(Attachment {
+            part_id: self.part_id.clone(),
+            name: named.unwrap_or_else(|| attachments::fallback_name(&mime_type)),
+            mime_type,
+            size: match &body {
+                AttachmentBody::Data(bytes) if self.body.size == 0 => bytes.len() as u64,
+                _ => self.body.size,
+            },
+            content_id,
+            inline,
+            body,
+        });
     }
 
     fn text(&self) -> String {
@@ -268,6 +389,35 @@ impl Part {
             .map(|text| collapse_blank_lines(&text))
             .unwrap_or_default()
     }
+}
+
+/// Gmail uses URL-safe base64. Padding is not guaranteed.
+fn decode_data(data: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok()
+}
+
+/// The attachments of a payload, and if the list row shows a paperclip. A
+/// payload of a metadata fetch has no parts and no body, so its Content-Type
+/// header tells it.
+fn parse_attachments(payload: &Part, html: Option<&str>) -> (Vec<Attachment>, bool) {
+    let mut found = Vec::new();
+    payload.attachments(&mut found);
+    let metadata = payload.parts.is_empty()
+        && payload.body.data.is_none()
+        && payload.body.attachment_id.is_none();
+    if metadata {
+        let mixed = payload
+            .header("Content-Type")
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/mixed");
+        return (found, mixed);
+    }
+    let shown = html.map(attachments::cid_refs).unwrap_or_default();
+    let listed = found.iter().any(|attachment| {
+        !attachments::shows_inline(attachment, &shown)
+    });
+    (found, listed)
 }
 
 fn collapse_blank_lines(text: &str) -> String {
@@ -314,22 +464,27 @@ fn parse_message(message: RawMessage) -> Message {
             .unwrap_or_default()
     };
     let (from_name, from_email) = parse_address(&header("From"));
+    let html = message
+        .payload
+        .find("text/html")
+        .map(|html| String::from_utf8_lossy(&html).into_owned());
+    let (attachments, has_attachment) = parse_attachments(&message.payload, html.as_deref());
     Message {
         from_name,
         from_email,
         to: header("To"),
+        cc: header("Cc"),
         subject: header("Subject"),
         date: message.internal_date.parse().unwrap_or_default(),
         snippet: unescape(&message.snippet),
         body: message.payload.text(),
-        html: message
-            .payload
-            .find("text/html")
-            .map(|html| String::from_utf8_lossy(&html).into_owned()),
+        html,
         unread: message.label_ids.iter().any(|l| l == "UNREAD"),
         rfc_id: header("Message-ID"),
         references: header("References"),
         reply_to: header("Reply-To"),
+        attachments,
+        has_attachment,
         label_ids: message.label_ids,
         id: message.id,
     }
@@ -366,13 +521,81 @@ fn parse_refs(list: &Value) -> Vec<ThreadRef> {
         .collect()
 }
 
-/// The query of `threads.list`. The list leaves out spam and trash unless
-/// `includeSpamTrash` is set, so the views of those two set it.
-fn list_query(label_id: &str) -> Vec<(&str, &str)> {
-    let mut query = vec![("labelIds", label_id), ("maxResults", PAGE_SIZE)];
-    if [SPAM, TRASH].contains(&label_id) {
+/// The threads that a list shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// The threads that have this label id.
+    Label(String),
+    /// All Mail: each thread except spam and trash, as in Gmail.
+    All,
+    /// The threads that match a Gmail search query.
+    Search(String),
+}
+
+impl From<&str> for Source {
+    fn from(label_id: &str) -> Self {
+        Source::Label(label_id.to_string())
+    }
+}
+
+impl PartialEq<&str> for Source {
+    fn eq(&self, label_id: &&str) -> bool {
+        matches!(self, Source::Label(id) if id == label_id)
+    }
+}
+
+/// For the log: a label id, `ALL` or `SEARCH`. It never shows the query, because
+/// a query can contain addresses.
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Source::Label(id) => f.write_str(id),
+            Source::All => f.write_str("ALL"),
+            Source::Search(_) => f.write_str("SEARCH"),
+        }
+    }
+}
+
+/// The places that a search query names with `in:` or `label:`, in lower case, such
+/// as `inbox`, `trash` or `anywhere`. Text in quotes and negated terms do not count.
+pub fn query_places(query: &str) -> Vec<String> {
+    query
+        .split('"')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .filter(|term| !term.starts_with('-'))
+        .filter_map(|term| {
+            let term = term.trim_start_matches(['(', '{']).to_lowercase();
+            let place = term
+                .strip_prefix("in:")
+                .or_else(|| term.strip_prefix("label:"))?;
+            Some(place.trim_end_matches([')', '}']).to_string())
+        })
+        .collect()
+}
+
+/// The query of `threads.list` for `size` threads, from the page `page` on. The list
+/// leaves out spam and trash unless `includeSpamTrash` is set. The views of those two
+/// set it, and so does a search that names them or `in:anywhere`, as Gmail web does.
+fn list_query<'a>(source: &'a Source, size: &'a str, page: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut query = vec![("maxResults", size)];
+    let spam_trash = match source {
+        Source::Label(id) => {
+            query.push(("labelIds", id.as_str()));
+            [SPAM, TRASH].contains(&id.as_str())
+        }
+        Source::All => false,
+        Source::Search(q) => {
+            query.push(("q", q.as_str()));
+            query_places(q)
+                .iter()
+                .any(|place| ["spam", "trash", "anywhere"].contains(&place.as_str()))
+        }
+    };
+    if spam_trash {
         query.push(("includeSpamTrash", "true"));
     }
+    query.extend(page.map(|token| ("pageToken", token)));
     query
 }
 
@@ -434,7 +657,8 @@ pub struct Draft<'a> {
     /// Plain text. It is the fallback part when `html` is set.
     pub body: &'a str,
     pub html: Option<&'a str>,
-    /// The message that this draft answers.
+    /// The message that this draft answers or forwards. It gives
+    /// `In-Reply-To` and `References`.
     pub reply_to: Option<&'a Message>,
 }
 
@@ -452,6 +676,18 @@ fn push_base64_part(out: &mut String, content_type: &str, text: &str) {
 }
 
 impl Draft<'_> {
+    /// The headers, then the text part and the HTML part, without an
+    /// encoding. Demo mode keeps it for the checks of the scenes.
+    pub fn readable(&self) -> String {
+        let raw = self.rfc822();
+        let headers = raw.split("MIME-Version:").next().unwrap_or_default();
+        format!(
+            "{headers}\r\n{}\r\n\r\n{}",
+            self.body,
+            self.html.unwrap_or_default()
+        )
+    }
+
     /// RFC 5322 text for `messages.send`.
     fn rfc822(&self) -> String {
         let one_line = |text: &str| text.replace(['\r', '\n'], " ");
@@ -798,11 +1034,21 @@ impl Gmail {
             .to_string())
     }
 
-    /// The newest threads with this label, newest first. Their data comes from `threads`.
-    pub fn thread_refs(&self, label_id: &str, tally: &Tally) -> Result<Vec<ThreadRef>> {
+    /// The newest `size` threads of `source`, newest first, from the page `page` on, and
+    /// the token of the page after them. Their data comes from `threads`.
+    pub fn thread_refs(
+        &self,
+        source: &Source,
+        size: usize,
+        page: Option<&str>,
+        tally: &Tally,
+    ) -> Result<(Vec<ThreadRef>, Option<String>)> {
         let call = Call::view(THREADS_LIST);
-        let list: Value = self.get_with(call, "/threads", &list_query(label_id), tally)?;
-        Ok(parse_refs(&list))
+        let size = size.to_string();
+        let query = list_query(source, &size, page);
+        let list: Value = self.get_with(call, "/threads", &query, tally)?;
+        let next = list["nextPageToken"].as_str().map(str::to_string);
+        Ok((parse_refs(&list), next))
     }
 
     /// One thread. With `full`, it has the bodies and costs three times as much quota.
@@ -817,6 +1063,8 @@ impl Gmail {
         } else {
             let mut query = vec![("format", "metadata")];
             query.extend(LIST_HEADERS.iter().map(|name| ("metadataHeaders", *name)));
+            // For the paperclip of the list row.
+            query.push(("metadataHeaders", "Content-Type"));
             self.get_with(call, &path, &query, tally)?
         };
         let history_id = raw.history_id.clone();
@@ -882,6 +1130,25 @@ impl Gmail {
             &Tally::default(),
         )?;
         Ok(parse_message(raw))
+    }
+
+    /// The decoded bytes of one attachment of the message `message_id`. Bytes
+    /// that came with the message cost nothing. Else it is one
+    /// `messages.attachments.get`, which the user waits for.
+    pub fn attachment(&self, message_id: &str, attachment: &Attachment) -> Result<Vec<u8>> {
+        let id = match &attachment.body {
+            AttachmentBody::Data(bytes) => return Ok(bytes.clone()),
+            AttachmentBody::Id(id) => id,
+        };
+        let body: PartBody = self.get(
+            ATTACHMENT_GET,
+            &format!("/messages/{message_id}/attachments/{id}"),
+            &[],
+        )?;
+        body.data
+            .as_deref()
+            .and_then(decode_data)
+            .context("attachment without data")
     }
 
     /// All labels of the account. Creates the `required` labels that do not exist.
@@ -1064,6 +1331,7 @@ mod tests {
             mime_type: "text/html".into(),
             body: PartBody {
                 data: Some(b64(html)),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1275,6 +1543,7 @@ mod tests {
                     "headers": [
                         {"name": "From", "value": "\"Lee, Ann\" <ann@example.com>"},
                         {"name": "To", "value": "me@example.com"},
+                        {"name": "Cc", "value": "Bob <bob@example.com>"},
                         {"name": "Subject", "value": "Contract"},
                         {"name": "Message-ID", "value": "<abc@example.com>"},
                         {"name": "References", "value": "<old@example.com>"},
@@ -1284,6 +1553,13 @@ mod tests {
                 "sizeEstimate": 4096
             }]
         })
+    }
+
+    #[test]
+    fn asks_for_the_headers_of_a_reply() {
+        for name in ["To", "Cc", "Reply-To", "Message-ID", "References"] {
+            assert!(LIST_HEADERS.contains(&name), "{name}");
+        }
     }
 
     #[test]
@@ -1299,6 +1575,7 @@ mod tests {
         assert_eq!(message.rfc_id, "<abc@example.com>");
         assert_eq!(message.references, "<old@example.com>");
         assert_eq!(message.reply_to, "team@example.com");
+        assert_eq!(message.cc, "Bob <bob@example.com>");
         assert_eq!(message.snippet, "Can you sign & return it?");
         assert_eq!(message.date, 1_700_000_000_000);
         assert!(message.unread);
@@ -1591,13 +1868,46 @@ mod tests {
 
     #[test]
     fn lists_spam_and_trash_only_in_their_views() {
-        assert!(!list_query(INBOX).contains(&("includeSpamTrash", "true")));
-        assert!(!list_query(STARRED).contains(&("includeSpamTrash", "true")));
+        let query = |source: &Source| {
+            list_query(source, "50", None)
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let spam_trash = ("includeSpamTrash".to_string(), "true".to_string());
+        assert!(!query(&INBOX.into()).contains(&spam_trash));
+        assert!(!query(&STARRED.into()).contains(&spam_trash));
         for label in [SPAM, TRASH] {
-            let query = list_query(label);
-            assert!(query.contains(&("labelIds", label)));
-            assert!(query.contains(&("includeSpamTrash", "true")));
+            let query = query(&label.into());
+            assert!(query.contains(&("labelIds".into(), label.into())));
+            assert!(query.contains(&spam_trash));
         }
+        // All Mail has no label and leaves out spam and trash.
+        assert_eq!(query(&Source::All), [("maxResults".into(), "50".into())]);
+        // A search goes to Gmail unchanged. It has spam and trash only when it names them.
+        let search = |q: &str| query(&Source::Search(q.into()));
+        let text = "from:maya \"in:trash\" has:attachment -in:spam";
+        assert!(search(text).contains(&("q".into(), text.into())));
+        assert!(!search(text).contains(&spam_trash));
+        for q in ["in:trash invoice", "IN:Spam", "(in:anywhere movie)", "label:trash"] {
+            assert!(search(q).contains(&spam_trash), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_next_page_sends_its_token() {
+        let query = list_query(&Source::All, "120", Some("p2"));
+        assert_eq!(query, [("maxResults", "120"), ("pageToken", "p2")]);
+    }
+
+    #[test]
+    fn finds_the_places_of_a_query() {
+        assert_eq!(
+            query_places("in:inbox from:x \"in:spam\" -in:trash {label:Work in:sent}"),
+            ["inbox", "work", "sent"]
+        );
+        // The log shows no query.
+        assert_eq!(Source::Search("from:ann@example.com".into()).to_string(), "SEARCH");
     }
 
     #[test]
@@ -1621,5 +1931,142 @@ mod tests {
         assert!(thread.has_label(TRASH) && thread.has_label(INBOX));
         thread.apply(&Op::Untrash);
         assert!(!thread.has_label(TRASH));
+    }
+
+    fn header(name: &str, value: &str) -> Value {
+        json!({"name": name, "value": value})
+    }
+
+    /// `multipart/mixed` with `multipart/related` (HTML and a `cid:` image)
+    /// inside, and `multipart/alternative` inside that. Then a PDF, a part
+    /// without a file name, a name in RFC 2231 form, and an attached message.
+    fn nested_json() -> Value {
+        json!({
+            "id": "m1",
+            "internalDate": "1",
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/mixed",
+                "filename": "",
+                "headers": [header("Content-Type", "multipart/mixed; boundary=a")],
+                "body": {"size": 0},
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "multipart/related",
+                        "filename": "",
+                        "body": {"size": 0},
+                        "parts": [
+                            {
+                                "partId": "0.0",
+                                "mimeType": "multipart/alternative",
+                                "filename": "",
+                                "body": {"size": 0},
+                                "parts": [
+                                    {"partId": "0.0.0", "mimeType": "text/plain", "filename": "",
+                                     "body": {"size": 3, "data": b64("Hi\n")}},
+                                    {"partId": "0.0.1", "mimeType": "text/html", "filename": "",
+                                     "body": {"size": 30, "data": b64("<p>Hi</p><img src=\"cid:logo@x\">")}}
+                                ]
+                            },
+                            {
+                                "partId": "0.1",
+                                "mimeType": "image/png",
+                                "filename": "logo.png",
+                                "headers": [
+                                    header("Content-Type", "image/png; name=\"logo.png\""),
+                                    header("Content-Disposition", "inline; filename=\"logo.png\""),
+                                    header("Content-ID", "<logo@x>")
+                                ],
+                                "body": {"size": 2048, "attachmentId": "ATT-logo"}
+                            }
+                        ]
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "application/pdf",
+                        "filename": "report.pdf",
+                        "headers": [header("Content-Disposition", "attachment; filename=\"report.pdf\"")],
+                        "body": {"size": 120000, "attachmentId": "ATT-pdf"}
+                    },
+                    {
+                        "partId": "2",
+                        "mimeType": "text/calendar",
+                        "filename": "",
+                        "headers": [header("Content-Type", "text/calendar; method=REQUEST")],
+                        "body": {"size": 5, "data": b64("BEGIN")}
+                    },
+                    {
+                        "partId": "3",
+                        "mimeType": "text/plain",
+                        "filename": "",
+                        "headers": [header("Content-Disposition",
+                            "attachment; filename*=UTF-8''Gr%C3%BC%C3%9Fe.txt")],
+                        "body": {"size": 4, "data": b64("text")}
+                    },
+                    {
+                        "partId": "4",
+                        "mimeType": "message/rfc822",
+                        "filename": "",
+                        "headers": [header("Content-Type", "message/rfc822")],
+                        "body": {"size": 900, "attachmentId": "ATT-eml"},
+                        "parts": [{"partId": "4.0", "mimeType": "text/plain", "filename": "",
+                                   "body": {"size": 5, "data": b64("inner")}}]
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn parses_the_attachments_of_nested_mail() {
+        let message = parse_message(serde_json::from_value(nested_json()).unwrap());
+        assert_eq!(message.body, "Hi");
+        let names: Vec<_> = message.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["logo.png", "report.pdf", "attachment.ics", "Grüße.txt", "message.eml"]
+        );
+        let logo = &message.attachments[0];
+        assert_eq!(logo.content_id.as_deref(), Some("logo@x"));
+        assert!(logo.inline);
+        assert_eq!(logo.body, AttachmentBody::Id("ATT-logo".into()));
+        let pdf = &message.attachments[1];
+        assert_eq!((pdf.part_id.as_str(), pdf.size, pdf.inline), ("1", 120000, false));
+        assert_eq!(message.attachments[2].body, AttachmentBody::Data(b"BEGIN".to_vec()));
+        assert_eq!(message.attachments[4].body, AttachmentBody::Id("ATT-eml".into()));
+        // The logo shows in the HTML, so the list leaves it out.
+        let listed: Vec<_> = attachments::listed(&message).iter().map(|a| a.part_id.clone()).collect();
+        assert_eq!(listed, ["1", "2", "3", "4"]);
+        assert!(message.has_attachment);
+    }
+
+    #[test]
+    fn inline_images_alone_show_no_paperclip() {
+        let mut raw = nested_json();
+        let parts = raw["payload"]["parts"].as_array_mut().unwrap();
+        parts.truncate(1);
+        let message = parse_message(serde_json::from_value(raw).unwrap());
+        assert_eq!(message.attachments.len(), 1);
+        assert!(!message.has_attachment);
+    }
+
+    #[test]
+    fn a_plain_mail_has_no_attachments() {
+        let thread = parse_thread(serde_json::from_value(thread_json()).unwrap()).unwrap();
+        assert!(thread.last().attachments.is_empty());
+        assert!(!thread.has_attachment());
+    }
+
+    #[test]
+    fn a_metadata_fetch_reads_the_paperclip_from_the_content_type() {
+        let mut raw = metadata_json();
+        let headers = raw["messages"][0]["payload"]["headers"].as_array_mut().unwrap();
+        headers.push(header("Content-Type", "multipart/mixed; boundary=\"b\""));
+        let thread = parse_thread(serde_json::from_value(raw).unwrap()).unwrap();
+        assert!(thread.has_attachment());
+        assert!(thread.last().attachments.is_empty());
+        let plain = parse_thread(serde_json::from_value(metadata_json()).unwrap()).unwrap();
+        assert!(!plain.has_attachment());
     }
 }

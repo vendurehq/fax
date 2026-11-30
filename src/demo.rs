@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use chrono::{Duration, Local, TimeZone};
 
 use crate::contacts::Contacts;
-use crate::gmail::{Label, Message, Thread};
+use crate::gmail::{Attachment, AttachmentBody, Label, Message, Thread};
 use crate::jev::{Category, Triage};
 
 pub const ME: &str = "alex.morgan@example.com";
@@ -40,7 +40,7 @@ pub const SIGNATURE: &str = r#"<div dir="ltr"><table cellpadding="0" cellspacing
 </table></div>"#;
 
 pub struct Fixture {
-    /// The threads of the inbox, of Trash and of Spam.
+    /// The threads of the inbox, archived threads, and those of Trash and of Spam.
     pub threads: Vec<Thread>,
     pub triage: HashMap<String, Triage>,
     /// The Gmail labels, with the `Fax/*` labels and the user's own labels.
@@ -62,11 +62,22 @@ fn at(days: i64, hour: u32, minute: u32) -> i64 {
 struct Mail {
     from: (&'static str, &'static str),
     to: &'static str,
+    cc: &'static str,
     subject: &'static str,
     date: i64,
     body: &'static str,
     html: Option<&'static str>,
     unread: bool,
+    attachments: Vec<Attachment>,
+}
+
+impl Mail {
+    fn with(self, attachments: Vec<Attachment>) -> Self {
+        Self {
+            attachments,
+            ..self
+        }
+    }
 }
 
 fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
@@ -74,10 +85,13 @@ fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
         .into_iter()
         .enumerate()
         .map(|(index, mail)| Message {
+            has_attachment: mail.attachments.iter().any(|a| a.content_id.is_none()),
+            attachments: mail.attachments,
             id: format!("{id}-{index}"),
             from_name: mail.from.0.into(),
             from_email: mail.from.1.into(),
             to: mail.to.into(),
+            cc: mail.cc.into(),
             subject: mail.subject.into(),
             date: mail.date,
             snippet: mail.body.lines().next().unwrap_or_default().into(),
@@ -90,7 +104,11 @@ fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
                 .map(|l| l.to_string())
                 .collect(),
             rfc_id: format!("<{id}-{index}@example.com>"),
-            references: String::new(),
+            // Each message answers the one before it.
+            references: (0..index)
+                .map(|before| format!("<{id}-{before}@example.com>"))
+                .collect::<Vec<_>>()
+                .join(" "),
             reply_to: String::new(),
         })
         .collect();
@@ -109,16 +127,68 @@ fn mail(
     Mail {
         from,
         to: ME,
+        cc: "",
         subject,
         date,
         body,
         html: None,
         unread: false,
+        attachments: Vec::new(),
     }
 }
 
+/// A small generated PNG: a round yellow mark and two bars on blue.
+const LOGO_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAPAAAABACAIAAACr/W2wAAABK0lEQVR42u3cXQ3CMBSA0TmpD0RgAWnY4BUTCMEAkPDGEiBr193bnZtPQXuyLPvpVA4naZgmSyCgJaAloCWgBbQEtAS0BLQEtICWgJaAltKDvl+PVlyJQb8Ef88GKAHon47JVhrQCzQzrYigF1PGWuFAN9HMtEKAbqiZaW0MurlmpgX0Zw+z9aQEvZLmetM8AR1Lc6VpnoAG2gANtBkDdAfNNaZ5AhpoAzTQBmhvWAS0tBrobpqZliu0gAZaQAMtoDuBPl9uegc00EDv8nvoyPcbHAMNNNBAAw30SL9ghX2+wTHQfpIV0EDLuRw0y8lJUkfQxdl2Ggx0JWuboYigi/OhNRjo/2XbAGUCPfdtxTUOaAloCWgBLQEtAS0BLQEtoCWgJaAloCWgtZ+eFJlkdL4gzD4AAAAASUVORK5CYII=";
+
+const CHECKLIST: &str = "Launch checklist\n\n- Final deck to the board\n- Budget sign-off\n- Kickoff on 12 January\n";
+
+fn logo() -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(LOGO_PNG)
+        .expect("valid base64")
+}
+
+/// A file that Gmail gives as an attachment id. Demo mode has no network, so
+/// "Open" and "Save" fail for it.
+fn remote(part_id: &str, name: &str, mime_type: &str, size: u64) -> Attachment {
+    Attachment {
+        part_id: part_id.into(),
+        name: name.into(),
+        mime_type: mime_type.into(),
+        size,
+        content_id: None,
+        inline: false,
+        body: AttachmentBody::Id(format!("demo-{part_id}")),
+    }
+}
+
+/// A file whose bytes came with the message.
+fn local(part_id: &str, name: &str, mime_type: &str, bytes: Vec<u8>) -> Attachment {
+    Attachment {
+        part_id: part_id.into(),
+        name: name.into(),
+        mime_type: mime_type.into(),
+        size: bytes.len() as u64,
+        content_id: None,
+        inline: false,
+        body: AttachmentBody::Data(bytes),
+    }
+}
+
+const RECEIPT: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;color:#1f2933;padding:8px">
+<img src="cid:logo@cobalt.example.com" width="240" height="64" alt="Cobalt Coffee" style="display:block;border-radius:6px">
+<p style="margin:20px 0 8px">Thanks for your visit.</p>
+<table cellpadding="4" style="border-collapse:collapse;font-size:14px">
+<tr><td>Flat white, oat milk</td><td align="right">4.20</td></tr>
+<tr><td>Almond croissant</td><td align="right">3.10</td></tr>
+<tr><td style="border-top:1px solid #cbd2d9"><b>Total</b></td><td align="right" style="border-top:1px solid #cbd2d9"><b>7.30</b></td></tr>
+</table>
+</div>"#;
+
 const MAYA: (&str, &str) = ("Maya Okafor", "maya.okafor@example.com");
 const ALEX: (&str, &str) = ("Alex Morgan", ME);
+const THEO: &str = "Theo Brandt <theo.brandt@example.com>";
 
 const NEWSLETTER: &str = r#"<table width="100%" cellpadding="0" cellspacing="0" style="font-family:Georgia,serif;color:#1d1d1f">
 <tr><td style="padding:24px 0;border-bottom:3px solid #1d1d1f">
@@ -147,21 +217,55 @@ const SALE: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;text-al
 <a href="https://example.com/sale" style="display:inline-block;margin-top:12px;background:#2f2418;color:#fff;padding:10px 24px;border-radius:999px;text-decoration:none">Shop the sale</a>
 </div>"#;
 
+/// `count` older inbox threads, newest first, older than each thread of `fixture`.
+/// They fill the pages after the first one.
+pub fn older(count: usize) -> Vec<Thread> {
+    const SENDERS: [(&str, &str); 4] = [
+        ("Marco Anand", "marco.anand@example.com"),
+        ("Anna Lindqvist", "anna.lindqvist@example.com"),
+        ("Andrés Molina", "andres.molina@example.com"),
+        ("Team updates", "team@example.com"),
+    ];
+    const SUBJECTS: [&str; 4] = [
+        "Weekly report",
+        "Notes from the design review",
+        "Question about the timeline",
+        "Team update",
+    ];
+    (0..count)
+        .map(|n| {
+            let body = "An older message of the inbox.";
+            let date = at(30 + n as i64, 10, 0);
+            let mut older = thread(
+                &format!("older-{n}"),
+                &[],
+                vec![mail(SENDERS[n % 4], SUBJECTS[n % 4], date, body)],
+            );
+            older.messages[0].subject = format!("{} {}", SUBJECTS[n % 4], count - n);
+            older
+        })
+        .collect()
+}
+
 pub fn fixture() -> Fixture {
     let mut threads = vec![
         thread(
             "contract",
             &["L-clients"],
             vec![
-                mail(
-                    MAYA,
-                    "Contract review before Friday",
-                    at(2, 16, 5),
-                    "Hi Alex,\n\nThe draft contract for the Halden project is attached in the shared folder. \
-Can you read sections 4 and 7 before Friday? Section 7 has the new payment terms.\n\nThanks,\nMaya",
-                ),
                 Mail {
-                    to: "maya.okafor@example.com",
+                    cc: THEO,
+                    ..mail(
+                        MAYA,
+                        "Contract review before Friday",
+                        at(2, 16, 5),
+                        "Hi Alex,\n\nThe draft contract for the Halden project is attached in the shared folder. \
+Can you read sections 4 and 7 before Friday? Section 7 has the new payment terms.\n\nThanks,\nMaya",
+                    )
+                },
+                Mail {
+                    to: "Maya Okafor <maya.okafor@example.com>",
+                    cc: THEO,
                     ..mail(
                         ALEX,
                         "Re: Contract review before Friday",
@@ -172,6 +276,8 @@ Can you check with legal?\n\nAlex",
                 },
                 Mail {
                     unread: true,
+                    to: "Alex Morgan <alex.morgan@example.com>, Lena Fischer <lena.fischer@example.com>",
+                    cc: THEO,
                     ..mail(
                         MAYA,
                         "Re: Contract review before Friday",
@@ -194,7 +300,19 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
                     at(0, 10, 2),
                     "Alex, the roadmap deck is final. Can you sign off today so that I can send it to the board?",
                 )
-            }],
+            }
+            .with(vec![
+                remote("1", "Q4 roadmap.pdf", "application/pdf", 2_412_000),
+                remote(
+                    "2",
+                    "Board summary - revenue, hiring and infrastructure plan for the next four quarters (FINAL v3).xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    186_000,
+                ),
+                local("3", "timeline.png", "image/png", logo()),
+                local("4", "launch-checklist.txt", "text/plain", CHECKLIST.as_bytes().to_vec()),
+                remote("5", "brand-assets.zip", "application/zip", 14_800_000),
+            ])],
         ),
         thread(
             "standup",
@@ -209,12 +327,23 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
         thread(
             "invoice",
             &["L-clients"],
-            vec![mail(
-                ("Lena Fischer", "lena.fischer@example.com"),
-                "Invoice 2318: two items are wrong",
-                at(1, 15, 40),
-                "Hello Alex,\n\nInvoice 2318 lists the workshop twice. Please send a corrected invoice.\n\nLena",
-            )],
+            vec![
+                mail(
+                    ("Lena Fischer", "lena.fischer@example.com"),
+                    "Invoice 2318: two items are wrong",
+                    at(1, 15, 40),
+                    "Hello Alex,\n\nInvoice 2318 lists the workshop twice. Please send a corrected invoice.\n\nLena",
+                )
+                .with(vec![
+                    remote("1", "invoice-2318.pdf", "application/pdf", 92_000),
+                    remote(
+                        "2",
+                        "workshop-hours.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        21_000,
+                    ),
+                ]),
+            ],
         ),
         thread(
             "weekly",
@@ -246,12 +375,23 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
         thread(
             "receipt",
             &["L-receipts"],
-            vec![mail(
-                ("Cobalt Coffee", "receipts@example.com"),
-                "Your receipt from Cobalt Coffee",
-                at(0, 8, 15),
-                "Flat white, oat milk: 4.20\nAlmond croissant: 3.10\nTotal: 7.30",
-            )],
+            vec![Mail {
+                html: Some(RECEIPT),
+                ..mail(
+                    ("Cobalt Coffee", "receipts@example.com"),
+                    "Your receipt from Cobalt Coffee",
+                    at(0, 8, 15),
+                    "Flat white, oat milk: 4.20\nAlmond croissant: 3.10\nTotal: 7.30",
+                )
+            }
+            .with(vec![
+                Attachment {
+                    content_id: Some("logo@cobalt.example.com".into()),
+                    inline: true,
+                    ..local("1", "logo.png", "image/png", logo())
+                },
+                remote("2", "receipt-4471.pdf", "application/pdf", 48_000),
+            ])],
         ),
         thread(
             "deploy",
@@ -307,6 +447,39 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
             )],
         ),
     ];
+    // Archived threads. All Mail, a search and their labels show them, the inbox does not.
+    for (id, labels, from, subject, days, body) in [
+        (
+            "offsite",
+            &[][..],
+            ("Theo Brandt", "theo.brandt@example.com"),
+            "Offsite venue: two options",
+            9,
+            "The boathouse or the old library. Both have room for twenty people.",
+        ),
+        (
+            "kickoff",
+            &["L-clients"][..],
+            MAYA,
+            "Notes from the Halden kickoff",
+            12,
+            "The notes and the open points of the kickoff are in the shared folder.",
+        ),
+        (
+            "lisbon",
+            &["L-travel"][..],
+            ("Skyline Air", "trips@example.com"),
+            "Your receipt for the trip to Lisbon",
+            20,
+            "Flight SK 214 and SK 215, two seats. Total: 312.40 EUR.",
+        ),
+    ] {
+        let mut archived = thread(id, labels, vec![mail(from, subject, at(days, 11, 30), body)]);
+        for message in &mut archived.messages {
+            message.label_ids.retain(|label| label != "INBOX");
+        }
+        threads.push(archived);
+    }
     // Trash and Spam. The inbox does not show them.
     for (id, label, from, subject, days, body) in [
         (
