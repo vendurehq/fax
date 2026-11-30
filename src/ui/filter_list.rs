@@ -88,7 +88,7 @@ impl Fax {
                 div()
                     .px(px(16.))
                     .py(px(12.))
-                    .text_color(p.red)
+                    .text_color(p.destructive_text)
                     .child(format!("Filters not loaded: {error}"))
                     .into_any_element(),
             ),
@@ -134,11 +134,9 @@ impl Fax {
             .flex()
             .flex_col()
             .w(px(520.))
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.elevated)
-            .shadow_lg()
+            .rounded(theme::RADIUS_12)
+            .bg(p.menu)
+            .shadow(p.overlay_shadow())
             .overflow_hidden()
             .track_focus(&list.focus)
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -185,7 +183,7 @@ impl Fax {
                 .justify_center()
                 .items_start()
                 .pt(px(96.))
-                .bg(p.overlay)
+                .bg(p.scrim_subtle)
                 .on_click(cx.listener(|this, _, window, cx| this.close_filters(window, cx)))
                 .child(dialog),
         )

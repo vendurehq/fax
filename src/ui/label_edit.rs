@@ -560,7 +560,7 @@ impl Fax {
                     .rounded(theme::RADIUS_6)
                     .font_weight(theme::WEIGHT_MEDIUM)
                     .text_color(if active { p.text } else { p.text_secondary })
-                    .when(active, |item| item.bg(p.selected))
+                    .when(active, |item| item.bg(p.sidebar_active))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.hover))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_view(view.clone(), cx)))
@@ -679,7 +679,7 @@ impl Fax {
                         .pt(px(10.))
                         .text_size(theme::TEXT_MINI)
                         .map(|hint| match &dialog.error {
-                            Some(error) => hint.text_color(p.red).child(error.clone()),
+                            Some(error) => hint.text_color(p.destructive_text).child(error.clone()),
                             None => hint
                                 .text_color(p.text_tertiary)
                                 .child("Use a slash to nest a label, such as Clients/Acme."),
@@ -706,8 +706,9 @@ impl Fax {
                 .h_7()
                 .px_3()
                 .rounded(theme::RADIUS_6)
-                .bg(p.red)
-                .text_color(gpui_kit::white())
+                .bg(p.destructive)
+                .shadow(p.control_shadow())
+                .text_color(p.destructive_foreground)
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .cursor_pointer()
                 .child(action)
@@ -748,11 +749,9 @@ impl Fax {
             .flex()
             .flex_col()
             .w(px(440.))
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.elevated)
-            .shadow_lg()
+            .rounded(theme::RADIUS_12)
+            .bg(p.menu)
+            .shadow(p.overlay_shadow())
             .overflow_hidden()
             .track_focus(&dialog.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -786,7 +785,7 @@ impl Fax {
                 .justify_center()
                 .items_start()
                 .pt(px(96.))
-                .bg(p.overlay)
+                .bg(p.scrim_subtle)
                 .on_click(cx.listener(|this, _, window, cx| this.close_label_dialog(window, cx)))
                 .child(content),
         )
