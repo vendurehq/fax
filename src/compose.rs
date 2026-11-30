@@ -1,17 +1,21 @@
 //! The dialog for a new message. It takes its contacts and the signature as
 //! plain inputs and reports the finished message as a `ComposerEvent`.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::component::Icon;
 use gpui_kit::component::input::{
     Backspace, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::attach::Attached;
+use crate::demo;
 use crate::editor::{self, Editor, EditorEvent, Parts};
+use crate::mime;
 use crate::reply::Quote;
+use crate::ui::attach::{self as attach_ui, FileList};
 use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
@@ -39,6 +43,10 @@ pub struct Outgoing {
     pub subject: String,
     pub text: String,
     pub html: String,
+    /// The images of the quote that the HTML shows with `cid:`.
+    pub inline: Vec<mime::File>,
+    /// The attached files. Local files are read at send.
+    pub files: Vec<Attached>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,8 +117,12 @@ pub struct Composer {
     answer: bool,
     /// The original of the answer has not loaded yet. Send waits for it.
     waiting: bool,
-    /// The attachments of a forwarded message that the mail does not have.
-    missing: Vec<String>,
+    /// The attached files, and those of a forwarded original.
+    files: FileList,
+    /// Why the last files could not be attached.
+    note: Option<String>,
+    /// Demo mode attaches fixture files, and no files of the user.
+    demo: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,6 +177,8 @@ impl Composer {
                 EditorEvent::Tab(delta) => this.tab(*delta, window, cx),
                 EditorEvent::Link(url) => this.open_link(url.clone().map(Into::into), window, cx),
                 EditorEvent::Output(parts) => this.finish_send(parts.clone(), cx),
+                EditorEvent::Attach => this.attach(window, cx),
+                EditorEvent::Drop(paths) => this.attach_paths(paths.clone(), window, cx),
             },
         ));
         subscriptions.push(cx.observe(&editor, |_, _, cx| cx.notify()));
@@ -182,7 +196,9 @@ impl Composer {
             confirm: None,
             answer: false,
             waiting: false,
-            missing: Vec::new(),
+            files: FileList::default(),
+            note: None,
+            demo: false,
             _subscriptions: subscriptions,
         }
     }
@@ -195,7 +211,7 @@ impl Composer {
         to: Vec<Recipient>,
         cc: Vec<Recipient>,
         subject: String,
-        quote: Option<(Quote, Vec<String>)>,
+        quote: Option<(Quote, Vec<Attached>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -220,16 +236,80 @@ impl Composer {
         cx.notify();
     }
 
-    /// The original of the answer, and the attachments that the mail
-    /// does not have.
-    pub fn set_quote(&mut self, quote: Option<(Quote, Vec<String>)>, cx: &mut Context<Self>) {
-        let Some((quote, missing)) = quote else {
+    /// The original of the answer, and the attachments of a forward.
+    pub fn set_quote(&mut self, quote: Option<(Quote, Vec<Attached>)>, cx: &mut Context<Self>) {
+        let Some((quote, files)) = quote else {
             return;
         };
         self.waiting = false;
-        self.missing = missing;
+        self.files.add(files, cx);
         self.editor
             .update(cx, |editor, cx| editor.set_quote(Some(quote), cx));
+        cx.notify();
+    }
+
+    /// Demo mode: the paperclip attaches fixture files.
+    pub fn set_demo(&mut self) {
+        self.demo = true;
+    }
+
+    /// `⌘⇧A` or the paperclip: the open panel. Demo mode attaches the
+    /// fixture files of `demo.rs` in its place.
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo {
+            return self.add_files(demo::attachable(), cx);
+        }
+        attach_ui::choose(window, cx, Self::attach_paths);
+    }
+
+    /// Files from the open panel, or dropped on the dialog.
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, _: &mut Window, cx: &mut Context<Self>) {
+        let (files, error) = attach_ui::from_paths(&paths, self.demo);
+        self.add_files(files, cx);
+        self.note = error;
+        cx.notify();
+    }
+
+    pub fn add_files(&mut self, files: Vec<Attached>, cx: &mut Context<Self>) {
+        self.note = None;
+        self.files.add(files, cx);
+        cx.notify();
+    }
+
+    /// The bytes of the forwarded attachment `part` of `message` loaded.
+    pub fn loaded(
+        &mut self,
+        message: &str,
+        part: &str,
+        result: Result<Vec<u8>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.loaded(message, part, result);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn files(&self) -> &[Attached] {
+        self.files.files()
+    }
+
+    #[cfg(test)]
+    pub fn files_focused(&self, window: &Window) -> Option<usize> {
+        self.files.focused(window)
+    }
+
+    /// The files of the dialog, for the scenes.
+    pub fn file_list(&mut self) -> &mut FileList {
+        &mut self.files
+    }
+
+    fn remove_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.files.remove(index);
+        self.note = None;
+        if !self.files.focus(index.min(self.files.files().len().saturating_sub(1)), window, cx) {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -416,17 +496,25 @@ impl Composer {
             .map(|field| field.input.clone())
             .collect();
         inputs.push(self.subject.clone());
+        // The body, then the chips of the files.
+        let body = inputs.len();
         let current = inputs
             .iter()
             .position(|input| input.focus_handle(cx).contains_focused(window, cx))
-            .unwrap_or(inputs.len());
-        let next = (current as isize + delta).rem_euclid(inputs.len() as isize + 1) as usize;
+            .or_else(|| self.files.focused(window).map(|chip| body + 1 + chip))
+            .unwrap_or(body);
+        let count = body + 1 + self.files.files().len();
+        let next = (current as isize + delta).rem_euclid(count as isize) as usize;
         match inputs.get(next) {
             Some(input) => input.update(cx, |input, cx| input.focus(window, cx)),
+            None if next > body => {
+                self.files.focus(next - body - 1, window, cx);
+            }
             None => self
                 .editor
                 .update(cx, |editor, cx| editor.focus(window, cx)),
         }
+        cx.notify();
     }
 
     fn open_link(
@@ -468,6 +556,7 @@ impl Composer {
             .any(|field| !field.chips.is_empty() || !field.input.read(cx).value().trim().is_empty())
             || !self.subject.read(cx).value().trim().is_empty()
             || !self.editor.read(cx).is_empty(cx)
+            || !self.files.is_empty()
     }
 
     fn has_recipient(&self, cx: &App) -> bool {
@@ -512,7 +601,10 @@ impl Composer {
             self.take_addresses(field, true, window, cx);
         }
         cx.notify();
-        if self.waiting || !self.has_recipient(cx) || self.fields.iter().any(|field| field.invalid)
+        if self.waiting
+            || !self.has_recipient(cx)
+            || self.fields.iter().any(|field| field.invalid)
+            || self.files.problem().is_some()
         {
             return;
         }
@@ -523,6 +615,10 @@ impl Composer {
     fn finish_send(&mut self, parts: Parts, cx: &mut Context<Self>) {
         let addresses = |field: &AddressField| field.chips.iter().map(address).collect();
         let (text, html) = parts.mail();
+        let (html, inline) = match self.editor.read(cx).quote() {
+            Some(quote) => quote.embed(html),
+            None => (html, Vec::new()),
+        };
         cx.emit(ComposerEvent::Send(Outgoing {
             to: addresses(&self.fields[0]),
             cc: addresses(&self.fields[1]),
@@ -530,6 +626,8 @@ impl Composer {
             subject: self.subject.read(cx).value().trim().to_string(),
             text,
             html,
+            inline,
+            files: self.files.files().to_vec(),
         }));
     }
 
@@ -540,6 +638,7 @@ impl Composer {
             "escape" => self.escape(window, cx),
             "c" if shortcut => self.show(Field::Cc, window, cx),
             "b" if shortcut => self.show(Field::Bcc, window, cx),
+            "a" if shortcut => self.attach(window, cx),
             "enter"
                 if self
                     .confirm
@@ -876,7 +975,26 @@ impl Composer {
                         .test_support(),
                 );
         }
-        let ready = self.has_recipient(cx) && !self.waiting;
+        let problem = self.files.problem();
+        let ready = self.has_recipient(cx) && !self.waiting && problem.is_none();
+        // The first thing that keeps the message from going out.
+        let note = match (&self.note, problem, self.waiting) {
+            (Some(note), _, _) => Some((note.clone(), p.red)),
+            (None, Some(problem), _) => {
+                // Grey while files load. A file that did not load is an error.
+                let has = |loading: bool| {
+                    self.files.files().iter().any(|f| match f.source {
+                        crate::attach::Source::Loading { .. } => loading,
+                        crate::attach::Source::Failed(_) => !loading,
+                        _ => false,
+                    })
+                };
+                let color = if has(true) && !has(false) { p.text_tertiary } else { p.red };
+                Some((problem, color))
+            }
+            (None, None, true) => Some(("Loading the original…".to_string(), p.text_tertiary)),
+            (None, None, false) => None,
+        };
         footer
             .child(
                 text_button("compose-close", "Close", p)
@@ -884,14 +1002,21 @@ impl Composer {
                     .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     .test_support(),
             )
+            .child(
+                attach_ui::attach_button("compose-attach", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.attach(window, cx)))
+                    .test_support(),
+            )
             .child(div().flex_1())
-            .when(self.waiting, |footer| {
-                footer.child(
-                    div()
-                        .text_color(p.text_tertiary)
-                        .child("Loading the original…"),
-                )
-            })
+            .children(note.map(|(note, color)| {
+                div()
+                    .id("compose-note")
+                    .min_w_0()
+                    .truncate()
+                    .text_color(color)
+                    .child(note)
+                    .test_support()
+            }))
             .child(
                 div()
                     .text_size(theme::TEXT_MINI)
@@ -986,30 +1111,22 @@ impl Render for Composer {
                 )
         });
 
-        // A forward that cannot take the attachments of the original says so.
-        let missing = (!self.missing.is_empty()).then(|| {
-            let names = self.missing.join(", ");
+        // The files, in the layout below the body.
+        let files = (!self.files.is_empty()).then(|| {
             div()
-                .id("compose-missing-attachments")
-                .flex()
+                .id("compose-files")
                 .flex_none()
-                .items_center()
-                .gap_2()
                 .px(PADDING_X)
                 .py(px(8.))
                 .border_t_1()
                 .border_color(p.border)
-                .text_color(p.text_secondary)
-                .child(
-                    Icon::empty()
-                        .path("icons/paperclip.svg")
-                        .size_4()
-                        .flex_none()
-                        .text_color(p.yellow),
-                )
-                .child(div().min_w_0().truncate().child(format!(
-                    "Fax cannot forward attachments yet. Not included: {names}"
-                )))
+                .child(attach_ui::render(
+                    &self.files,
+                    "compose-file",
+                    p,
+                    cx,
+                    Self::remove_file,
+                ))
                 .test_support()
         });
 
@@ -1029,6 +1146,10 @@ impl Render for Composer {
             .on_action(cx.listener(|this, _: &IndentInline, window, cx| this.tab(1, window, cx)))
             .on_action(cx.listener(|this, _: &OutdentInline, window, cx| this.tab(-1, window, cx)))
             .on_key_down(cx.listener(Self::key_down))
+            // Files dropped outside the body. The body takes its own drops.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.attach_paths(paths.paths().to_vec(), window, cx)
+            }))
             .child(
                 div()
                     .flex()
@@ -1042,7 +1163,7 @@ impl Render for Composer {
                     .overflow_hidden()
                     .child(header)
                     .child(body)
-                    .children(missing)
+                    .children(files)
                     .children(link)
                     .child(self.render_footer(p, cx)),
             )
@@ -1306,6 +1427,8 @@ mod tests {
                 text: "Hi there\n\n-- \nAnn Lee".into(),
                 html: "<p style=\"margin:0 0 12px\">Hi there</p><br><div><p>Ann Lee</p></div>"
                     .into(),
+                inline: Vec::new(),
+                files: Vec::new(),
             })]
         );
     }
