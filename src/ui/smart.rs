@@ -111,7 +111,7 @@ impl Fax {
     fn smart_changed(&mut self, cx: &mut Context<Self>) {
         self.smart.store.save();
         self.load_examples(cx);
-        if self.fixture.is_some() {
+        if self.fixture.is_some() && self.jev_key().is_some() {
             self.demo_answers();
         } else {
             self.triage_unsorted(cx);
@@ -121,8 +121,11 @@ impl Fax {
 
     /// Load the texts of the examples that this session does not have. Each one is a
     /// `messages.get` (60 units) under the budget of background work. Demo mode takes
-    /// them from the fixture.
+    /// them from the fixture. Without a Jev key, the filters send no request.
     pub(super) fn load_examples(&mut self, cx: &mut Context<Self>) {
+        if self.jev_key().is_none() {
+            return;
+        }
         let missing: Vec<String> = self
             .smart
             .store
@@ -683,6 +686,27 @@ impl Fax {
                 ))
             });
         let mut items = vec![title.into_any_element()];
+        if self.jev_key().is_none() {
+            items.push(
+                div()
+                    .id("smart-jev-off")
+                    .flex()
+                    .gap_1()
+                    .px_2()
+                    .pb_1()
+                    .cursor_pointer()
+                    .text_color(p.text_tertiary)
+                    .child("Smart filters need Jev.")
+                    .child(
+                        div()
+                            .text_color(p.text_secondary)
+                            .hover(|style| style.text_color(p.text))
+                            .child("Add key"),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.open_jev(window, cx)))
+                    .into_any_element(),
+            );
+        }
         for filter in &self.smart.store.filters {
             let view = View::Smart(filter.id);
             let color = match filter.mode {

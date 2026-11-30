@@ -92,6 +92,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `smart-new` | A new smart filter from an open thread, with a name typed and the chip that makes a label with that name |
 | `smart-editor` | The editor of "Trips" (`⇧M`): description, example, mode and label |
 | `smart-not-this` | "Not this" (`n`) on a wrong match of "Trips": the thread leaves, and the notice with Undo |
+| `smart-jev-off` | The smart filters after the Jev key was removed: the section says that they need Jev |
 | `label-create` | The label picker with a name that no label has: the row "Create label" |
 | `label-created` | That label after Enter: on the thread, in the sidebar, and the notice with Undo |
 | `label-new` | The dialog for a new label (`⇧L`) with a nested name and the colors |

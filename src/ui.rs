@@ -1473,6 +1473,7 @@ impl Fax {
         }
         // The smart filters wait for the texts of their examples, so that a mail
         // gets one request for the triage and the filters.
+        self.load_examples(cx);
         if self.smart.loading {
             return;
         }
@@ -5268,6 +5269,26 @@ mod tests {
                 // A missing answer is no match, so the filter is not asked again.
                 let answer = fax.cache.answers("a", "a-1").unwrap()[&1];
                 assert_eq!((answer.revision, answer.probability), (4, 0.0));
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn without_a_jev_key_smart_filters_send_no_request(cx: &mut TestAppContext) {
+        let (_, fax) = with_filter(cx);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.smart.store.filters[0].add_example(crate::smart::Example {
+                    thread_id: "a".into(),
+                    message_id: "a-9".into(),
+                    matches: true,
+                });
+                assert!(fax.jev_key().is_none());
+                fax.load_examples(cx);
+                assert!(!fax.smart.loading);
+                fax.setup.demo_key = Some(crate::config::KeySource::Keychain);
+                fax.load_examples(cx);
+                assert!(fax.smart.loading);
             })
         });
     }

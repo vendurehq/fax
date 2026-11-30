@@ -534,6 +534,10 @@ pub const SCENES: &[Scene] = &[
         name: "smart-not-this",
         steps: &[Filters, Filter(1), Open("club"), Press("n")],
     },
+    Scene {
+        name: "smart-jev-off",
+        steps: &[Filters, JevOff],
+    },
     // Setup: the screen without a Google client, and the Jev key.
     Scene {
         name: "setup",

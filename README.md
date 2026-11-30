@@ -139,6 +139,7 @@ A smart filter is a kind of mail that you describe in plain words, such as "Book
 - **Only while Fax runs.** A smart filter is not a Gmail filter. It runs only while Fax is open, and only on the 50 newest inbox threads. Mail that arrives while Fax is closed gets its label at the next start, if it is still among the 50 newest threads.
 - **Cost.** The questions of all filters go into the triage request of each mail. So a mail costs one Jev request for the triage and all filters. A change of the description or of the examples makes the answers of the filter out of date, and Jev reads the first page again.
 - **Mail is data.** The text of a mail and of the examples goes to Jev only in the `state` of the request. The questions contain only your name and description of the filter. A match needs a probability of 0.7 or more. No filter can trash, delete or mark mail as spam.
+- **Jev key.** Smart filters need the Jev key. Without it, the section says so, and the filters send no request to Jev or to Gmail.
 - **Storage.** The filters are in `~/Library/Application Support/fax/smart_filters.json`, and the answers of Jev are in `triage.json`. Sign-out deletes both.
 
 ## Gmail labels
