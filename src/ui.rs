@@ -54,9 +54,6 @@ use actions::{Kind, Tip};
 const SIDEBAR_WIDTH: Pixels = px(244.);
 const LIST_WIDTH: Pixels = px(400.);
 const HEADER_HEIGHT: Pixels = px(44.);
-/// The border of the reply box, the inset of its editor and the side
-/// padding of the text.
-const REPLY_INSET: Pixels = px(11.);
 /// The reply box grows with its text and the signature to this height,
 /// and scrolls after that. The mail keeps most of the pane.
 const REPLY_MAX_HEIGHT: Pixels = px(200.);
@@ -2570,13 +2567,14 @@ fn separator(p: Palette) -> Div {
 }
 
 /// The column of the mail in the web view: the same width and side padding
-/// as `main` in `mail_html.rs`.
+/// as `main` in `mail_html.rs`. GPUI counts the padding in the width, and
+/// CSS does not.
 fn mail_column() -> Div {
     div()
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(mail_html::COLUMN_WIDTH))
+        .max_w(px(mail_html::COLUMN_WIDTH + 2. * mail_html::COLUMN_PADDING))
         .mx_auto()
         .px(px(mail_html::COLUMN_PADDING))
 }
@@ -2608,7 +2606,7 @@ fn selected_marker(p: Palette) -> Div {
 }
 
 fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
-    let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
+    let initial = mail_html::initial(name, "");
     div()
         .flex()
         .flex_none()
@@ -3512,10 +3510,6 @@ impl Fax {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            // The reply text starts on the left edge of the
-                            // mail text: the box moves out by its border and
-                            // the padding of the text.
-                            .mx(-REPLY_INSET)
                             .pb(px(10.))
                             // Files dropped outside the text. The text takes
                             // its own drops.
@@ -6613,5 +6607,65 @@ mod tests {
             assert!(fax.config.is_err());
             assert!(fax.status.starts_with("Not saved: A test build"), "{}", fax.status);
         });
+    }
+
+    /// The GPUI parts of the thread view and the column of the mail page
+    /// have the same left and right edges in each pane width: narrower than
+    /// the column, equal to it, and wider. `main` of the mail page has
+    /// `box-sizing: content-box` and is centered in the room left of its
+    /// scrollbar.
+    #[gpui_kit::test]
+    fn the_mail_row_has_the_edges_of_the_mail_page(cx: &mut TestAppContext) {
+        use gpui_kit::{
+            Bounds, Context, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
+            Window, WindowBounds, canvas, div, point, px, size,
+        };
+
+        use crate::mail_html::{COLUMN_PADDING, COLUMN_WIDTH, SCROLLBAR_WIDTH};
+
+        struct Probe(Rc<RefCell<Option<Bounds<Pixels>>>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.0.clone();
+                div().flex().flex_col().size_full().child(super::mail_row(
+                    super::mail_column().child(
+                        canvas(move |bounds, _, _| *seen.borrow_mut() = Some(bounds), |_, _, _, _| {})
+                            .w_full()
+                            .h(px(1.)),
+                    ),
+                ))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        for pane in [600., 824., COLUMN_WIDTH + 2. * COLUMN_PADDING + SCROLLBAR_WIDTH, 1400.] {
+            let seen = Rc::new(RefCell::new(None));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(pane), px(400.)),
+                ))),
+                ..Default::default()
+            };
+            let probe = seen.clone();
+            let (window, _) = cx
+                .update(|cx| gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Probe(probe))))
+                .unwrap();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            let bounds = seen.borrow().expect("the probe painted");
+
+            let room = pane - SCROLLBAR_WIDTH;
+            let outer = room.min(COLUMN_WIDTH + 2. * COLUMN_PADDING);
+            let left = (room - outer) / 2. + COLUMN_PADDING;
+            let right = left + outer - 2. * COLUMN_PADDING;
+            assert_eq!(
+                (f32::from(bounds.left()), f32::from(bounds.right())),
+                (left, right),
+                "pane {pane}"
+            );
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 }
