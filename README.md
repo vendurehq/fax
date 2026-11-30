@@ -69,6 +69,7 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
   `outcome` is `done`, `failed`, `replaced` (a newer sync began) or `signed out`. Start Fax from a terminal to see them.
 - **Attachments.** The list rows show a paperclip from the data that the list already loads: the `Content-Type` header of each message (`multipart/mixed`), which the headers fetch asks for at no extra cost. A bodies fetch knows the parts, so the paperclip then shows only for a real attachment. Open and Save load the bytes with one `messages.attachments.get` (20 units). A part whose bytes came with the message costs nothing.
 - **Inline images.** An open HTML mail that shows `cid:` images loads each image once with `messages.attachments.get` (20 units), one after the other, after its bodies. A thread with n such images costs 120 + 20 × n units. A thread with bodies that are there already loads no bodies again.
+- **Attached files.** A message without files goes to `messages.send` as JSON (100 units). A message with files or with images of the quote goes as one multipart upload to `upload/gmail/v1/users/me/messages/send` (100 units). A forward loads each attachment of the original with one `messages.attachments.get` (20 units), in the background. A forward of a mail with n attachments costs 120 + 20 × n units before the send.
 - **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
 
 ## Mail rendering
@@ -109,18 +110,19 @@ Press `c` or click the pen icon to write a new message.
 - **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh, up to 500 messages, the oldest first. A refresh that has more to read continues the next day. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file. Arrow keys select a suggestion. Enter or Tab adds it.
 - **Markdown.** Markdown that you type becomes formatting: `**bold**` or `__bold__`, `*italic*` or `_italic_`, `` `code` ``, `[text](url)` links, `#` headings, `-` and `1.` lists, `>` quotes and ```` ``` ```` code blocks. `⌘B`, `⌘I` and `⌘K` also format. Fax sends the body as HTML with a plain-text alternative. An underscore in a word, as in `snake_case`, stays as text.
 - **Signature.** Fax reads your default Gmail signature and puts it at the end of the body. In dark mode, it is on a white card. Press `⌘⇧S`, or select it and delete it, to leave it out of this message. If the signature loads after you opened the message, Fax adds it at the end, but not after you removed it. The sent mail has the signature HTML as you left it. The plain-text part has the signature as lines of text, with each link as `text (url)`.
+- **Attachments.** Click the paperclip in the footer, press `⌘⇧A` or drop files on the message to attach them. Each file shows as a chip below the body, with its name, its size and a remove button. Tab goes from chip to chip, and Backspace removes the chip that has the focus. Fax reads a file at the send, not at attach. If the file changed or is gone, Fax does not send and names the file. Links, folders and files that Fax cannot read are refused with a message. Gmail sends at most 25 MB of files in one message, and the raw message must be below 35 MiB. Above the limit, Fax says so before the send. Share large files from Google Drive in Gmail web. The mail has only the file name, never its folder.
 - **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
 
-The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
+The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. The reply box takes files as the composer does, with its own paperclip, `⌘⇧A` and drop. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
 ## Reply all and forward
 
 Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients. Each link has a random token of the page, as the attachment rows have. A link, a form or a refresh in the mail does not know it, so it cannot open a composer.
 
 - **Reply all** puts the sender, or the Reply-To address, and the other To addresses in To, and the Cc addresses in Cc. Your address and duplicates are removed. An answer to your own message goes to its To and Cc.
-- **Forward** has empty recipients and the subject `Fwd: …`. The original follows the header block "Forwarded message" with From, Date, Subject, To and Cc.
+- **Forward** has empty recipients and the subject `Fwd: …`. The original follows the header block "Forwarded message" with From, Date, Subject, To and Cc. The attachments of the original are chips that you can remove. Their bytes load in the background, and the footer says "Loading n attachments…" until they are there. Fax does not send before. A file that did not load must be removed before the send. A reply does not carry the attachments.
 - **Thread.** Each answer and each forward stays in the thread. It has the thread id, `In-Reply-To` and `References` of the message that it answers.
-- **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL.
+- **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL. A `cid:` image of the original that the mail view showed is in the quote, and goes with the answer as an inline part with its `Content-ID`. If you remove the image or the quote, the part is not sent.
 - **Partial thread.** While the bodies of the thread load, the composer says "Loading the original…" and does not send.
 
 ## Thread actions
@@ -156,6 +158,7 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘⇧O` | Open or close the quoted original |
+| `⌘⇧A` | Attach files to the message or the reply |
 | `⌘R` | Sync |
 | `Esc` | Leave the text field |
 
@@ -163,7 +166,8 @@ In a new message:
 
 | Key | Action |
 | --- | --- |
-| `Tab` / `⇧Tab` | Next or previous field: To, Cc, Bcc, Subject, body. In the body, they indent list items |
+| `Tab` / `⇧Tab` | Next or previous field: To, Cc, Bcc, Subject, body, file chips. In the body, they indent list items |
+| `⌫` | On a file chip: remove the file |
 | `⌘⇧C` / `⌘⇧B` | Show Cc or Bcc |
 | `⌘B` / `⌘I` / `⌘E` | Bold, italic or inline code |
 | `⌘K` | Add, change or remove a link. Enter applies it. With no selection, the URL becomes the link text |
@@ -173,10 +177,12 @@ In a new message:
 
 - Fax loads the 50 newest threads of the inbox or of a label. Their bodies load when you open them.
 - Fax does not create or delete labels.
-- Fax does not send attachments. It does not show a preview of an attachment in the app.
+- Fax does not show a preview of an attachment in the app. It does not attach a file as a Google Drive link.
+- A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
+- A `cid:` image that loads after the answer opened is not in its quote.
+- An attachment of a forward that did not load has no retry. Remove it, or forward again.
 - Fax does not search.
 - Fax does not save drafts. A closed message is gone.
-- A forward does not include the attachments of the original mail. The composer names them.
 
 ## Development
 
