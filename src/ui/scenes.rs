@@ -994,7 +994,13 @@ impl Fax {
                 Some(_) => Some(cx.update(|window, _| hide(window).and(ns_view(window)))??),
                 None => None,
             };
-            let draw = || view.map(draw).unwrap_or_default();
+            // After each frame: stop at once when the capture has the focus.
+            let draw = || {
+                if let Some(view) = view {
+                    draw(view);
+                    crate::focus_guard::check(view, progress.load(Ordering::Relaxed));
+                }
+            };
             draw();
             let checks = Checks::default();
             let mut reported = false;
@@ -1464,7 +1470,7 @@ fn ns_view(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
     Ok(handle.ns_view.as_ptr().cast())
 }
 
-fn ns_window(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
+pub(crate) fn ns_window(window: &Window) -> Result<*mut objc2::runtime::AnyObject> {
     let view = ns_view(window)?;
     // SAFETY: the live view of this window, on the main thread.
     Ok(unsafe { objc2::msg_send![view, window] })
