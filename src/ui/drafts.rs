@@ -1080,11 +1080,9 @@ impl Fax {
             .h(px(36.))
             .pl(px(12.))
             .pr(px(4.))
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border_strong)
+            .rounded(theme::RADIUS_12)
             .bg(p.menu)
-            .shadow_lg()
+            .shadow(p.overlay_shadow())
             .child(text)
             .child(
                 button("discard-cancel", "Cancel")
