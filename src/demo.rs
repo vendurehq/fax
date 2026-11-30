@@ -62,6 +62,7 @@ fn at(days: i64, hour: u32, minute: u32) -> i64 {
 struct Mail {
     from: (&'static str, &'static str),
     to: &'static str,
+    cc: &'static str,
     subject: &'static str,
     date: i64,
     body: &'static str,
@@ -90,6 +91,7 @@ fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
             from_name: mail.from.0.into(),
             from_email: mail.from.1.into(),
             to: mail.to.into(),
+            cc: mail.cc.into(),
             subject: mail.subject.into(),
             date: mail.date,
             snippet: mail.body.lines().next().unwrap_or_default().into(),
@@ -102,7 +104,11 @@ fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
                 .map(|l| l.to_string())
                 .collect(),
             rfc_id: format!("<{id}-{index}@example.com>"),
-            references: String::new(),
+            // Each message answers the one before it.
+            references: (0..index)
+                .map(|before| format!("<{id}-{before}@example.com>"))
+                .collect::<Vec<_>>()
+                .join(" "),
             reply_to: String::new(),
         })
         .collect();
@@ -121,6 +127,7 @@ fn mail(
     Mail {
         from,
         to: ME,
+        cc: "",
         subject,
         date,
         body,
@@ -181,6 +188,7 @@ const RECEIPT: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;colo
 
 const MAYA: (&str, &str) = ("Maya Okafor", "maya.okafor@example.com");
 const ALEX: (&str, &str) = ("Alex Morgan", ME);
+const THEO: &str = "Theo Brandt <theo.brandt@example.com>";
 
 const NEWSLETTER: &str = r#"<table width="100%" cellpadding="0" cellspacing="0" style="font-family:Georgia,serif;color:#1d1d1f">
 <tr><td style="padding:24px 0;border-bottom:3px solid #1d1d1f">
@@ -215,15 +223,19 @@ pub fn fixture() -> Fixture {
             "contract",
             &["L-clients"],
             vec![
-                mail(
-                    MAYA,
-                    "Contract review before Friday",
-                    at(2, 16, 5),
-                    "Hi Alex,\n\nThe draft contract for the Halden project is attached in the shared folder. \
-Can you read sections 4 and 7 before Friday? Section 7 has the new payment terms.\n\nThanks,\nMaya",
-                ),
                 Mail {
-                    to: "maya.okafor@example.com",
+                    cc: THEO,
+                    ..mail(
+                        MAYA,
+                        "Contract review before Friday",
+                        at(2, 16, 5),
+                        "Hi Alex,\n\nThe draft contract for the Halden project is attached in the shared folder. \
+Can you read sections 4 and 7 before Friday? Section 7 has the new payment terms.\n\nThanks,\nMaya",
+                    )
+                },
+                Mail {
+                    to: "Maya Okafor <maya.okafor@example.com>",
+                    cc: THEO,
                     ..mail(
                         ALEX,
                         "Re: Contract review before Friday",
@@ -234,6 +246,8 @@ Can you check with legal?\n\nAlex",
                 },
                 Mail {
                     unread: true,
+                    to: "Alex Morgan <alex.morgan@example.com>, Lena Fischer <lena.fischer@example.com>",
+                    cc: THEO,
                     ..mail(
                         MAYA,
                         "Re: Contract review before Friday",
@@ -283,12 +297,23 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
         thread(
             "invoice",
             &["L-clients"],
-            vec![mail(
-                ("Lena Fischer", "lena.fischer@example.com"),
-                "Invoice 2318: two items are wrong",
-                at(1, 15, 40),
-                "Hello Alex,\n\nInvoice 2318 lists the workshop twice. Please send a corrected invoice.\n\nLena",
-            )],
+            vec![
+                mail(
+                    ("Lena Fischer", "lena.fischer@example.com"),
+                    "Invoice 2318: two items are wrong",
+                    at(1, 15, 40),
+                    "Hello Alex,\n\nInvoice 2318 lists the workshop twice. Please send a corrected invoice.\n\nLena",
+                )
+                .with(vec![
+                    remote("1", "invoice-2318.pdf", "application/pdf", 92_000),
+                    remote(
+                        "2",
+                        "workshop-hours.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        21_000,
+                    ),
+                ]),
+            ],
         ),
         thread(
             "weekly",

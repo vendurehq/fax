@@ -18,11 +18,12 @@ use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
 use crate::editor::{self, Editor, EditorEvent, Parts};
-use crate::gmail::{self, Draft, Fetched, Gmail, Hold, Label, SPAM, TRASH, Thread, ThreadRef};
+use crate::gmail::{self, Fetched, Gmail, Hold, Label, SPAM, TRASH, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
 use crate::net::{self, Tally};
 use crate::oauth::{self, Auth};
+use crate::reply::{self, Respond};
 use crate::signature::Signature;
 use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
@@ -30,6 +31,7 @@ use crate::theme::{self, Palette, palette};
 mod actions;
 mod files;
 mod labels;
+mod respond;
 pub mod scenes;
 
 use actions::{Kind, Tip};
@@ -117,6 +119,8 @@ struct Compose {
     view: Entity<Composer>,
     /// A send of this message runs.
     sending: bool,
+    /// The message that the composer answers or forwards.
+    answer: Option<respond::Answer>,
     _events: Subscription,
 }
 
@@ -241,6 +245,8 @@ pub struct Fax {
     fixture: Option<Vec<Thread>>,
     /// A scene shows the hover actions of this row. A capture has no pointer.
     hovered: Option<String>,
+    /// Demo mode: the messages that the app would send. See `record`.
+    outbox: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -310,6 +316,7 @@ impl Fax {
             files: files::Files::default(),
             fixture: None,
             hovered: None,
+            outbox: Vec::new(),
             _subscriptions: subscriptions,
         };
         this.focus.focus(window, cx);
@@ -1217,20 +1224,25 @@ impl Fax {
         let signature = self.signature.clone();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
+        self.quotes_loaded(id, cx);
         if self.web.is_none() {
             let weak = cx.weak_entity();
             let async_cx = window.to_async(cx);
             // The handler runs on the main thread, outside of GPUI updates.
-            let on_file = move |url: String| {
+            // Each handler checks the token of the page and ignores other URLs.
+            let on_link = move |url: String| {
                 let weak = weak.clone();
                 async_cx
                     .spawn(async move |cx| {
-                        weak.update_in(cx, |this, window, cx| this.file_link(&url, window, cx))
+                        weak.update_in(cx, |this, window, cx| {
+                            this.file_link(&url, window, cx);
+                            this.mail_link(&url, window, cx);
+                        })
                             .ok();
                     })
                     .detach();
             };
-            self.web = WebView::build(mail_web_view(on_file), window, cx)
+            self.web = WebView::build(mail_web_view(on_link), window, cx)
                 .ok()
                 .map(|web| cx.new(|_| web));
         }
@@ -1339,6 +1351,7 @@ impl Fax {
             self.load_images(cx);
             self.load_mail(cx);
         }
+        self.quotes_loaded(&id, cx);
         cx.notify();
     }
 
@@ -1458,25 +1471,15 @@ impl Fax {
             return None;
         };
         let last = thread.last();
-        let to = if last.from_email == self.me {
-            last.to.clone()
-        } else if !last.reply_to.is_empty() {
-            last.reply_to.clone()
-        } else {
-            last.from_email.clone()
-        };
-        let subject = if last.subject.to_lowercase().starts_with("re:") {
-            last.subject.clone()
-        } else {
-            format!("Re: {}", last.subject)
-        };
-        let Parts { text, html, .. } = parts;
+        let (to, _) = reply::recipients(last, &self.my_addresses(), Respond::Reply);
+        let subject = reply::subject(Respond::Reply, &last.subject);
+        let (text, html) = parts.mail();
         let signature = self.signature.clone();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.focus.focus(window, cx);
         let reply = Outgoing {
-            to: vec![to],
+            to: reply::header_items(&to),
             cc: Vec::new(),
             bcc: Vec::new(),
             subject,
@@ -1486,9 +1489,13 @@ impl Fax {
         Some((reply, thread))
     }
 
-    fn open_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_compose(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Composer>> {
         if self.compose.is_some() {
-            return;
+            return None;
         }
         let contacts = self.contacts.clone();
         let suggest: Suggest = Rc::new(move |query| {
@@ -1513,11 +1520,13 @@ impl Fax {
             ComposerEvent::Close => this.close_compose(window, cx),
         });
         self.compose = Some(Compose {
-            view,
+            view: view.clone(),
             sending: false,
+            answer: None,
             _events: events,
         });
         cx.notify();
+        Some(view)
     }
 
     fn close_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1542,21 +1551,25 @@ impl Fax {
             return;
         }
         compose.sending = true;
+        // An answer and a forward stay in the thread of the original, as in
+        // Gmail web: the thread id, its headers and its subject.
+        let answer = compose
+            .answer
+            .as_ref()
+            .map(|answer| (answer.thread_id.clone(), answer.message.clone()));
+        let original = answer.as_ref().map(|(_, original)| original);
+        self.record(
+            &respond::draft(&message, original),
+            answer.as_ref().map(|(id, _)| id.as_str()),
+        );
         self.set_status("Sending…", cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let draft = Draft {
-                        to: &message.to,
-                        cc: &message.cc,
-                        bcc: &message.bcc,
-                        subject: &message.subject,
-                        body: &message.text,
-                        html: Some(&message.html),
-                        reply_to: None,
-                    };
-                    gmail.send(&draft, None)
+                    let original = answer.as_ref().map(|(_, original)| original);
+                    let draft = respond::draft(&message, original);
+                    gmail.send(&draft, answer.as_ref().map(|(id, _)| id.as_str()))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -1588,20 +1601,16 @@ impl Fax {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
+        self.record(
+            &respond::draft(&reply, Some(thread.last())),
+            Some(&thread.id),
+        );
         self.set_status("Sending…", cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let draft = Draft {
-                        to: &reply.to,
-                        cc: &reply.cc,
-                        bcc: &reply.bcc,
-                        subject: &reply.subject,
-                        body: &reply.text,
-                        html: Some(&reply.html),
-                        reply_to: Some(thread.last()),
-                    };
+                    let draft = respond::draft(&reply, Some(thread.last()));
                     gmail.send(&draft, Some(&thread.id))
                 })
                 .await;
@@ -1642,11 +1651,15 @@ impl Fax {
         match (key, modifiers.shift, selected) {
             ("j" | "down", false, _) => self.step(1, window, cx),
             ("k" | "up", false, _) => self.step(-1, window, cx),
-            ("c", false, _) => self.open_compose(window, cx),
+            ("c", false, _) => {
+                self.open_compose(window, cx);
+            }
             ("z", false, _) => self.undo(window, cx),
             ("r", false, Some(_)) => {
                 self.reply.update(cx, |reply, cx| reply.focus(window, cx));
             }
+            ("a", false, Some(_)) => self.respond(Respond::ReplyAll, None, window, cx),
+            ("f", false, Some(_)) => self.respond(Respond::Forward, None, window, cx),
             ("l", false, Some(_)) => self.open_labels(window, cx),
             ("v", false, Some(_)) => self.open_files(window, cx),
             (key, shift, Some(id)) => {
@@ -1747,9 +1760,10 @@ fn triage_thread(
 }
 
 /// A web view for untrusted mail: no JavaScript, and links open in the
-/// default browser instead of in the view. A link to an attachment goes to
-/// `on_file`, which checks the token of the page.
-fn mail_web_view(on_file: impl Fn(String) + 'static) -> WebViewBuilder<'static> {
+/// default browser instead of in the view. A link to an attachment and a
+/// `fax:` link of a message header go to `on_link`, which checks the token
+/// of the page.
+fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> {
     fn open_outside(url: &str) -> bool {
         let external = ["http://", "https://", "mailto:"]
             .iter()
@@ -1762,8 +1776,8 @@ fn mail_web_view(on_file: impl Fn(String) + 'static) -> WebViewBuilder<'static> 
     WebViewBuilder::new()
         .with_javascript_disabled()
         .with_navigation_handler(move |url| {
-            if url.starts_with("fax-attachment:") {
-                on_file(url);
+            if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
+                on_link(url);
                 return false;
             }
             !open_outside(&url)
@@ -2269,9 +2283,13 @@ impl Fax {
                             .font_weight(theme::WEIGHT_MEDIUM)
                             .child(account),
                     )
-                    .child(icon_button("compose", "square-pen", p).on_click(
-                        cx.listener(|this, _, window, cx| this.open_compose(window, cx)),
-                    )),
+                    .child(
+                        icon_button("compose", "square-pen", p).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.open_compose(window, cx);
+                            },
+                        )),
+                    ),
             )
             .child(
                 div()
@@ -2632,13 +2650,29 @@ impl Fax {
                             cx.notify();
                         })),
                 )
-                .child(
-                    icon_button("reply", "corner-up-left", p).on_click(cx.listener(
+                .child(with_tip(
+                    icon_button("reply", "reply", p).on_click(cx.listener(
                         |this, _, window, cx| {
                             this.reply.update(cx, |reply, cx| reply.focus(window, cx));
                         },
                     )),
-                ),
+                    "Reply",
+                    "R",
+                ))
+                .child(with_tip(
+                    icon_button("reply-all", "reply-all", p).on_click(cx.listener(
+                        |this, _, window, cx| this.respond(Respond::ReplyAll, None, window, cx),
+                    )),
+                    "Reply all",
+                    "A",
+                ))
+                .child(with_tip(
+                    icon_button("forward", "forward", p).on_click(cx.listener(
+                        |this, _, window, cx| this.respond(Respond::Forward, None, window, cx),
+                    )),
+                    "Forward",
+                    "F",
+                )),
         )
         .child(mail_row(
             mail_column()
@@ -2824,6 +2858,7 @@ mod tests {
                 rfc_id: String::new(),
                 references: String::new(),
                 reply_to: String::new(),
+                cc: String::new(),
                 attachments: Vec::new(),
                 has_attachment: false,
             }],
@@ -3535,7 +3570,9 @@ mod tests {
             })
         });
         cx.update(|cx| reply.update(cx, |reply, cx| reply.send(cx)));
-        let parts = parts.take().expect("the reply box gives its parts");
+        let mut parts = parts.take().expect("the reply box gives its parts");
+        // The tests of the signature do not look at the quote.
+        parts.quote = None;
         cx.update_window(window, |_, window, cx| {
             fax.update(cx, |fax, cx| fax.take_reply(parts, window, cx))
         })
@@ -3577,7 +3614,7 @@ mod tests {
         assert_eq!(
             reply,
             compose::Outgoing {
-                to: vec!["ann@example.com".into()],
+                to: vec!["Ann Lee <ann@example.com>".into()],
                 cc: vec![],
                 bcc: vec![],
                 subject: "Re: Subject a".into(),
@@ -3613,6 +3650,244 @@ mod tests {
         let (reply, thread) = take_reply(cx, window, &fax).unwrap();
         assert_eq!(reply.text, "Hi\n\n-- \nAnn Lee");
         assert_eq!(thread.id, "b");
+    }
+
+    /// Give "a" two messages: Ann wrote to the user and Bob, with Cy in Cc,
+    /// and the user answered Ann. Keep each message that the app sends.
+    fn conversation(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) {
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                fax.me = "me@example.com".into();
+                let thread = &mut fax.threads[0];
+                let first = &mut thread.messages[0];
+                first.to = "me@example.com, Bob <bob@example.com>".into();
+                first.cc = "Cy <cy@example.com>".into();
+                first.rfc_id = "<a1@example.com>".into();
+                first.attachments = vec![crate::gmail::Attachment {
+                    part_id: "1".into(),
+                    name: "plan.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    size: 4,
+                    content_id: None,
+                    inline: false,
+                    body: crate::gmail::AttachmentBody::Id("x".into()),
+                }];
+                let mut second = first.clone();
+                second.id = "a-2".into();
+                (second.from_name, second.from_email) = ("Me".into(), "me@example.com".into());
+                second.to = "Ann Lee <ann@example.com>".into();
+                second.cc = String::new();
+                second.rfc_id = "<a2@example.com>".into();
+                second.references = "<a1@example.com>".into();
+                second.subject = "Re: Subject a".into();
+                second.attachments = Vec::new();
+                thread.messages.push(second);
+                fax.fixture = Some(Vec::new());
+            })
+        });
+    }
+
+    fn outbox(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Vec<String> {
+        cx.read(|cx| fax.read(cx).outbox.clone())
+    }
+
+    /// A click on a link of the mail view.
+    fn answer_link(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, fax: &gpui_kit::Entity<Fax>, url: String) {
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.mail_link(&url, window, cx))
+        })
+        .unwrap();
+    }
+
+    /// The link of a control of a message header: `path` is `<kind>/<id>`.
+    fn page_link(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>, path: &str) -> String {
+        cx.read(|cx| format!("fax:{}/{path}", fax.read(cx).files.token))
+    }
+
+    #[gpui_kit::test]
+    fn only_the_controls_of_the_page_open_a_composer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let composer = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).compose.is_some());
+        let old = page_link(cx, &fax, "forward/a-1");
+        // A link or a refresh of the mail does not know the token.
+        answer_link(cx, window, &fax, "fax:forward/a-1".into());
+        answer_link(cx, window, &fax, format!("fax:{}/forward/a-1", "0".repeat(32)));
+        answer_link(cx, window, &fax, "fax:/forward/a-1".into());
+        assert!(!composer(cx));
+        // A new page has a new token, and the old one does nothing.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.load_mail(cx)));
+        answer_link(cx, window, &fax, old);
+        assert!(!composer(cx));
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        assert!(composer(cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_quotes_the_newest_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let parts: Rc<RefCell<Option<Parts>>> = Rc::default();
+        let reply = cx.read(|cx| fax.read(cx).reply.clone());
+        let _output = cx.update(|cx| {
+            let parts = parts.clone();
+            cx.subscribe(&reply, move |_, event: &EditorEvent, _| {
+                if let EditorEvent::Output(output) = event {
+                    *parts.borrow_mut() = Some(output.clone());
+                }
+            })
+        });
+        cx.update(|cx| reply.update(cx, |reply, cx| reply.send(cx)));
+        let parts = parts.take().unwrap();
+        let (reply, _) = cx
+            .update_window(window, |_, window, cx| {
+                fax.update(cx, |fax, cx| fax.take_reply(parts, window, cx))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(reply.text.starts_with("Hi\n\nOn "), "{}", reply.text);
+        assert!(
+            reply
+                .text
+                .ends_with(" Ann Lee <ann@example.com> wrote:\n\n> First line\n> Second line")
+        );
+        assert!(reply.html.contains("<blockquote class=\"gmail_quote\""));
+    }
+
+    #[gpui_kit::test]
+    fn reply_all_answers_the_message_of_its_control(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        // The control of the first message.
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
+        let (to, cc, subject) = cx.read(|cx| {
+            let composer = fax.read(cx).compose.as_ref().unwrap().view.read(cx);
+            composer.recipients(cx)
+        });
+        assert_eq!(to, ["Ann Lee <ann@example.com>", "Bob <bob@example.com>"]);
+        assert_eq!(cc, ["Cy <cy@example.com>"]);
+        assert_eq!(subject, "Re: Subject a");
+        input(cx, window, "Sounds good");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        for line in [
+            "threadId: a\r\n",
+            "To: Ann Lee <ann@example.com>, Bob <bob@example.com>\r\n",
+            "Cc: Cy <cy@example.com>\r\n",
+            "Subject: Re: Subject a\r\n",
+            "In-Reply-To: <a1@example.com>\r\nReferences: <a1@example.com>\r\n",
+            "Sounds good\n\nOn ",
+            "> First line\n> Second line",
+        ] {
+            assert!(sent[0].contains(line), "{line:?} in {}", sent[0]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn keys_answer_the_newest_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        // The newest message is from the user, so a reply all goes to its recipients.
+        press(cx, window, "a");
+        let (to, cc, _) = cx.read(|cx| {
+            fax.read(cx)
+                .compose
+                .as_ref()
+                .unwrap()
+                .view
+                .read(cx)
+                .recipients(cx)
+        });
+        assert_eq!(
+            (to, cc),
+            (vec!["Ann Lee <ann@example.com>".to_string()], vec![])
+        );
+        // An answer without text closes without a question.
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+
+        press(cx, window, "f");
+        let (to, _, subject) = cx.read(|cx| {
+            fax.read(cx)
+                .compose
+                .as_ref()
+                .unwrap()
+                .view
+                .read(cx)
+                .recipients(cx)
+        });
+        assert!(to.is_empty());
+        assert_eq!(subject, "Fwd: Re: Subject a");
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        for line in [
+            "threadId: a\r\n",
+            "To: zed@example.com\r\n",
+            "Subject: Fwd: Re: Subject a\r\n",
+            "In-Reply-To: <a2@example.com>\r\nReferences: <a1@example.com> <a2@example.com>\r\n",
+            "---------- Forwarded message ---------\nFrom: Me <me@example.com>\nDate: ",
+            "To: Ann Lee <ann@example.com>\n\n\nFirst line\nSecond line",
+        ] {
+            assert!(sent[0].contains(line), "{line:?} in {}", sent[0]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_forward_says_that_the_attachments_are_not_included(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from("compose-missing-attachments"))
+                    .is_some()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_waits_for_the_bodies_of_the_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_listed(vec![listed("a", "2")], vec![fetched("a", "2", false)], cx)
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "f");
+        let waiting = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                fax.read(cx)
+                    .compose
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .waiting()
+            })
+        };
+        assert!(waiting(cx));
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.thread_loaded(fetched("a", "2", true), fax.epoch, cx)
+            })
+        });
+        assert!(!waiting(cx));
+        assert!(cx.read(|cx| fax.read(cx).reply.read(cx).quoted()));
     }
 
     #[gpui_kit::test]
