@@ -42,6 +42,7 @@ pub mod scenes;
 mod search;
 mod select;
 mod smart;
+mod smart_log;
 mod setup;
 
 use actions::{Kind, Tip};
@@ -459,6 +460,7 @@ impl Fax {
         self.gmail = Some(gmail.clone());
         self.cache = TriageStore::load();
         self.smart.store = crate::smart::SmartStore::load();
+        self.smart.log = crate::smart_log::Log::load();
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -555,6 +557,7 @@ impl Fax {
             // The triage results and the smart filters belong to the account.
             self.cache.delete();
             self.smart.store.delete();
+            self.smart.log.delete();
         }
         self.cache = TriageStore::default();
         self.smart = smart::Smart::default();
@@ -1565,6 +1568,7 @@ impl Fax {
                 let triage = asked.triage;
                 self.cache.insert(&thread.id, &thread.last().id, triage);
                 self.take_answers(thread, &asked);
+                self.log_acts(&thread.id, &asked.done);
                 self.cache.save();
                 // The answer is for the newest message of the job. The thread can leave
                 // the list, or get a newer message, while Jev works.
@@ -1926,16 +1930,11 @@ impl Fax {
         let Some(thread) = self.threads.iter_mut().chain(stored).find(|t| t.id == id) else {
             return;
         };
-        for message in &mut thread.messages {
-            message
-                .label_ids
-                .retain(|label| !change.remove.contains(label));
-            for label in &change.add {
-                if !message.label_ids.contains(label) {
-                    message.label_ids.push(label.clone());
-                }
-            }
-        }
+        // `apply` also keeps the unread mark in step with the label.
+        thread.apply(&gmail::Op::Labels {
+            add: change.add.clone(),
+            remove: change.remove.clone(),
+        });
         self.stale(id);
     }
 
@@ -2162,6 +2161,10 @@ impl Fax {
             self.picker_key(key, window, cx);
             return cx.stop_propagation();
         }
+        if self.smart.log_view.is_some() {
+            self.log_key(key, cx);
+            return cx.stop_propagation();
+        }
         if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
             return cx.stop_propagation();
         }
@@ -2185,6 +2188,7 @@ impl Fax {
             ("l", false, Some(_)) => self.open_labels(window, cx),
             ("m", false, Some(_)) => self.open_more_like_this(cx),
             ("m", true, _) => self.edit_view_filter(window, cx),
+            ("h", true, _) => self.open_log(cx),
             ("n", false, Some(_)) => self.not_this(window, cx),
             ("l", true, _) => self.open_label_dialog(label_edit::Mode::Create, window, cx),
             ("r", true, _) if self.view_label().is_some() => {
@@ -2239,6 +2243,9 @@ impl Fax {
         }
         if self.filter_list.is_some() {
             return self.close_filters(window, cx);
+        }
+        if self.smart.log_view.is_some() {
+            return self.close_log(window, cx);
         }
         if self.close_editor(window, cx) {
             return;
@@ -2301,6 +2308,8 @@ struct Asked {
     answers: HashMap<u32, f64>,
     /// The filters whose actions Fax did.
     acted: HashSet<u32>,
+    /// The acts of each filter that changed the thread, for the log.
+    done: Vec<(u32, Vec<crate::smart::Act>)>,
     change: Change,
 }
 
@@ -2351,15 +2360,27 @@ fn triage_thread(
                 .cloned(),
         );
     }
-    let mut acted = HashSet::new();
+    // A mail can hide itself only when Jev says that it needs no action, and when
+    // its sender is the sender of an example of the filter.
+    let (mut acted, mut done) = (HashSet::new(), Vec::new());
     for filter in &job.filters {
-        for act in crate::smart::decide(filter, answers.get(&filter.id).copied()) {
-            if let crate::smart::Act::Label(label) = act {
-                acted.insert(filter.id);
-                if !thread.has_label(&label) && !add.contains(&label) {
-                    add.push(label);
-                }
-            }
+        let may_hide = !triage.needs_action()
+            && crate::smart::known_sender(filter, texts, &message.from_email);
+        let acts = crate::smart::decide(filter, answers.get(&filter.id).copied(), may_hide);
+        if !acts.iter().any(|act| *act != crate::smart::Act::Show) {
+            continue;
+        }
+        acted.insert(filter.id);
+        let has = |label: &str| {
+            (thread.has_label(label) || add.iter().any(|l| l == label))
+                && !remove.iter().any(|l| l == label)
+        };
+        let effective = crate::smart::effective(&acts, has);
+        let (more, less) = crate::smart::changes(&effective);
+        add.extend(more);
+        remove.extend(less);
+        if !effective.is_empty() {
+            done.push((filter.id, effective));
         }
     }
     // The user took the thread out of the inbox while Jev read it.
@@ -2373,6 +2394,7 @@ fn triage_thread(
             revisions,
             answers,
             acted: HashSet::new(),
+            done: Vec::new(),
             change: none,
         });
     }
@@ -2382,6 +2404,7 @@ fn triage_thread(
         revisions,
         answers,
         acted,
+        done,
         change: Change { add, remove },
     })
 }
@@ -3558,6 +3581,7 @@ impl Render for Fax {
             .children(self.render_files(p, cx))
             .children(self.render_smart_picker(p, cx))
             .children(self.render_smart_editor(p, cx))
+            .children(self.render_log(p, cx))
             .children(self.render_jev(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))
@@ -3903,6 +3927,7 @@ mod tests {
             revisions: Default::default(),
             answers: Default::default(),
             acted: Default::default(),
+            done: Default::default(),
             change,
         }
     }
@@ -5218,6 +5243,87 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_filter_hides_only_mail_of_a_known_sender_and_the_log_undoes_it(cx: &mut TestAppContext) {
+        let (window, fax) = with_filter(cx);
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                for thread in &mut fax.threads {
+                    thread.messages[0].unread = true;
+                    thread.messages[0].label_ids.push("UNREAD".into());
+                }
+                // A stranger, whose mail says what the example says.
+                fax.threads[1].messages[0].from_email = "mallory@other.example.com".into();
+                let example = &fax.threads[0].messages[0];
+                fax.smart.texts = Arc::new(crate::smart::Texts::from([(
+                    example.id.clone(),
+                    crate::smart::ExampleText::of(example),
+                )]));
+                fax.smart.store.filters[0].add_example(crate::smart::Example {
+                    thread_id: "a".into(),
+                    message_id: "a-1".into(),
+                    matches: true,
+                });
+                fax.cache.set_answer("b", "b-1", 1, answer(0.99, false));
+                fax.cache.set_answer("c", "c-1", 1, answer(0.8, false));
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_view(View::Smart(1), cx);
+                fax.edit_view_filter(window, cx);
+                let editor = fax.smart.editor.as_mut().unwrap();
+                editor.mode = crate::smart::Mode::On;
+                editor.label = Some("L2".into());
+                (editor.star, editor.skip_inbox, editor.mark_read) = (true, true, true);
+                fax.save_editor(window, cx);
+                fax.set_view(View::Inbox, cx);
+            })
+        })
+        .unwrap();
+        let find = |fax: &Fax, id: &str| {
+            let stored = fax.store.values().map(|s| &s.thread);
+            fax.threads.iter().chain(stored).find(|t| t.id == id).unwrap().clone()
+        };
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // The example is the mail of a known sender at 1.0: it is hidden.
+            let a = find(fax, "a");
+            assert!(a.has_label("L2") && a.has_label("STARRED"));
+            assert!(!a.has_label("INBOX") && !a.has_label("UNREAD"));
+            assert!(!fax.listed.iter().any(|r| r.id == "a"));
+            // The stranger at 0.99 and the known sender at 0.8 get the label and the
+            // star, and stay in the inbox, unread.
+            for id in ["b", "c"] {
+                let thread = find(fax, id);
+                assert!(thread.has_label("L2") && thread.has_label("STARRED"), "{id}");
+                assert!(thread.has_label("INBOX") && thread.has_label("UNREAD"), "{id}");
+            }
+            let log = &fax.smart.log.entries;
+            assert_eq!(log.len(), 3);
+            assert_eq!(log[2].thread, "a");
+            assert!(log[2].acts.contains(&crate::smart::Act::SkipInbox));
+            assert!(log[2].acts.contains(&crate::smart::Act::MarkRead));
+            assert!(!log[1].acts.iter().any(|act| act.hides()));
+        });
+        press(cx, window, "shift-h");
+        assert_eq!(cx.read(|cx| fax.read(cx).smart.log_view), Some(0));
+        press(cx, window, "j");
+        press(cx, window, "j");
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let a = find(fax, "a");
+            assert!(a.has_label("INBOX") && a.has_label("UNREAD"));
+            assert!(!a.has_label("L2") && !a.has_label("STARRED"));
+            assert!(fax.smart.log.entries[2].undone);
+            // The answer stays acted on, so the filter does not hide it again.
+            assert!(fax.cache.answers("a", "a-1").unwrap()[&1].acted);
+        });
+        press(cx, window, "escape");
+        assert_eq!(cx.read(|cx| fax.read(cx).smart.log_view), None);
+    }
+
+    #[gpui_kit::test]
     fn jev_reads_a_thread_once_for_the_triage_and_the_filters(cx: &mut TestAppContext) {
         let (_, fax) = with_filter(cx);
         cx.update(|cx| {
@@ -5263,6 +5369,7 @@ mod tests {
                     revisions: HashMap::from([(1, 4)]),
                     answers: HashMap::new(),
                     acted: Default::default(),
+                    done: Default::default(),
                     change: super::Change { add: Vec::new(), remove: Vec::new() },
                 };
                 fax.take_answers(&thread, &asked);
