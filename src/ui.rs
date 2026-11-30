@@ -2976,9 +2976,13 @@ impl Fax {
         column.child(
             list(
                 self.list.clone(),
-                cx.processor(move |this, index: usize, _, cx| match rows.get(index) {
-                    Some(row) => this.render_row(row, p, cx),
-                    None => loading_row(index, p).into_any_element(),
+                // An item of the list is as wide as its content, unless it fills the list.
+                cx.processor(move |this, index: usize, _, cx| {
+                    let row = match rows.get(index) {
+                        Some(row) => this.render_row(row, p, cx),
+                        None => loading_row(index, p).into_any_element(),
+                    };
+                    div().flex().flex_col().w_full().child(row).into_any_element()
                 }),
             )
             .flex_1()
@@ -4259,10 +4263,9 @@ mod tests {
         })
         .unwrap();
         conversation(cx, &fax);
-        cx.update_window(window, |_, window, cx| {
-            fax.update(cx, |fax, cx| fax.select("a", window, cx))
-        })
-        .unwrap();
+        cx.update(|cx| fax.update(cx, |_, cx| cx.notify()));
+        open(cx, window, "a");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("a")));
         cx.read(|cx| assert!(fax.read(cx).view == view));
         let recipients = |cx: &mut TestAppContext| {
             cx.read(|cx| {
@@ -4289,6 +4292,21 @@ mod tests {
         let sent = outbox(cx, &fax);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("threadId: a\r\n") && sent[0].contains("To: zed@example.com\r\n"));
+    }
+
+    /// The list lays out a row as wide as its content, unless the row fills the list.
+    /// A narrow row would have its hover buttons in the middle, under a click.
+    #[gpui_kit::test]
+    fn a_row_with_a_short_sender_opens_on_a_click(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.threads[0].messages[0].from_name = "Me".into();
+                cx.notify();
+            })
+        });
+        open(cx, window, "a");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("a")));
     }
 
     #[gpui_kit::test]
