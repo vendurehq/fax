@@ -4,6 +4,7 @@ mod config;
 mod contacts;
 mod demo;
 mod editor;
+mod focus_guard;
 mod gmail;
 mod jev;
 mod mail_html;
@@ -72,6 +73,10 @@ fn main() {
         app = app.with_windowing(WindowingRequest::Headless);
     }
     app.run(move |cx| {
+        // Before the first window and the first web view. See `focus_guard`.
+        if background {
+            focus_guard::forbid_activation();
+        }
         gpui_kit::init(cx);
         theme::load_fonts(cx);
         if let Some(demo) = &demo {
@@ -98,6 +103,10 @@ fn main() {
         };
         if let Some(demo) = demo {
             gpui_kit::open_window(options, cx, |window, cx| {
+                if background {
+                    let ns_window = scenes::ns_window(window).expect("an AppKit window");
+                    focus_guard::forbid_key(ns_window);
+                }
                 cx.new(|cx| ui::Fax::demo(demo.scene, demo.screenshot, window, cx))
             })
             .expect("the window opens");
