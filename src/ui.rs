@@ -256,6 +256,8 @@ pub struct Fax {
     me: String,
     /// The display name of the primary send-as address. It can be empty.
     me_name: String,
+    /// The photo of the account. Without it, the sidebar shows the initial.
+    photo: Option<Arc<Image>>,
     /// Gmail label name to label id, for the `Fax/*` labels.
     labels: Arc<HashMap<String, String>>,
     /// The user's own Gmail labels, without `Fax/*`.
@@ -393,6 +395,7 @@ impl Fax {
             gmail: None,
             me: String::new(),
             me_name: String::new(),
+            photo: None,
             labels: Arc::default(),
             user_labels: Vec::new(),
             loaded: INBOX.into(),
@@ -497,7 +500,8 @@ impl Fax {
             self.contacts.set(saved).ok();
         }
         self.sync(cx);
-        self.load_aliases(gmail, cx);
+        self.load_aliases(gmail.clone(), cx);
+        self.load_photo(gmail, cx);
         self.drafts.undo_send = crate::config::undo_send_seconds();
         self.drafts.held = crate::hold::Records::load();
         self.unsent_at_start(cx);
@@ -521,6 +525,34 @@ impl Fax {
                 match result {
                     Ok(aliases) => this.set_aliases(aliases, cx),
                     Err(error) => this.set_status(format!("No signature: {error}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Load the photo of the account once for each session. A failure keeps the
+    /// initial and shows no error.
+    fn load_photo(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let session = gmail.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.photo() })
+                .await;
+            this.update(cx, |this, cx| {
+                // After a sign-out, the photo belongs to the old account.
+                if !this.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, &session)) {
+                    return;
+                }
+                match result {
+                    Ok(photo) => {
+                        this.photo = photo.map(Arc::new);
+                        cx.notify();
+                    }
+                    // The error can contain the URL of the photo.
+                    Err(_) => eprintln!("fax: the photo of the account did not load"),
                 }
             })
             .ok();
@@ -609,6 +641,7 @@ impl Fax {
         self.clear_schedule();
         self.me.clear();
         self.me_name.clear();
+        self.photo = None;
         self.aliases.clear();
         self.reply_from = None;
         self.user_labels.clear();
@@ -2973,7 +3006,7 @@ impl Fax {
                     .h(px(44.))
                     .pl_4()
                     .pr_2()
-                    .child(profile::profile(&self.me_name, &self.me, p))
+                    .child(profile::profile(&self.me_name, &self.me, self.photo.clone(), p))
                     .child(
                         icon_button("compose", "square-pen", p).on_click(cx.listener(
                             |this, _, window, cx| {

@@ -15,6 +15,16 @@ pub const ME: &str = "alex.morgan@example.com";
 /// The display name of the account `ME`.
 pub const NAME: &str = "Alex Morgan";
 
+/// The photo of the account in a scene: an invented landscape, drawn as SVG.
+pub fn photo() -> gpui_kit::Image {
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='96' height='96' viewBox='0 0 96 96'>\
+        <rect width='96' height='96' fill='#7cc4e8'/>\
+        <circle cx='64' cy='34' r='14' fill='#ffd166'/>\
+        <path d='M0 70 L30 44 L52 64 L70 50 L96 72 V96 H0 Z' fill='#2f855a'/>\
+        <path d='M0 82 Q48 66 96 84 V96 H0 Z' fill='#276749'/></svg>";
+    gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, SVG.as_bytes().to_vec())
+}
+
 /// The signature of the send-as address billing@example.com.
 pub const BILLING_SIGNATURE: &str = "<p><b>Fernhill Billing</b><br>Invoices and payments<br>billing@example.com</p>";
 

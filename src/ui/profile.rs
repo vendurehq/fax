@@ -1,6 +1,8 @@
 //! The account at the top left of the sidebar: the avatar, the name and the
 //! address.
 
+use std::sync::Arc;
+
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -17,17 +19,21 @@ pub(super) fn lines<'a>(name: &'a str, me: &'a str) -> (&'a str, Option<&'a str>
     }
 }
 
-/// The avatar and the lines. The letter in the avatar is the first letter of
-/// the first line. Each line truncates.
-pub(super) fn profile(name: &str, me: &str, p: Palette) -> Div {
+/// The avatar and the lines. The avatar is the photo in a circle, or else the
+/// first letter of the first line. Each line truncates.
+pub(super) fn profile(name: &str, me: &str, photo: Option<Arc<Image>>, p: Palette) -> Div {
     let (first, second) = lines(name, me);
+    let size = px(28.);
     div()
         .flex()
         .flex_1()
         .min_w_0()
         .items_center()
         .gap_2()
-        .child(avatar(first, px(28.), p).text_size(theme::TEXT_MINI))
+        .map(|row| match photo {
+            Some(photo) => row.child(img(photo).flex_none().size(size).rounded_full()),
+            None => row.child(avatar(first, size, p).text_size(theme::TEXT_MINI)),
+        })
         .child(
             div()
                 .flex()

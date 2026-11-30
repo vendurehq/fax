@@ -104,6 +104,8 @@ pub enum Step {
     /// Set the name and the address of the account, as the sync and the load of
     /// the send-as addresses do. An empty name is an account without a name.
     Profile(&'static str, &'static str),
+    /// Show the invented photo of `demo::photo` as the photo of the account.
+    Photo,
     /// Add the send-as addresses of `demo.rs`, and address the thread `invoice` to
     /// billing@example.com. Demo mode starts without send-as addresses.
     Aliases,
@@ -665,6 +667,10 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "profile-no-name",
         steps: &[Profile("", demo::ME)],
+    },
+    Scene {
+        name: "profile-photo",
+        steps: &[Photo],
     },
     // Setup: the screen without a Google client, and the Jev key.
     Scene {
@@ -2124,6 +2130,10 @@ fn play(
         Profile(name, me) => this.update(cx, |fax, cx| {
             fax.me_name = name.to_string();
             fax.me = me.to_string();
+            cx.notify();
+        })?,
+        Photo => this.update(cx, |fax, cx| {
+            fax.photo = Some(Arc::new(demo::photo()));
             cx.notify();
         })?,
         Aliases => this.update(cx, |fax, cx| {

@@ -18,6 +18,7 @@ use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
 pub mod drafts;
+mod photo;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const UPLOAD_API: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
