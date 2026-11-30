@@ -104,6 +104,9 @@ pub enum Step {
     /// Set the name and the address of the account, as the sync and the load of
     /// the send-as addresses do. An empty name is an account without a name.
     Profile(&'static str, &'static str),
+    /// Make the window 1720 × 900 points, so that the detail pane is wider
+    /// than the mail column.
+    Wide,
 }
 
 /// The signature that `Sends` expects.
@@ -161,6 +164,14 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "thread-text",
         steps: &[Open("contract")],
+    },
+    Scene {
+        name: "thread-group",
+        steps: &[Open("standup")],
+    },
+    Scene {
+        name: "thread-wide",
+        steps: &[Wide, Open("weekly"), Press("r"), Type("Thanks, I will read it tonight.")],
     },
     Scene {
         name: "compose-empty",
@@ -1808,6 +1819,7 @@ fn play(
             fax.me = me.to_string();
             cx.notify();
         })?,
+        Wide => window.resize(size(px(1720.), px(900.))),
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())
