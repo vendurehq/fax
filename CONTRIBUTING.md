@@ -10,7 +10,7 @@ cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
 
-CI runs these three commands on each pull request and each push to `main`, as three parallel jobs (`.github/workflows/ci.yml`). Each job caches the cargo registry and the compiled dependencies. Only a push to `main` saves the cache. A pull request only restores it. The tests include headless UI tests of the inbox, the keyboard and the composer. A test build never reads or writes your configuration, your keychain or your cache files.
+CI runs these three commands on each pull request and each push to `main`, as three parallel jobs `test`, `clippy` and `release-build` (`.github/workflows/ci.yml`). The job `release-build` only builds. It is not the workflow "Release", which runs for a tag `v*`. Each job caches the cargo registry and the compiled dependencies. Only a push to `main` saves the cache. A pull request only restores it. The tests include headless UI tests of the inbox, the keyboard and the composer. A test build never reads or writes your configuration, your keychain or your cache files.
 
 `cargo run -- --demo inbox` starts the app with invented fixture data and no network. `cargo run -- --scenes` lists the scenes.
 
