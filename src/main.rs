@@ -18,6 +18,7 @@ mod net;
 mod oauth;
 mod reply;
 mod signature;
+mod smart;
 mod store;
 mod theme;
 mod ui;

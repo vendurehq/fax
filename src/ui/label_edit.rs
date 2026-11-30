@@ -56,6 +56,8 @@ pub(super) enum Mode {
 pub(super) enum Apply {
     Thread(String),
     Selection,
+    /// The label of the open smart filter editor.
+    SmartEditor,
 }
 
 pub(super) struct Dialog {
@@ -327,6 +329,12 @@ impl Fax {
             Some(Apply::Thread(thread)) => self.act(&thread, Kind::Label(id), window, cx),
             Some(Apply::Selection) if !self.selection.is_empty() => {
                 self.bulk_act(Kind::Label(id), window, cx)
+            }
+            Some(Apply::SmartEditor) if self.smart.editor.is_some() => {
+                self.set_status("", cx);
+                if let Some(editor) = &mut self.smart.editor {
+                    editor.label = Some(id);
+                }
             }
             _ => {
                 self.set_status("", cx);
