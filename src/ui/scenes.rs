@@ -116,6 +116,13 @@ pub enum Step {
     /// Make the window 1720 × 900 points, so that the detail pane is wider
     /// than the mail column.
     Wide,
+    /// Set the clock of Schedule Send to today at 09:30 plus this many seconds, and
+    /// check the scheduled messages. Demo mode starts with the real clock.
+    Clock(i64),
+    /// Schedule the drafts of `demo::scheduled` after the clock.
+    Scheduled,
+    /// A different client changes the draft with this id.
+    Changes(&'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -783,6 +790,60 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "undo-send-quit",
         steps: &[Unsent(1)],
+    },
+    Scene {
+        name: "schedule-picker",
+        steps: &[
+            Clock(0),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-shift-enter"),
+            Type("2026-12-24 09:00"),
+        ],
+    },
+    Scene {
+        name: "schedule-reply-picker",
+        steps: &[
+            Clock(0),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks, I will check."),
+            Press("cmd-shift-enter"),
+        ],
+    },
+    Scene {
+        name: "schedule-notice",
+        steps: &[
+            Clock(0),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-shift-enter"),
+            Press("enter"),
+        ],
+    },
+    Scene {
+        name: "scheduled",
+        steps: &[Clock(0), Scheduled, View("SCHEDULED")],
+    },
+    Scene {
+        name: "scheduled-time",
+        steps: &[Clock(0), Scheduled, View("SCHEDULED"), Press("t")],
+    },
+    Scene {
+        name: "schedule-late",
+        steps: &[Clock(0), Scheduled, Clock(3 * 3600)],
+    },
+    Scene {
+        name: "schedule-changed",
+        steps: &[Clock(0), Scheduled, Changes("r-later-1"), Clock(90 * 60)],
     },
     Scene {
         name: "undo-send-settings",
@@ -1611,6 +1672,28 @@ pub const CHECKS: &[Scene] = &[
             Press("cmd-enter"),
         ],
     },
+    // A scheduled reply goes as the draft in Gmail, in its thread, from the address
+    // that got the message, without the header of Fax.
+    Scene {
+        name: "check-schedule",
+        steps: &[
+            Clock(0),
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("Corrected invoice attached."),
+            Native("cmd-shift-enter"),
+            Press("enter"),
+            Mail(&[
+                "threadId: invoice\r\n",
+                "From: Fernhill Billing <billing@example.com>\r\n",
+                "To: Lena Fischer <lena.fischer@example.com>\r\n",
+                "In-Reply-To: <invoice-0@example.com>\r\n",
+                "!X-Fax-Draft",
+            ]),
+            Clock(22 * 3600 + 30 * 60),
+        ],
+    },
     // A signature that the user edited stays with another From address.
     Scene {
         name: "check-from-signature",
@@ -1957,7 +2040,11 @@ fn play(
             cx.notify();
         })?,
         View(id) => this.update(cx, |fax, cx| {
-            fax.set_view(super::View::Label(id.to_string()), cx)
+            let view = match *id {
+                "SCHEDULED" => super::View::Scheduled,
+                id => super::View::Label(id.to_string()),
+            };
+            fax.set_view(view, cx)
         })?,
         Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
         AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
@@ -2058,6 +2145,9 @@ fn play(
             fax.unsent_at_start(cx);
         })?,
         Wide => window.resize(size(px(1720.), px(900.))),
+        Clock(seconds) => this.update(cx, |fax, cx| fax.demo_clock(*seconds, cx))?,
+        Scheduled => this.update(cx, |fax, cx| fax.demo_scheduled(cx))?,
+        Changes(id) => this.update(cx, |fax, _| fax.demo_change_draft(id))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

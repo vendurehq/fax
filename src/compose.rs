@@ -17,7 +17,7 @@ use crate::gmail::Alias;
 use crate::mime;
 use crate::reply::Quote;
 use crate::ui::attach::{self as attach_ui, FileList};
-use crate::ui::from;
+use crate::ui::{from, later};
 use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
@@ -61,6 +61,10 @@ pub struct Outgoing {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ComposerEvent {
     Send(Outgoing),
+    /// `⌘⇧↵`: the app opens the picker of "Send later" with `open_later`.
+    Later,
+    /// Send the message at this time, in Unix seconds.
+    Schedule(Outgoing, i64),
     /// The user closes the dialog. The app saves the draft first.
     Close,
     /// The user changed the message.
@@ -180,6 +184,10 @@ pub struct Composer {
     from: Option<usize>,
     /// The open list of the From addresses.
     from_picker: Option<from::Picker>,
+    /// The open picker of "Send later".
+    later: Option<later::Picker>,
+    /// The time of the send that the editor gives the parts for. `None` sends now.
+    later_at: Option<i64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -234,9 +242,13 @@ impl Composer {
                 EditorEvent::Escape => this.escape(window, cx),
                 EditorEvent::Tab(delta) => this.tab(*delta, window, cx),
                 EditorEvent::Link(url) => this.open_link(url.clone().map(Into::into), window, cx),
+                EditorEvent::Later => cx.emit(ComposerEvent::Later),
                 EditorEvent::Output(parts) => {
                     let message = this.outgoing(parts.clone(), cx);
-                    cx.emit(ComposerEvent::Send(message));
+                    cx.emit(match this.later_at.take() {
+                        Some(at) => ComposerEvent::Schedule(message, at),
+                        None => ComposerEvent::Send(message),
+                    });
                 }
                 EditorEvent::Snapshot(parts) => {
                     let message = this.outgoing(parts.clone(), cx);
@@ -271,6 +283,8 @@ impl Composer {
             aliases: Vec::new(),
             from: None,
             from_picker: None,
+            later: None,
+            later_at: None,
             _subscriptions: subscriptions,
         }
     }
@@ -831,9 +845,30 @@ impl Composer {
         cx.notify();
     }
 
+    /// Open the picker of "Send later" at the time `now`, in Unix seconds.
+    pub fn open_later(&mut self, now: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.later.is_some() || self.confirm.is_some() {
+            return;
+        }
+        if let Some(picker) = self.from_picker.take() {
+            picker.close(window, cx);
+        }
+        self.later = Some(later::Picker::open(now, window, cx, |this| this.later.as_mut(), Self::pick_later));
+        cx.notify();
+    }
+
+    fn pick_later(&mut self, at: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.later.take() {
+            picker.close(window, cx);
+        }
+        self.send_at(Some(at), window, cx);
+    }
+
     /// Escape closes the innermost open thing, then the dialog.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(picker) = self.from_picker.take() {
+        if let Some(picker) = self.later.take() {
+            picker.close(window, cx);
+        } else if let Some(picker) = self.from_picker.take() {
             picker.close(window, cx);
         } else if self.popup.take().is_some() {
             // The popup is closed.
@@ -857,6 +892,12 @@ impl Composer {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_at(None, window, cx);
+    }
+
+    /// Send now, or at the time `at`.
+    fn send_at(&mut self, at: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.later_at = at;
         for field in FIELDS {
             self.take_addresses(field, true, window, cx);
         }
@@ -917,6 +958,7 @@ impl Composer {
             "a" if shortcut => self.attach(window, cx),
             "d" if shortcut => self.discard(window, cx),
             "f" if shortcut => self.toggle_from(window, cx),
+            "enter" if shortcut => cx.emit(ComposerEvent::Later),
             "enter"
                 if self
                     .confirm
@@ -1400,6 +1442,11 @@ impl Composer {
                     .test_support()
             }))
             .child(
+                text_button("compose-later", "Send later", p)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Later)))
+                    .test_support(),
+            )
+            .child(
                 div()
                     .text_size(theme::TEXT_MINI)
                     .text_color(p.text_tertiary)
@@ -1499,6 +1546,14 @@ impl Render for Composer {
                 )
         });
 
+        // In the layout, above the Send button. The web view of the body covers a popup.
+        let later = self.later.as_ref().map(|picker| {
+            div().flex().flex_none().justify_end().px(PADDING_X).pb(px(8.)).child(
+                later::render("compose-later-picker", picker, p, cx, |this| this.later.as_mut(), Self::pick_later)
+                    .test_support(),
+            )
+        });
+
         // The files, in the layout below the body.
         let files = (!self.files.is_empty()).then(|| {
             div()
@@ -1553,6 +1608,7 @@ impl Render for Composer {
                     .child(body)
                     .children(files)
                     .children(link)
+                    .children(later)
                     .child(self.render_footer(p, cx)),
             )
     }

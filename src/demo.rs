@@ -616,6 +616,60 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
 /// The drafts in Gmail for the scenes with drafts, as raw RFC 5322 text: a new
 /// message and a reply in "contract" that Fax saved, and a draft that Gmail web
 /// saved, with a table and colors. The scene step `Drafts` adds them.
+/// The drafts that a scene schedules: the draft, its raw message, the seconds after
+/// the demo clock, and the From address.
+pub fn scheduled() -> Vec<(crate::gmail::drafts::DraftRef, String, i64, Option<&'static str>)> {
+    use crate::gmail::Draft;
+    use crate::gmail::drafts::DraftRef;
+
+    let message = |to: &[String], from: Option<&str>, subject: &str, body: &str| {
+        Draft {
+            from,
+            reply_address: None,
+            marker: None,
+            to,
+            cc: &[],
+            bcc: &[],
+            subject,
+            body,
+            html: Some(&format!("<p>{body}</p>")),
+            reply_to: None,
+            inline: &[],
+            files: &[],
+        }
+        .rfc822()
+    };
+    let reference = |n: u32| DraftRef {
+        id: format!("r-later-{n}"),
+        message_id: format!("r-later-{n}-m1"),
+        thread_id: format!("draft-later-{n}"),
+    };
+    vec![
+        (
+            reference(1),
+            message(
+                &["Lena Fischer <lena.fischer@example.com>".into()],
+                None,
+                "Offsite travel plan",
+                "Hi Lena, the train leaves at 08:12. The tickets are in the shared folder.",
+            ),
+            90 * 60,
+            None,
+        ),
+        (
+            reference(2),
+            message(
+                &["Maya Okafor <maya.okafor@example.com>".into()],
+                Some("Fernhill Billing <billing@example.com>"),
+                "Invoice 2026-114 is due",
+                "Hi Maya, a reminder that invoice 2026-114 is due on Friday.",
+            ),
+            22 * 3600 + 30 * 60,
+            Some("billing@example.com"),
+        ),
+    ]
+}
+
 pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     use crate::drafts::{Marker, SIGNATURE_START};
     use crate::gmail::Draft;
