@@ -281,7 +281,7 @@ impl Fax {
     /// Change the local data of a thread, in the view and in the store, and mark it as
     /// stale so that the next sync loads it again. In demo mode, the fixture takes the
     /// change too.
-    fn edit(&mut self, id: &str, ops: &[Op]) {
+    pub(super) fn edit(&mut self, id: &str, ops: &[Op]) {
         let stored = self.store.values_mut().map(|stored| &mut stored.thread);
         let threads = self
             .threads

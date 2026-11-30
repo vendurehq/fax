@@ -131,6 +131,16 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 
 The sidebar shows Starred, Sent, Trash, Spam and All Mail below the inbox group. All Mail has each thread except spam and trash, as in Gmail. The sidebar lists your own Gmail labels under "Labels", with the colors from Gmail. A click on a label loads its 50 newest threads, archived mail included. Jev does not sort these threads. An open thread shows its labels as pills. Fax reads the label list at each sync, at the same time as the thread list.
 
+- **Create.** Click `+` at "Labels" or press `⇧L`. Type a name, pick a color if you want one, and press Enter. A slash nests a label: `Clients/Acme` shows as "Acme" below "Clients". In the label picker (`l`), type a name that no label has, and the last row creates the label and adds it to the open thread or to the selection, as in Gmail web.
+- **Rename.** Point at a label in the sidebar and click the pencil, or open the label and press `⇧R`. You can also change its color. The nested labels get the new name too, as in Gmail web. The new name shows at once. If Gmail refuses it, the old name comes back and the status line says why.
+- **Delete.** Click the trash icon of the label, or open the label and press `⇧D`. Fax asks first. Gmail takes the label off each conversation, and the conversations stay. You cannot undo a delete. When the open view is that label, Fax goes to the inbox. Nested labels stay, with their full names.
+- Fax refuses an empty name, a name with an empty part between slashes, a name of a Gmail system label such as Inbox, a name that a label has already (in upper or lower case), and names that start with `Fax/`. Fax keeps its categories in the `Fax/*` labels, so it does not show them under "Labels" and you cannot rename or delete them in Fax. If you rename or delete one in Gmail web, Fax makes it again at the next sync.
+- A change in Fax shows in Gmail web at once. A change in Gmail web shows in Fax at the next sync (`⌘R`). Each create, rename and delete is one request of 5 quota units. A rename with nested labels is one request for each label.
+
+## Filters
+
+Press `⇧F` or click the funnel at the bottom of the sidebar to see your Gmail filters in plain words, such as "From billing@example.com → Apply the label Receipts, skip the inbox". The list is one request of 1 quota unit. Gmail applies a filter on its server to new mail, so it works in each client and while Fax is closed. Fax cannot create, change or delete a filter: the Gmail API allows that only with the permission `gmail.settings.basic`, and Fax does not ask for it. Use Gmail on the web: Settings › Filters and Blocked Addresses.
+
 ## Search
 
 Press `/` or click the magnifier in the header of the list to open the search field. Enter sends the query to Gmail unchanged, so each Gmail search operator works: `from:`, `to:`, `subject:`, `has:attachment`, `in:`, `label:`, `is:unread`, `older_than:`, `"exact phrase"`, `OR` and the others. The results are a view of their own with the title `Search: <query>`. The field stays open after Enter, so that you can change the query. `Esc` leaves the field, and a second `Esc` goes back to the view before the search. The arrow button in the header does the same.
@@ -270,6 +280,9 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⇧U` / `⇧I` | Mark as unread or as read |
 | `s` | Star or unstar |
 | `l` | Labels |
+| `⇧L` | New label |
+| `⇧R` / `⇧D` | Rename or delete the label of the open view |
+| `⇧F` | Filters |
 | `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows |
@@ -284,7 +297,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘R` | Sync |
 | `⌘,` | Add or remove the Jev key |
-| `Esc` | Close the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `Esc` | Close a dialog, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 
@@ -305,7 +318,8 @@ In a new message:
 - Fax keeps no list of recent searches.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
 - `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
-- Fax does not create or delete labels.
+- Fax does not create or delete filters. It shows them only.
+- Fax has no label settings of Gmail web: "Show in label list", "Show in message list", and "Show if unread". It creates each label as shown. Gmail web collapses nested labels. Fax always shows them open.
 - Fax does not show a preview of an attachment in the app. It does not attach a file as a Google Drive link.
 - A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
 - A `cid:` image that loads after the answer opened is not in its quote.

@@ -86,6 +86,15 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `select-labels` | The label picker (`l`) for two selected threads |
 | `select-archive` | Two selected threads archived with `e`, and the notice with Undo |
 | `select-all-mail` | All Mail with each row selected with `⌘A`, and actions off with their reason |
+| `label-create` | The label picker with a name that no label has: the row "Create label" |
+| `label-created` | That label after Enter: on the thread, in the sidebar, and the notice with Undo |
+| `label-new` | The dialog for a new label (`⇧L`) with a nested name and the colors |
+| `label-taken` | The dialog for a new label with the name of a label that exists, and the error |
+| `label-nested` | Two nested labels below "Clients" in the sidebar, with "Clients" open and its controls |
+| `label-rename` | The dialog to rename the open label (`⇧R`), with its color chosen |
+| `label-delete` | The dialog that asks before it deletes the open label (`⇧D`) |
+| `label-deleted` | The inbox after the delete of the open label, with the notice |
+| `filters` | The Filters dialog (`⇧F`) with the filters of the fixture |
 | `setup` | The setup screen without a Google client: the steps and the empty fields |
 | `setup-filled` | The setup screen with a client ID and a masked secret typed |
 | `jev-off` | The inbox without a Jev key: "Sorting is off. Add a Jev key" in the sidebar |
