@@ -97,7 +97,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `filters` | The Filters dialog (`⇧F`) with the filters of the fixture |
 | `setup` | The setup screen without a Google client: the steps and the empty fields |
 | `setup-filled` | The setup screen with a client ID and a masked secret typed |
-| `jev-off` | The inbox without a Jev key: "Sorting is off. Add a Jev key" in the sidebar |
+| `jev-off` | The inbox without a Jev key: "Jev is off. Add key" in the sidebar |
 | `jev-key` | The Jev dialog (`⌘,`) without a key, with a masked key typed |
 | `jev-key-saved` | The Jev dialog with a key in the keychain: Remove key |
 

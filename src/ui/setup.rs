@@ -22,11 +22,12 @@ fn shown(path: &std::path::Path) -> String {
 /// The README section with the steps in Google Cloud.
 const GUIDE: &str = "https://github.com/vendurehq/fax#google-setup";
 
-const STEPS: [&str; 5] = [
+const STEPS: [&str; 6] = [
     "In the Google Cloud console, create a project.",
     "Enable the Gmail API.",
     "Configure the OAuth consent screen. Use Internal for a Google Workspace organization. \
      Use External in testing for a personal account, and add your address as a test user.",
+    "Add the scopes gmail.modify and gmail.settings.basic to the consent screen.",
     "Create an OAuth client ID of type Desktop app.",
     "Paste its client ID and client secret here.",
 ];
@@ -289,13 +290,13 @@ impl Fax {
             .min_w_0()
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| this.open_jev(window, cx)))
-            .child(div().flex_none().child("Sorting is off."))
+            .child(div().flex_none().child("Jev is off."))
             .child(
                 div()
                     .truncate()
                     .text_color(p.text_secondary)
                     .hover(|style| style.text_color(p.text))
-                    .child("Add a Jev key"),
+                    .child("Add key"),
             )
     }
 
@@ -396,13 +397,15 @@ mod tests {
     use super::STEPS;
 
     #[test]
-    fn the_steps_name_the_client_type_and_both_audiences() {
+    fn the_steps_name_the_client_type_the_scopes_and_both_audiences() {
         let text = STEPS.join(" ");
         for part in [
             "Gmail API",
             "Internal",
             "External",
             "test user",
+            "gmail.modify",
+            "gmail.settings.basic",
             "Desktop app",
         ] {
             assert!(text.contains(part), "{part}");

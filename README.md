@@ -42,13 +42,14 @@ Fax uses the OAuth flow for installed apps: a loopback redirect with PKCE. Each 
 3. Configure the OAuth consent screen (Google Auth Platform, "Audience"):
    - **Internal**, for a Google Workspace organization. Only the users of the organization can sign in. The project must belong to the organization.
    - **External**, for a personal Gmail account. Keep the publishing status "Testing", and add each address that signs in as a test user.
-4. Create an OAuth client ID of type **Desktop app**. Copy the client ID and the client secret.
-5. Give them to Fax: on the setup screen, in `config.json`, in the environment variables, or in a build. See [Configuration](#configuration).
+4. Add the two Gmail scopes to the consent screen (Google Auth Platform, "Data Access"): `https://www.googleapis.com/auth/gmail.modify` and `https://www.googleapis.com/auth/gmail.settings.basic`.
+5. Create an OAuth client ID of type **Desktop app**. Copy the client ID and the client secret.
+6. Give them to Fax: on the setup screen, in `config.json`, in the environment variables, or in a build. See [Configuration](#configuration).
 
 What Google says about these choices:
 
 - **The client secret of a desktop app is not a secret.** "Desktop apps are public clients and cannot keep secrets confidential. Always use PKCE" ([OAuth 2.0 for iOS & Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app)). "In this context, the client secret is obviously not treated as a secret" ([Using OAuth 2.0](https://developers.google.com/identity/protocols/oauth2)). The same page marks `client_secret` as "Optional" in the token requests. Fax always sends it.
-- **`gmail.modify` is a restricted scope** ([Gmail API scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)). Fax needs it to read, label, archive, trash and send mail. It does not permit a permanent delete, so Fax never deletes mail.
+- **Both scopes are restricted.** The [Gmail API scopes](https://developers.google.com/workspace/gmail/api/auth/scopes) page lists `gmail.modify` ("Read, compose, and send emails from your Gmail account") and `gmail.settings.basic` ("See, edit, create, or change your email settings and filters in Gmail") in the table of restricted scopes. Restricted scopes "provide wide access to Google user data and require restricted scope OAuth App Verification". Fax needs `gmail.modify` to read, label, archive, trash and send mail. It does not permit a permanent delete, so Fax never deletes mail. `gmail.settings.basic` is for Gmail filters.
 - **Internal.** "For apps used only internally by your Google Workspace organization, scopes aren't listed on the consent screen and use of restricted or sensitive scopes doesn't require further review by Google" ([Configure the OAuth consent screen](https://developers.google.com/workspace/guides/configure-oauth-consent)).
 - **External in testing.** At most 100 test users. "Authorizations by a test user will expire seven days from the time of consent", and so does the refresh token ([Manage App Audience](https://support.google.com/cloud/answer/15549945), [token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)). You must sign in again each week.
 - **External in production.** A restricted scope needs OAuth app verification, again each year ([Unverified apps](https://support.google.com/cloud/answer/9110914)). An app that can reach the data through a server of its own also needs a security assessment (CASA) each year ([Restricted scope verification](https://developers.google.com/identity/protocols/oauth2/production-readiness/restricted-scope-verification)). Until then, Google shows the "unverified app" screen, and at most 100 new users can sign in ([Unverified apps](https://support.google.com/cloud/answer/7454865)).
@@ -105,7 +106,7 @@ Jev is a classification model of TypeSafe (`api.typesafe.ai`). Each call costs m
 1. In the [TypeSafe console](https://console.typesafe.ai/), create an API key.
 2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar. Paste the key and click **Save to keychain**.
 
-Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. The dialog removes only a key in the keychain. Without a key, the sidebar says "Sorting is off", and the inbox threads stay in an "Unsorted" section.
+Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. The dialog removes only a key in the keychain. Without a key, the sidebar says "Jev is off. Add key", and the inbox threads stay in an "Unsorted" section.
 
 ## Privacy
 
