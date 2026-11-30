@@ -38,6 +38,7 @@ impl Fax {
                 self.notice = None;
                 self.set_view(drafts::view(), cx);
             }
+            Reopen::Unschedule | Reopen::Scheduled => self.reopen_scheduled(window, cx),
         }
     }
 
@@ -49,7 +50,7 @@ impl Fax {
         };
         let fits = matches!(
             (key, reopen),
-            ("z", Reopen::Undo(_)) | ("o", Reopen::Open(_) | Reopen::Drafts)
+            ("z", Reopen::Undo(_) | Reopen::Unschedule) | ("o", Reopen::Open(_) | Reopen::Drafts | Reopen::Scheduled)
         );
         if fits {
             self.reopen(reopen, window, cx);

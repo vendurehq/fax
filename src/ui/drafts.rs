@@ -46,6 +46,8 @@ enum Then {
     Close,
     Send(Box<Outgoing>),
     Discard,
+    /// Schedule the draft for this time, in Unix seconds. See `crate::schedule`.
+    Schedule(i64),
 }
 
 struct Job {
@@ -162,6 +164,13 @@ impl Store for DemoStore {
             .ok_or_else(|| anyhow!("HTTP 404: Demo mode has no such draft"))?;
         Ok(open_raw(reference.clone(), raw))
     }
+    fn raw(&self, id: &str) -> Result<Option<(DraftRef, String)>> {
+        let drafts = self.drafts.lock().unwrap();
+        Ok(drafts.0.iter().find(|(r, _)| r.id == id).cloned())
+    }
+    fn send_raw(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+        Err(anyhow!("Demo mode has no network"))
+    }
 }
 
 /// The drafts of the app.
@@ -230,7 +239,7 @@ fn original_of(opened: &Opened) -> Message {
 
 impl Fax {
     /// The requests of drafts: Gmail, or the drafts in memory of demo mode.
-    fn draft_store(&self) -> Option<Arc<dyn Store + Send + Sync>> {
+    pub(super) fn draft_store(&self) -> Option<Arc<dyn Store + Send + Sync>> {
         match &self.drafts.demo {
             Some(demo) => Some(demo.clone()),
             None => self.gmail.clone().map(|gmail| gmail as Arc<dyn Store + Send + Sync>),
@@ -533,6 +542,10 @@ impl Fax {
         let created = job.autosave.known.draft.is_none();
         job.saving = false;
         job.autosave.finish(&result, Instant::now());
+        if result.is_err() && matches!(job.then, Then::Schedule(_)) && job.pending.is_none() {
+            // A closed editor gives no new snapshot: the next try saves this content.
+            job.pending = Some((message.clone(), false));
+        }
         if let Ok(Outcome::Done(_)) = result {
             job.saved = Some(message);
             if let (Some(Held { state: hold::State::Holding(_), .. }), Some(draft)) = (&job.held, &job.autosave.known.draft) {
@@ -545,7 +558,7 @@ impl Fax {
         // The content that came while the save ran saves next.
         let job = self.drafts.jobs.get_mut(&id).expect("the job is there");
         if let Some((message, empty)) = job.pending.take()
-            && matches!(job.then, Then::Close | Then::Nothing)
+            && matches!(job.then, Then::Close | Then::Nothing | Then::Schedule(_))
             && matches!(result, Ok(Outcome::Done(_)))
         {
             return self.snapshot(id, message, empty, cx);
@@ -568,6 +581,7 @@ impl Fax {
         match then {
             Then::Send(message) => return self.deliver(id, *message, cx),
             Then::Discard => return self.discard_job(id, cx),
+            Then::Schedule(at) => return self.schedule_saved(id, at, result, cx),
             Then::Close => match (result, &owner) {
                 (None | Some(Ok(Outcome::Done(_))), _) => {
                     self.drafts.jobs.remove(&id);
@@ -675,8 +689,8 @@ impl Fax {
         }
     }
 
-    /// Send the message of the composer through its job.
-    pub(super) fn send_composer(&mut self, message: Outgoing, cx: &mut Context<Self>) {
+    /// Send the message of the composer through its job, now or at the time `at`.
+    pub(super) fn send_composer(&mut self, message: Outgoing, at: Option<i64>, cx: &mut Context<Self>) {
         let Some(id) = self.compose_job() else {
             return;
         };
@@ -688,11 +702,15 @@ impl Fax {
             job.original = Some(answer.message.clone());
             job.marker.kind = Some(answer.kind);
         }
-        self.send_job(id, message, cx);
+        match at {
+            Some(at) => self.schedule_job(id, message, at, cx),
+            None => self.send_job(id, message, cx),
+        }
     }
 
-    /// Send the reply box. Its job ends, and the next text starts a new one.
-    pub(super) fn send_reply_box(&mut self, message: Outgoing, thread: Thread, cx: &mut Context<Self>) {
+    /// Send the reply box, now or at the time `at`. Its job ends, and the next text
+    /// starts a new one.
+    pub(super) fn send_reply_box(&mut self, message: Outgoing, thread: Thread, at: Option<i64>, cx: &mut Context<Self>) {
         let id = match self.drafts.reply.take() {
             Some(id) => id,
             None => self.new_job(Owner::Closed, Some(Respond::Reply), None, None),
@@ -702,7 +720,57 @@ impl Fax {
             job.thread = Some(thread.id.clone());
             job.original = Some(thread.last().clone());
         }
-        self.send_job(id, message, cx);
+        match at {
+            Some(at) => self.schedule_job(id, message, at, cx),
+            None => self.send_job(id, message, cx),
+        }
+    }
+
+    /// Send later: close the editor, save the message as a draft now, and schedule
+    /// that draft after the save.
+    fn schedule_job(&mut self, id: u64, message: Outgoing, at: i64, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Owner::Composer(view) = &job.owner
+            && self.compose.as_ref().is_some_and(|compose| compose.view == *view)
+        {
+            self.compose = None;
+        }
+        job.owner = Owner::Closed;
+        job.baseline = false;
+        job.then = Then::Schedule(at);
+        if job.saving {
+            // The content saves after the save that runs.
+            job.pending = Some((message, false));
+            return self.set_status("Scheduling…", cx);
+        }
+        self.set_status("Scheduling…", cx);
+        self.snapshot(id, message, false, cx);
+    }
+
+    /// The save before a schedule ended. A failed save tries again later.
+    fn schedule_saved(&mut self, id: u64, at: i64, result: Option<&Result<Outcome>>, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        match result {
+            Some(Err(error)) => {
+                job.then = Then::Schedule(at);
+                return self.set_status(format!("Not scheduled yet: {error}. Fax tries again"), cx);
+            }
+            Some(Ok(Outcome::Changed | Outcome::Gone)) => {
+                self.drafts.jobs.remove(&id);
+                return self.set_status("Not scheduled: the draft changed in another app", cx);
+            }
+            _ => {}
+        }
+        let job = self.drafts.jobs.remove(&id).expect("the job is there");
+        let (Some(draft), Some(message)) = (job.autosave.known.draft, job.saved) else {
+            return self.set_status("Not scheduled: the message is empty", cx);
+        };
+        self.load_draft_count(cx);
+        self.add_scheduled(draft, at, &message, cx);
     }
 
     fn send_job(&mut self, id: u64, message: Outgoing, cx: &mut Context<Self>) {
@@ -934,6 +1002,9 @@ impl Fax {
         let Some(view) = self.open_compose(window, cx) else {
             return;
         };
+        // A change of a scheduled message would stop its send. Gmail web also cancels
+        // the schedule when the user opens the message.
+        self.unschedule(&opened.reference.id, cx);
         let content = content::content(&opened);
         let kind = content
             .marker
@@ -1158,6 +1229,23 @@ impl Fax {
         };
         job.autosave.now(Instant::now());
         self.ask_snapshot(id, cx);
+    }
+
+    /// Put a draft into Gmail of demo mode.
+    pub(super) fn add_demo_draft(&mut self, reference: DraftRef, raw: String) {
+        if let Some(demo) = &self.drafts.demo {
+            demo.drafts.lock().unwrap().0.push((reference, raw));
+            self.drafts.count = demo.count();
+        }
+    }
+
+    /// A different client changes the draft `id` of demo mode.
+    pub(super) fn demo_change_draft(&mut self, id: &str) {
+        if let Some(demo) = &self.drafts.demo
+            && let Some((reference, _)) = demo.drafts.lock().unwrap().0.iter_mut().find(|(r, _)| r.id == id)
+        {
+            reference.message_id = format!("{}-web", reference.message_id);
+        }
     }
 
     /// The saves of demo mode fail with `error`, or work again with `None`.
