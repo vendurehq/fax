@@ -90,6 +90,7 @@ FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 | Variable | Use |
 | --- | --- |
 | `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of a private build. Set both or neither. |
+| `FAX_UPDATE_PUBLIC_KEY` | The public key of the release key, 64 hex characters. Without it, the app offers no install, only the release page. A malformed key fails the build. See [RELEASING.md](RELEASING.md). |
 | `FAX_BUNDLE_ID` | The bundle identifier. Default `io.vendure.fax`. |
 | `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
 | `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
@@ -116,21 +117,32 @@ Fax has no server. It sends data to these services only:
 - **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](#triage).
 - **Image hosts**: remote images of a mail load only when you click the image button of the thread. The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
-- **GitHub**: the update check. See [Updates](#updates).
+- **GitHub**: the update check, and the download of a release after you click Install. See [Updates](#updates).
 
 Fax keeps these files on your Mac: `config.json`, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token and the Jev key are in the keychain. Fax writes no mail content to its log on stderr.
 
 ## Updates
 
-Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then once a day while it runs (`GET https://api.github.com/repos/vendurehq/fax/releases/latest`). When the release is newer than the running version, a notice at the bottom of the sidebar shows the version and "Release notes", which opens the release page in your browser.
+Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then once a day while it runs (`GET https://api.github.com/repos/vendurehq/fax/releases/latest`). When the release is newer than the running version, a notice at the bottom of the sidebar shows the version, "Release notes", which opens the release page in your browser, and **Install**.
 
-- **Check now.** Press `⌘⇧U`, or click **Check now** in the settings (`⌘,`). The status line says when Fax is up to date. While a notice shows, `⌘⇧U` opens the release page.
+- **Check now.** Press `⌘⇧U`, or click **Check now** in the settings (`⌘,`). The status line says when Fax is up to date.
+- **Install.** Click **Install** or press `⌘⇧U` while the notice shows. Fax never installs without this click. It downloads `Fax.tar.gz` and `Fax.tar.gz.sig` of the release (not the disk image, which is for the first install) from `github.com/vendurehq/fax/releases/download/` into a private temporary folder (mode 0700), at most 150 MB and 5 minutes. Then it checks, and stops at the first failure with the old version in place:
+  1. The Ed25519 signature of the release key, over the version and the SHA-256 of the archive, with the public key in this build. TLS and the GitHub address alone do not decide. The version is part of the signed data, so an old archive cannot come back under a new number. The version must be newer than the running one.
+  2. The archive: only files and folders inside `Fax.app/`. Fax refuses links, absolute paths, `..`, duplicate paths and more than 10,000 entries or 400 MB.
+  3. The version and the bundle id in `Info.plist` of the new app must be the offered version and the id of the running app.
+  4. macOS: `codesign --verify --strict --deep` on the new app. This checks that the bundle is intact, not who made it. A release has an ad-hoc signature and no Team ID. Only a later build with a Developer ID signature also needs the same Team ID in the new app.
+  5. Fax swaps the new app with the old one in one step (`renamex_np` with `RENAME_SWAP`). On a volume without this, it moves the old app aside, moves the new app in, and moves the old app back on a failure. Then it deletes the old app.
+- **Restart.** The notice then says "Fax 0.2.1 is installed". Click **Restart** or press `⌘⇧U`. While a new message is open, or the reply box has text or files, Fax does not restart and says "Send or close the message first". Fax quits, and the new version starts when the old one has ended, after at most 30 seconds. If you quit Fax instead, the new version starts the next time.
+- **No install, only the link.** The notice offers only the release page when the build has no update key (a build from source), when Fax does not run from `Fax.app`, when macOS runs it from a read-only place (a disk image, or App Translocation of an app that you opened from Downloads), or when Fax cannot write to the folder of the app. Move `Fax.app` to `/Applications` and open it from there.
 - **Turn it off.** In the settings (`⌘,`), clear "Check for updates at the start and once a day". Fax writes `"check_for_updates": false` to `config.json`. `⌘⇧U` still works.
 - **What Fax sends.** One HTTPS request without a token, without account data and without an identifier of you or your Mac. The `User-Agent` is `Fax/<version>`. GitHub sees your IP address and the version of Fax. GitHub allows 60 requests per hour from one IP address without a token ([Rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)). Fax sends at most a few.
 - **Versions.** Fax compares `MAJOR.MINOR.PATCH` as numbers. The endpoint gives no drafts and no pre-releases ([Get the latest release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)), and Fax ignores a tag with a pre-release part, such as `v1.2.0-rc.1`.
 - **Release text.** Fax does not show the text of a release. It reads only the tag, the page link and the state.
 - **Private repository.** GitHub answers 404 to a request without a token for a private repository ([Troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)). Fax then shows nothing. So the check works only when the repository is public.
-- Demo mode, a capture and a test build send no update request. The settings dialog shows the version of Fax.
+- **Gatekeeper.** Fax writes the download and the new app itself, so the new app has no `com.apple.quarantine` attribute, and "Gatekeeper only checks quarantined files the first time they're opened" ([TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)). So macOS shows no prompt after an update. Fax never sets or removes the attribute on a file. Only the first install from the browser needs **Open Anyway** (see [Install a release](#install-a-release)).
+- **Ad-hoc signature.** The project has no Apple Developer ID, so each release has an ad-hoc signature. The Ed25519 signature of the release is then the only check of who made an update.
+- **Keychain.** For macOS, each build with an ad-hoc signature is a new program. So after each update, macOS asks again for access to the keychain items of Fax: the Google token and the Jev key. Click **Always Allow**. A Developer ID signature would stop these prompts.
+- Demo mode, a capture and a test build send no update request, write no file and start no process. The settings dialog shows the version of Fax.
 
 ### Install a release
 
@@ -345,7 +357,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘R` | Sync |
 | `⌘,` | Settings: add or remove the Jev key, the update check |
-| `⌘⇧U` | Check for updates. While the update notice shows: open the release page |
+| `⌘⇧U` | Check for updates. While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
@@ -374,6 +386,9 @@ In a new message:
 - A `cid:` image that loads after the answer opened is not in its quote.
 - An attachment of a forward that did not load has no retry. Remove it, or forward again.
 - Fax does not save drafts. A closed message is gone.
+- The update check works only while the repository is public. A build from source has no update key and offers only the release page.
+- After each update, macOS asks again for access to the keychain items of Fax, because a release has an ad-hoc signature. See [Updates](#updates).
+- An update changes the app only after a restart. Fax installs no update without a click.
 
 ## Development
 

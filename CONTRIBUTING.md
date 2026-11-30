@@ -45,6 +45,10 @@ It runs each scene whose name starts with `check-` in the real web view and exit
 
 The fixture data is in `src/demo.rs`. Use invented names and addresses on `example.com`, `example.org` or `example.net`. Never put real mail, a real name, a real address or a real signature in code, tests or fixtures. Tests use invented keys and client IDs.
 
+## Releases
+
+`RELEASING.md` has the steps for a release, the release key and the first test of an update.
+
 ## Commits
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`.
