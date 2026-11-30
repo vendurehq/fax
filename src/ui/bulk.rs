@@ -139,24 +139,24 @@ pub(super) fn choices(selected: &[&Thread], labels: bool) -> Vec<Choice> {
     };
     let starred = selected.iter().all(|t| t.starred());
     vec![
-        choice(Kind::Archive, "archive", "Archive", "E", "None of them is in the Inbox"),
+        choice(Kind::Archive, "archive", "Archive", "E", "Not in the Inbox"),
         choice(
             Kind::MoveToInbox,
             "inbox",
             "Move to inbox",
             "⇧E",
-            "Each one is in the Inbox, Trash or Spam",
+            "Not archived",
         ),
         match move_kind(Kind::Spam, selected) {
             Kind::NotSpam => choice(Kind::NotSpam, "shield-check", "Not spam", "!", ""),
-            kind => choice(kind, "octagon-alert", "Report spam", "!", "Each one is spam"),
+            kind => choice(kind, "octagon-alert", "Report spam", "!", "Already spam"),
         },
         match move_kind(Kind::Delete, selected) {
             Kind::Restore => choice(Kind::Restore, "inbox", "Move to inbox", "#", ""),
-            kind => choice(kind, "trash", "Delete", "#", "Each one is in Trash"),
+            kind => choice(kind, "trash", "Delete", "#", "Already in Trash"),
         },
-        choice(Kind::MarkRead, "mail-open", "Mark as read", "⇧I", "None of them is unread"),
-        choice(Kind::MarkUnread, "mail", "Mark as unread", "⇧U", "Each one is unread"),
+        choice(Kind::MarkRead, "mail-open", "Mark as read", "⇧I", "Already read"),
+        choice(Kind::MarkUnread, "mail", "Mark as unread", "⇧U", "Already unread"),
         if starred {
             choice(Kind::Star, "star-fill", "Remove star", "S", "")
         } else {
@@ -167,7 +167,7 @@ pub(super) fn choices(selected: &[&Thread], labels: bool) -> Vec<Choice> {
             icon: "tag",
             name: "Labels",
             key: "L",
-            off: (!labels).then_some("You have no labels"),
+            off: (!labels).then_some("No labels"),
         },
     ]
 }
@@ -572,13 +572,16 @@ impl Fax {
                     .child(icon(choice.icon, if off { p.text_quaternary } else { p.text_tertiary }))
                     .child(
                         div()
-                            .flex_1()
+                            .flex_none()
                             .text_color(if off { p.text_quaternary } else { p.text })
                             .child(choice.name),
                     )
+                    .child(div().flex_1())
                     .map(|row| match choice.off {
                         Some(reason) => row.child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(theme::TEXT_MINI)
                                 .text_color(p.text_quaternary)
                                 .child(reason),
@@ -639,6 +642,8 @@ impl Fax {
                                 .text_color(p.text_tertiary)
                                 .child(if more {
                                     "Only the loaded rows. The view has more conversations."
+                                } else if count == 1 {
+                                    "Each key acts on it."
                                 } else {
                                     "Each key acts on all of them."
                                 }),
@@ -740,13 +745,13 @@ mod tests {
                 .unwrap()
                 .off
         };
-        assert_eq!(off(&[&archived], "Archive"), Some("None of them is in the Inbox"));
+        assert_eq!(off(&[&archived], "Archive"), Some("Not in the Inbox"));
         assert_eq!(off(&[&archived], "Move to inbox"), None);
-        assert_eq!(off(&[&inbox], "Mark as unread"), Some("Each one is unread"));
+        assert_eq!(off(&[&inbox], "Mark as unread"), Some("Already unread"));
         assert_eq!(off(&[&archived], "Mark as unread"), None);
-        assert_eq!(off(&[&archived], "Mark as read"), Some("None of them is unread"));
-        assert_eq!(off(&[&trashed], "Archive"), Some("None of them is in the Inbox"));
-        assert!(choices(&[&inbox], false).iter().any(|c| c.off == Some("You have no labels")));
+        assert_eq!(off(&[&archived], "Mark as read"), Some("Already read"));
+        assert_eq!(off(&[&trashed], "Archive"), Some("Not in the Inbox"));
+        assert!(choices(&[&inbox], false).iter().any(|c| c.off == Some("No labels")));
         // In Trash, `#` moves the selection to the inbox.
         let restore = choices(&[&trashed], true);
         assert!(restore.iter().any(|c| c.kind == Some(Kind::Restore) && c.off.is_none()));

@@ -435,6 +435,10 @@ pub const SCENES: &[Scene] = &[
     },
     // Selection and bulk actions.
     Scene {
+        name: "select-one",
+        steps: &[Open("contract"), Press("x")],
+    },
+    Scene {
         name: "select",
         steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("shift-j")],
     },
