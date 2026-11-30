@@ -141,7 +141,7 @@ impl Fax {
         }
     }
 
-    /// A dialog in the style of Linear's command menu. The web view is hidden while
+    /// A dialog in the style of the Vendure command palette. The web view is hidden while
     /// it shows, because GPUI cannot draw above it.
     pub(super) fn render_labels(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let picker = self.picker.as_ref()?;
@@ -217,11 +217,11 @@ impl Fax {
                             if checked || mixed {
                                 let mark = if checked { "check" } else { "minus" };
                                 check
-                                    .border_color(p.brand)
-                                    .bg(p.brand)
-                                    .child(icon(mark, gpui_kit::white()).size(px(12.)))
+                                    .border_color(p.primary)
+                                    .bg(p.primary)
+                                    .child(icon(mark, p.primary_text).size(px(12.)))
                             } else {
-                                check.border_color(p.border_strong)
+                                check.border_color(p.control_border)
                             }
                         }),
                 )
@@ -255,11 +255,9 @@ impl Fax {
             .flex_col()
             .w(px(440.))
             .h_auto()
-            .rounded(theme::RADIUS_8)
-            .border_1()
-            .border_color(p.border_strong)
-            .bg(p.elevated)
-            .shadow_lg()
+            .rounded(theme::RADIUS_16)
+            .bg(p.menu)
+            .shadow(p.overlay_shadow())
             .overflow_hidden()
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_highlight(-1, cx)))
@@ -294,7 +292,7 @@ impl Fax {
                 .justify_center()
                 .items_start()
                 .pt(px(96.))
-                .bg(p.overlay)
+                .bg(p.scrim_subtle)
                 .on_click(cx.listener(|this, _, window, cx| this.close_labels(window, cx)))
                 .child(dialog),
         )

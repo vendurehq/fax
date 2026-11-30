@@ -1,6 +1,6 @@
 # Fax
 
-A native Gmail client for macOS, written in Rust with GPUI. The interface uses the Linear design tokens. Jev sorts the inbox into two sections:
+A native Gmail client for macOS, written in Rust with GPUI. The interface uses the tokens of the [Vendure design system](https://github.com/vendurehq/design), version 3, at commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b` (`src/theme.rs`). Jev sorts the inbox into two sections:
 
 - **Action required**: mail that waits for you.
 - **Everything else**: newsletters, receipts, notifications and other mail. Fax gives each thread a category label.
@@ -246,7 +246,7 @@ In a new message:
 cargo test
 ```
 
-The tests include headless UI tests of the inbox sections, the keyboard and the composer. The Inter font in `assets/fonts` has the SIL Open Font License (`assets/fonts/OFL.txt`).
+The tests include headless UI tests of the inbox sections, the keyboard and the composer. The fonts in `assets/fonts` have the SIL Open Font License: Inter (`assets/fonts/OFL.txt`) and Geist Mono (`assets/fonts/GeistMono-OFL.txt`).
 
 ### Screenshots
 

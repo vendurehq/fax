@@ -2296,11 +2296,12 @@ fn primary_button(id: &'static str, label: &'static str, p: Palette) -> Stateful
         .h_7()
         .px_3()
         .rounded(theme::RADIUS_6)
-        .bg(p.brand)
-        .text_color(gpui_kit::white())
+        .bg(p.primary)
+        .shadow(p.control_shadow())
+        .text_color(p.primary_text)
         .font_weight(theme::WEIGHT_MEDIUM)
         .cursor_pointer()
-        .hover(|style| style.bg(p.accent))
+        .hover(|style| style.bg(p.primary_hover))
         .child(label)
 }
 
@@ -2403,6 +2404,18 @@ fn dot(color: Hsla) -> Div {
     div().flex_none().size_2().rounded_full().bg(color)
 }
 
+/// The brand mark at the left edge of the selected row.
+fn selected_marker(p: Palette) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .top(px(10.))
+        .bottom(px(10.))
+        .w(px(2.))
+        .rounded_full()
+        .bg(p.brand)
+}
+
 fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
     let initial: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()
@@ -2412,8 +2425,8 @@ fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
         .justify_center()
         .size(size)
         .rounded_full()
-        .bg(p.brand)
-        .text_color(gpui_kit::white())
+        .bg(p.selected)
+        .text_color(p.text_tertiary)
         .text_size(theme::TEXT_MICRO)
         .font_weight(theme::WEIGHT_SEMIBOLD)
         .child(initial)
@@ -2422,10 +2435,10 @@ fn avatar(name: &str, size: Pixels, p: Palette) -> Div {
 fn category_color(category: Category, p: Palette) -> Hsla {
     match category {
         Category::Newsletter => p.blue,
-        Category::Promotion => p.orange,
+        Category::Promotion => p.gold,
         Category::Receipt => p.green,
         Category::Notification => p.yellow,
-        Category::Social => p.teal,
+        Category::Social => p.violet,
         Category::Calendar => p.red,
         Category::Update => p.text_tertiary,
     }
@@ -2454,7 +2467,7 @@ fn section_title(title: &'static str, p: Palette) -> Div {
         .child(title)
 }
 
-/// Linear label: outlined pill with a colored dot.
+/// A label: an outline badge with a colored dot.
 fn pill(label: impl Into<SharedString>, color: Hsla, p: Palette) -> Div {
     div()
         .flex()
@@ -2520,7 +2533,7 @@ fn loading_row(index: usize, p: Palette) -> Div {
         div()
             .flex()
             .items_center()
-            .child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.hover))
+            .child(div().w(px(width)).h(px(8.)).rounded(px(4.)).bg(p.selected))
             .child(div().w_0().overflow_hidden().child("\u{a0}"))
     };
     div()
@@ -2603,8 +2616,8 @@ impl Fax {
                     .justify_center()
                     .size_12()
                     .rounded(theme::RADIUS_12)
-                    .bg(p.brand)
-                    .child(icon("mail", gpui_kit::white()).size_6()),
+                    .bg(p.brand_fill)
+                    .child(icon("mail", p.brand_foreground).size_6()),
             )
             .child(
                 div()
@@ -2636,7 +2649,8 @@ impl Fax {
                         .border_1()
                         .border_color(p.border)
                         .bg(p.panel)
-                        .font_family("Menlo")
+                        .font_family(theme::MONO)
+                        .font_features(theme::mono_features())
                         .text_size(theme::TEXT_MINI)
                         .text_color(p.text_secondary)
                         .child(
@@ -2652,6 +2666,15 @@ impl Fax {
             .justify_center()
             .window_control_area(WindowControlArea::Drag)
             .child(column.child(div().text_color(p.text_tertiary).child(self.status.clone())))
+    }
+
+    /// The icon of the active view is the brand mark.
+    fn nav_icon_color(&self, view: &View, p: Palette) -> Hsla {
+        if self.view == *view {
+            p.brand
+        } else {
+            p.text_tertiary
+        }
     }
 
     fn nav_item(
@@ -2678,7 +2701,7 @@ impl Fax {
             .rounded(theme::RADIUS_6)
             .font_weight(theme::WEIGHT_MEDIUM)
             .text_color(if active { p.text } else { p.text_secondary })
-            .when(active, |item| item.bg(p.selected))
+            .when(active, |item| item.bg(p.sidebar_active))
             .cursor_pointer()
             .hover(|style| style.bg(p.hover))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2757,7 +2780,7 @@ impl Fax {
                     .overflow_y_scroll()
                     .child(self.nav_item(
                         View::Inbox,
-                        icon("inbox", p.text_tertiary).into_any_element(),
+                        icon("inbox", self.nav_icon_color(&View::Inbox, p)).into_any_element(),
                         p,
                         cx,
                     ))
@@ -2767,14 +2790,15 @@ impl Fax {
                     .children(SYSTEM_VIEWS.iter().map(|(id, _, icon_name)| {
                         self.nav_item(
                             View::Label(id.to_string()),
-                            icon(icon_name, p.text_tertiary).into_any_element(),
+                            icon(icon_name, self.nav_icon_color(&View::Label(id.to_string()), p))
+                                .into_any_element(),
                             p,
                             cx,
                         )
                     }))
                     .child(self.nav_item(
                         View::All,
-                        icon("mails", p.text_tertiary).into_any_element(),
+                        icon("mails", self.nav_icon_color(&View::All, p)).into_any_element(),
                         p,
                         cx,
                     ))
@@ -2872,6 +2896,7 @@ impl Fax {
         // The checkbox shows on hover, and on each row while a selection exists. It
         // takes the place of the unread dot.
         let selecting = !self.selection.is_empty();
+        let marked = checked || (selected && !selecting);
         let check_id = thread.id.clone();
         let checkbox = div()
             .id(SharedString::from(format!("check-{id}")))
@@ -2887,11 +2912,11 @@ impl Fax {
             .map(|check| {
                 if checked {
                     check
-                        .border_color(p.brand)
-                        .bg(p.brand)
-                        .child(icon("check", gpui_kit::white()).size(px(10.)))
+                        .border_color(p.primary)
+                        .bg(p.primary)
+                        .child(icon("check", p.primary_text).size(px(10.)))
                 } else {
-                    check.border_color(p.text_quaternary).bg(p.panel)
+                    check.border_color(p.control_border).bg(p.panel)
                 }
             })
             .when(!selecting && !hovered, |check| {
@@ -2950,17 +2975,13 @@ impl Fax {
             .cursor_pointer()
             .relative()
             .group("row")
-            .when(selected, |row| row.bg(p.selected))
-            .when(hovered && !selected, |row| row.bg(p.hover))
-            // A selected row has a brand tint, above the mark of the open row.
-            .when(checked, |row| row.bg(p.brand.opacity(0.16)))
-            .hover(move |style| {
-                style.bg(match (checked, selected) {
-                    (true, _) => p.brand.opacity(0.22),
-                    (false, true) => p.selected,
-                    (false, false) => p.hover,
-                })
-            })
+            // A checked row is the selected row of the Vendure table: the muted
+            // fill and the brand bar. Without a selection, the open row has the
+            // same mark. During a selection, the open row is only the cursor, so
+            // it has the hover fill.
+            .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
+            .when(!marked && (hovered || selected), |row| row.bg(p.hover))
+            .hover(move |style| style.bg(if marked { p.selected } else { p.hover }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_row(&id, event.modifiers(), window, cx)
             }))
@@ -3339,7 +3360,9 @@ impl Render for Fax {
             .size_full()
             .bg(p.bg)
             .font_family(theme::FONT)
+            .font_features(theme::font_features())
             .text_size(theme::TEXT_SMALL)
+            .line_height(relative(theme::LINE_RELATIVE))
             .text_color(p.text);
 
         if self.gmail.is_none() {
@@ -3347,14 +3370,14 @@ impl Render for Fax {
         }
         root.child(self.render_sidebar(p, cx))
             .child(
-                // Linear draws the content as a panel inset in the window.
+                // The content is a `surface` panel inset in the `background`.
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .my_2()
                     .mr_2()
-                    .rounded(theme::RADIUS_8)
+                    .rounded(theme::RADIUS_12)
                     .border_1()
                     .border_color(p.border)
                     .bg(p.panel)
