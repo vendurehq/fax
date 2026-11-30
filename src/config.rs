@@ -16,18 +16,23 @@ const BUILT_IN: (Option<&str>, Option<&str>) = (
 pub struct Config {
     pub google_client_id: String,
     pub google_client_secret: String,
+    /// Where the client secret comes from. Fax can remove only a client of
+    /// `config.json`.
+    pub client_from: KeySource,
     /// TypeSafe API key for Jev. Without it, threads stay unsorted.
     pub typesafe_api_key: Option<String>,
     /// Where `typesafe_api_key` comes from. `None` when there is no key.
     pub jev_key_from: Option<KeySource>,
 }
 
-/// The source of the Jev key. Fax can remove only a key in the keychain.
+/// The source of a secret. Fax can remove only a secret in the keychain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KeySource {
     Env,
     File,
     Keychain,
+    /// The Google client of this build.
+    Build,
 }
 
 /// The fields of `config.json`. Each one is optional.
@@ -136,31 +141,34 @@ fn resolve(
     );
     let file_id = set(file.google_client_id);
     // A secret in the file is from a migration that failed. It comes first.
-    let file_secret = match set(file.google_client_secret) {
-        Some(secret) => Some(secret),
-        None if file_id.is_some() => set(client_secret()),
-        None => None,
+    let (file_secret, file_from) = match set(file.google_client_secret) {
+        Some(secret) => (Some(secret), KeySource::File),
+        None if file_id.is_some() => (set(client_secret()), KeySource::Keychain),
+        None => (None, KeySource::Keychain),
     };
     let sources = [
         (
             set(env("FAX_GOOGLE_CLIENT_ID")),
             set(env("FAX_GOOGLE_CLIENT_SECRET")),
+            KeySource::Env,
             "FAX_GOOGLE_CLIENT_ID is set, but FAX_GOOGLE_CLIENT_SECRET is not",
         ),
         (
             file_id,
             file_secret,
+            file_from,
             "config.json has a client ID, but the keychain has no client secret",
         ),
         (
             built_in.0,
             built_in.1,
+            KeySource::Build,
             "This build has a client ID, but no client secret",
         ),
     ];
-    let (google_client_id, google_client_secret) =
+    let (google_client_id, google_client_secret, client_from) =
         match sources.into_iter().find(|(id, ..)| id.is_some()) {
-            Some((Some(id), Some(secret), _)) => (id, secret),
+            Some((Some(id), Some(secret), from, _)) => (id, secret, from),
             Some((.., problem)) => return Err(problem.into()),
             None => return Err("No Google OAuth client".into()),
         };
@@ -176,6 +184,7 @@ fn resolve(
     Ok(Config {
         google_client_id,
         google_client_secret,
+        client_from,
         typesafe_api_key,
         jev_key_from,
     })
@@ -203,6 +212,24 @@ fn save_client_to(path: &Path, keychain: &dyn Secret, id: &str, secret: &str) ->
         return Err(error);
     }
     Ok(())
+}
+
+/// Remove the Google client of `config.json` and its secret in the keychain. A
+/// test build writes no file and has no keychain.
+pub fn remove_client() -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    remove_client_from(&path(), &client_keychain()?)
+}
+
+/// Remove the secret first. When that fails, nothing changes.
+fn remove_client_from(path: &Path, keychain: &dyn Secret) -> Result<()> {
+    keychain.delete()?;
+    write_fields(
+        path,
+        &[("google_client_id", None), ("google_client_secret", None)],
+    )
 }
 
 /// Whether the automatic update check is on. It is on when `config.json` does not
@@ -488,6 +515,7 @@ mod tests {
         assert!(!text.contains("secret"), "{text}");
         let config = loaded(&path, &keychain).unwrap();
         assert_eq!(client(&Ok(config.clone())), pair("new-id", "new-secret"));
+        assert_eq!(config.client_from, KeySource::Keychain);
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(read(&path).check_for_updates, Some(false));
         assert_eq!(mode(&path), 0o600);
@@ -528,7 +556,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, OLD).unwrap();
         let before = loaded(&path, &Fake::default()).unwrap();
-        assert_eq!(client(&Ok(before)), pair("file-id", "file-secret"));
+        assert_eq!(before.client_from, KeySource::File);
 
         let keychain = Fake::default();
         migrate(&path, &keychain).unwrap();
@@ -538,6 +566,7 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         let after = loaded(&path, &keychain).unwrap();
         assert_eq!(client(&Ok(after.clone())), pair("file-id", "file-secret"));
+        assert_eq!(after.client_from, KeySource::Keychain);
         assert_eq!(after.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(read(&path).check_for_updates, Some(false));
 
@@ -593,6 +622,37 @@ mod tests {
     }
 
     #[test]
+    fn the_remove_deletes_the_secret_and_the_id_and_keeps_the_other_fields() {
+        let (dir, path) = temp_config();
+        let keychain = Fake::default();
+        save_client_to(&path, &keychain, "file-id", "file-secret").unwrap();
+        write_fields(&path, &[("typesafe_api_key", Some("file-key".into()))]).unwrap();
+
+        let refused = Fake { fail: true, ..Fake::default() };
+        *refused.value.borrow_mut() = Some("file-secret".into());
+        assert!(remove_client_from(&path, &refused).is_err());
+        assert_eq!(read(&path).google_client_id.as_deref(), Some("file-id"));
+
+        remove_client_from(&path, &keychain).unwrap();
+        assert_eq!(keychain.get(), None);
+        assert_eq!(loaded(&path, &keychain).err().unwrap(), "No Google OAuth client");
+        assert_eq!(read(&path).typesafe_api_key.as_deref(), Some("file-key"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_source_of_the_client_is_known() {
+        let config = resolve(&env(&[]), File::default(), BUILT, || None, || None).unwrap();
+        assert_eq!(config.client_from, KeySource::Build);
+        let variables = env(&[
+            ("FAX_GOOGLE_CLIENT_ID", "env-id"),
+            ("FAX_GOOGLE_CLIENT_SECRET", "env-secret"),
+        ]);
+        let config = resolve(&variables, File::default(), NONE, || None, || None).unwrap();
+        assert_eq!(config.client_from, KeySource::Env);
+    }
+
+    #[test]
     fn the_update_setting_keeps_the_other_fields() {
         let (dir, path) = temp_config();
         let keychain = Fake::default();
@@ -611,6 +671,7 @@ mod tests {
         assert!(save_update_check(false).is_err());
         assert!(checks_updates());
         assert!(save_client("id", "secret").is_err());
+        assert!(remove_client().is_err());
         assert!(keychain().is_err());
         assert!(client_keychain().is_err());
         assert!(store_jev_key("key").is_err());

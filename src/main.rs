@@ -19,6 +19,7 @@ mod oauth;
 mod reply;
 mod signature;
 mod smart;
+mod setup_file;
 mod smart_log;
 mod store;
 mod theme;
@@ -91,6 +92,14 @@ fn main() {
     if background {
         app = app.with_windowing(WindowingRequest::Headless);
     }
+    // Finder opens a setup file with the app. Demo mode and a capture take no
+    // file of this Mac.
+    let (opened, opened_urls) = gpui_kit::base::async_util::unbounded::<Vec<String>>();
+    if demo.is_none() {
+        app.on_open_urls(move |urls| {
+            let _ = opened.try_send(urls);
+        });
+    }
     app.run(move |cx| {
         // Before the first window and the first web view. See `focus_guard`.
         if background {
@@ -135,7 +144,7 @@ fn main() {
                 .as_ref()
                 .ok()
                 .and_then(|_| oauth::stored_refresh_token());
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let (window, fax) = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let setup = config.is_err();
                     let mut fax = ui::Fax::new(config, refresh_token, window, cx);
@@ -147,6 +156,14 @@ fn main() {
                 })
             })
             .expect("the window opens");
+            cx.spawn(async move |cx| {
+                while let Ok(urls) = opened_urls.recv().await {
+                    let _ = window.update(cx, |_, window, cx| {
+                        fax.update(cx, |fax, cx| fax.open_urls(urls, window, cx))
+                    });
+                }
+            })
+            .detach();
         }
         if !background {
             cx.activate(true);

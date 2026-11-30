@@ -101,6 +101,8 @@ pub enum Step {
     Setup,
     /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
     JevOff,
+    /// Import a setup file with this text.
+    SetupFile(&'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -651,6 +653,31 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "jev-key-saved",
         steps: &[Open("contract"), Press("cmd-,")],
+    },
+    // The setup file. In demo mode, `⌘O` reads no file and shows the setup file of
+    // demo mode, and an export or an import saves nothing.
+    Scene {
+        name: "setup-file-settings",
+        steps: &[Open("contract"), Press("cmd-,")],
+    },
+    Scene {
+        name: "setup-file-export",
+        steps: &[Open("contract"), Press("cmd-,"), Press("cmd-shift-e")],
+    },
+    Scene {
+        name: "setup-file-import",
+        steps: &[Open("contract"), Press("cmd-,"), Press("cmd-o")],
+    },
+    Scene {
+        name: "setup-file-import-setup",
+        steps: &[Setup, Press("cmd-o")],
+    },
+    Scene {
+        name: "setup-file-error",
+        steps: &[
+            Setup,
+            SetupFile(r#"{ "version": 1, "jev_key": "ts_demo_0000", "refresh_token": "demo" }"#),
+        ],
     },
     // Updates. Demo mode sends no request: a check offers the next minor version.
     Scene {
@@ -1787,6 +1814,7 @@ fn play(
             fax.setup.demo_key = None;
             cx.notify();
         })?,
+        SetupFile(text) => this.update(cx, |fax, cx| fax.import_text(text, window, cx))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

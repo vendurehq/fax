@@ -45,6 +45,7 @@ mod select;
 mod smart;
 mod smart_log;
 mod setup;
+mod setup_file;
 mod update;
 
 use actions::{Kind, Tip};
@@ -2082,6 +2083,9 @@ impl Fax {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        if self.setup_file_key(event, window, cx) {
+            return;
+        }
         if modifiers.platform && modifiers.alt && key == "r" {
             return self.reveal_saved(cx);
         }
@@ -2097,7 +2101,7 @@ impl Fax {
         if modifiers.platform && modifiers.shift && key == "u" && self.gmail.is_some() {
             return self.update_key(cx);
         }
-        if modifiers.platform && key == "," && self.gmail.is_some() {
+        if modifiers.platform && key == "," && (self.gmail.is_some() || self.config.is_ok()) {
             return self.open_jev(window, cx);
         }
         if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() {
@@ -2210,6 +2214,9 @@ impl Fax {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.discard_asked() {
             return self.cancel_discard(cx);
+        }
+        if self.setup_file_is_open() {
+            return self.close_setup_file(window, cx);
         }
         if self.setup.jev_is_open() {
             return self.close_jev(window, cx);
@@ -2769,6 +2776,9 @@ impl Fax {
                 .items_center()
                 .justify_center()
                 .window_control_area(WindowControlArea::Drag)
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.import_paths(paths.paths().to_vec(), window, cx)
+                }))
                 .child(self.render_setup(problem, p, cx).child(status));
         }
         let column = div()
@@ -3543,6 +3553,7 @@ impl Render for Fax {
                 && self.files.picker.is_none()
                 && !self.smart.covers()
                 && !self.setup.jev_is_open()
+                && !self.setup_file_is_open()
                 && self.label_edit.is_none()
                 && self.filter_list.is_none()
                 && self.selection.is_empty();
@@ -3567,7 +3578,10 @@ impl Render for Fax {
             .text_color(p.text);
 
         if self.gmail.is_none() {
-            return root.child(self.render_welcome(p, cx));
+            return root
+                .child(self.render_welcome(p, cx))
+                .children(self.render_jev(p, cx))
+                .children(self.render_setup_file(p, cx));
         }
         root.child(self.render_sidebar(p, cx))
             .child(
@@ -3594,6 +3608,7 @@ impl Render for Fax {
             .children(self.render_smart_editor(p, cx))
             .children(self.render_log(p, cx))
             .children(self.render_jev(p, cx))
+            .children(self.render_setup_file(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
@@ -3664,6 +3679,7 @@ mod tests {
         Config {
             google_client_id: "id".into(),
             google_client_secret: "secret".into(),
+            client_from: crate::config::KeySource::Keychain,
             typesafe_api_key: None,
             jev_key_from: None,
         }
