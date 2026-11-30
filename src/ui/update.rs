@@ -210,6 +210,16 @@ impl Fax {
         if self.compose.is_some() || reply {
             return self.set_status("Send or close the message first, then restart", cx);
         }
+        // A held send, or a scheduled send whose request runs, would not finish. A
+        // scheduled message that waits for its time is in `scheduled.json`, and the
+        // next start sends it.
+        let schedule = &self.scheduled.schedule;
+        if self.send_held() || schedule.entries().iter().any(|entry| entry.sending) {
+            return self.set_status("Wait until the message is sent, then restart", cx);
+        }
+        if schedule.asked().is_some() {
+            return self.set_status("Answer the question about the late message first", cx);
+        }
         if self.fixture.is_some() {
             return self.set_status("Demo mode does not restart", cx);
         }
@@ -552,6 +562,80 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_send_in_the_undo_send_hold_blocks_the_restart(cx: &mut TestAppContext) {
+        use crate::ui::tests::{inbox, press};
+        use gpui_kit::SharedString;
+        use gpui_kit::test::TestWindowExt;
+
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+                fax.demo_update("installed", cx);
+            })
+        });
+        press(cx, window, "c");
+        cx.update_window(window, |_, window, cx| {
+            window.input("ann@example.com,", cx);
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-send"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let restart = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                fax.update(cx, |fax, cx| {
+                    fax.update_key(cx);
+                    fax.status.to_string()
+                })
+            })
+        };
+        // The composer is closed, but the message waits in the hold.
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        assert_eq!(restart(cx), "Wait until the message is sent, then restart");
+        // After the hold, the send of demo mode fails. The message is a draft in
+        // Gmail, so the restart can go.
+        cx.executor().advance_clock(std::time::Duration::from_secs(11));
+        cx.run_until_parked();
+        assert_eq!(restart(cx), "Demo mode does not restart");
+    }
+
+    #[gpui_kit::test]
+    fn a_scheduled_send_that_runs_or_the_late_question_blocks_the_restart(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        let entry = |draft: &str| crate::schedule::Entry {
+            draft: draft.into(),
+            message: "m1".into(),
+            at: 1_000,
+            from: None,
+            sending: false,
+        };
+        fax.update(cx, |fax, cx| {
+            fax.demo_update("installed", cx);
+            let schedule = &mut fax.scheduled.schedule;
+            // A message that waits for its time does not block: the next start
+            // reads the schedule.
+            schedule.add(entry("d1"), 0).unwrap();
+            fax.update_key(cx);
+            assert_eq!(fax.status.as_ref(), "Demo mode does not restart");
+
+            fax.scheduled.schedule.sending("d1");
+            fax.update_key(cx);
+            assert_eq!(fax.status.as_ref(), "Wait until the message is sent, then restart");
+
+            let schedule = &mut fax.scheduled.schedule;
+            schedule.sent("d1");
+            schedule.add(entry("d2"), 0).unwrap();
+            assert!(schedule.due(1_000 + 16 * 60).is_empty());
+            assert!(schedule.asked().is_some());
+            fax.update_key(cx);
+            assert_eq!(fax.status.as_ref(), "Answer the question about the late message first");
+        });
     }
 
     #[gpui_kit::test]
