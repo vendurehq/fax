@@ -165,7 +165,7 @@ pub fn problem(files: &[Attached]) -> Option<String> {
 fn over_limit(total: u64) -> Option<String> {
     (total > MAX_FILES).then(|| {
         format!(
-            "The files have {}. Gmail sends at most {}. Remove some, or share them from Google Drive",
+            "The files have {}. Gmail sends at most {}. Remove some",
             attachments::size(total),
             attachments::size(MAX_FILES)
         )

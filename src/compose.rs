@@ -982,13 +982,15 @@ impl Composer {
         let note = match (&self.note, problem, self.waiting) {
             (Some(note), _, _) => Some((note.clone(), p.red)),
             (None, Some(problem), _) => {
-                let color = if self.files.files().iter().any(|f| {
-                    matches!(f.source, crate::attach::Source::Loading { .. })
-                }) {
-                    p.text_tertiary
-                } else {
-                    p.red
+                // Grey while files load. A file that did not load is an error.
+                let has = |loading: bool| {
+                    self.files.files().iter().any(|f| match f.source {
+                        crate::attach::Source::Loading { .. } => loading,
+                        crate::attach::Source::Failed(_) => !loading,
+                        _ => false,
+                    })
                 };
+                let color = if has(true) && !has(false) { p.text_tertiary } else { p.red };
                 Some((problem, color))
             }
             (None, None, true) => Some(("Loading the original…".to_string(), p.text_tertiary)),

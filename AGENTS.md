@@ -79,7 +79,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `compose-attachments` | A new message with three files as chips below the body, one with a long name, and the total size |
 | `compose-attachments-large` | A new message with files above the limit of Gmail: the total and the note in red |
 | `forward-attachments-loading` | A forward whose first file loads and whose other file did not load |
-| `forward-inline` | A forward of the HTML mail with an inline image: the image in the quote, the other file as a chip |
+| `forward-inline` | A forward of the HTML mail with an inline image, scrolled to the end: the image in the quote, the other file as a chip |
 | `reply-attachments` | Text in the reply box and two files as chips below it |
 
 `cargo run -- --scenes` lists them.

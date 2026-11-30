@@ -446,7 +446,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "forward-inline",
-        steps: &[Open("receipt"), Press("f")],
+        steps: &[Open("receipt"), Press("f"), Scroll(1.)],
     },
     Scene {
         name: "reply-attachments",

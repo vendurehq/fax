@@ -213,7 +213,7 @@ pub(crate) fn render<T: 'static>(
                 .items_center()
                 .gap(px(6.))
                 .h(px(28.))
-                .max_w(px(300.))
+                .max_w(px(400.))
                 .pl_2()
                 .pr(px(2.))
                 .rounded(theme::RADIUS_6)
