@@ -37,6 +37,17 @@ pub enum Step {
     /// Show the open view as a sync shows it while the threads load: the first
     /// rows of its list have data, and the other rows load.
     Loading(usize),
+    /// Open All Mail, as a click in the sidebar does.
+    AllMail,
+    /// Add this many older threads to the inbox of the fixture, and sync the open view.
+    /// Jev has sorted those of the first page.
+    Older(usize),
+    /// Scroll the list to its end.
+    ListEnd,
+    /// Show the open view while its next page loads, scrolled to the end.
+    More,
+    /// The list of the open view fails with this error, as Gmail answers it.
+    Fail(&'static str),
     /// Set the signature of the account, as its load from Gmail does.
     Signature(Option<&'static str>),
     /// Run script in the open editor: the composer body, or else the reply
@@ -303,6 +314,61 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "loading-rows",
         steps: &[Loading(4)],
+    },
+    // Search, All Mail and the pages after the first one.
+    Scene {
+        name: "search-field",
+        steps: &[Press("/"), Type("from:maya has:attachment")],
+    },
+    Scene {
+        name: "search-run",
+        steps: &[Press("/"), Type("maya"), Press("enter")],
+    },
+    Scene {
+        name: "search",
+        steps: &[
+            Press("/"),
+            Type("contract"),
+            Press("enter"),
+            Press("escape"),
+            Open("contract"),
+        ],
+    },
+    Scene {
+        name: "search-empty",
+        steps: &[Press("/"), Type("zebra crossing"), Press("enter")],
+    },
+    Scene {
+        name: "search-refused",
+        steps: &[
+            Press("/"),
+            Type("from:(maya"),
+            Press("enter"),
+            Fail("HTTP 400 invalidArgument: Invalid query"),
+        ],
+    },
+    Scene {
+        name: "search-archive",
+        steps: &[
+            Press("/"),
+            Type("halden"),
+            Press("enter"),
+            Press("escape"),
+            Open("contract"),
+            Press("e"),
+        ],
+    },
+    Scene {
+        name: "all-mail",
+        steps: &[AllMail, Open("kickoff")],
+    },
+    Scene {
+        name: "inbox-older",
+        steps: &[Older(40), ListEnd],
+    },
+    Scene {
+        name: "loading-more",
+        steps: &[Older(40), More],
     },
     // Reply all, reply to one message, forward and the quote.
     Scene {
@@ -895,8 +961,16 @@ impl Fax {
         fax.threads = fixture
             .threads
             .iter()
-            .filter(|thread| in_view(thread, INBOX))
+            .filter(|thread| in_view(thread, &INBOX.into()))
             .cloned()
+            .collect();
+        fax.listed = fax
+            .threads
+            .iter()
+            .map(|t| crate::gmail::ThreadRef {
+                id: t.id.clone(),
+                history_id: String::new(),
+            })
             .collect();
         // A view change filters the fixture, and the triage comes from the cache.
         for thread in &fax.threads {
@@ -1017,6 +1091,10 @@ impl Fax {
         self.run = Some(super::Run {
             id: self.next_run,
             source: self.loaded.clone(),
+            page: None,
+            size: self.listed.len(),
+            fill: false,
+            next: None,
             started: std::time::Instant::now(),
             tally: Arc::default(),
             wanted: Some(Vec::new()),
@@ -1026,6 +1104,43 @@ impl Fax {
             _hold: gmail.hold(),
         });
         self.set_status("Syncing…", cx);
+    }
+}
+
+impl Fax {
+    fn show_older(&mut self, count: usize, cx: &mut Context<Self>) {
+        let Some(fixture) = &mut self.fixture else {
+            return;
+        };
+        fixture.extend(demo::older(count));
+        let inbox: Vec<&crate::gmail::Thread> = fixture
+            .iter()
+            .filter(|thread| in_view(thread, &INBOX.into()))
+            .take(crate::gmail::PAGE_SIZE)
+            .collect();
+        for thread in inbox {
+            if self.cache.get(&thread.id, &thread.last().id).is_none() {
+                let triage = crate::jev::Triage {
+                    action: 0.1,
+                    category: crate::jev::Category::Update,
+                };
+                self.cache.insert(&thread.id, &thread.last().id, triage);
+            }
+        }
+        self.sync(cx);
+    }
+
+    /// A run that lists the next page. It sends no request, so the loading rows stay.
+    fn show_more(&mut self, cx: &mut Context<Self>) {
+        self.start_run(Some("demo".into()), crate::gmail::PAGE_SIZE, cx);
+        self.set_status("Loading older threads…", cx);
+        self.list.scroll_to_end();
+    }
+
+    /// A sync of the open view whose list fails with `error`.
+    fn show_failure(&mut self, error: &str, cx: &mut Context<Self>) {
+        self.start_run(None, crate::gmail::PAGE_SIZE, cx);
+        self.run_failed(anyhow::anyhow!(error.to_string()), cx);
     }
 }
 
@@ -1081,6 +1196,14 @@ fn play(
             fax.set_view(super::View::Label(id.to_string()), cx)
         })?,
         Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
+        AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
+        Older(count) => this.update(cx, |fax, cx| fax.show_older(*count, cx))?,
+        ListEnd => this.update(cx, |fax, cx| {
+            fax.list.scroll_to_end();
+            cx.notify();
+        })?,
+        More => this.update(cx, |fax, cx| fax.show_more(cx))?,
+        Fail(error) => this.update(cx, |fax, cx| fax.show_failure(error, cx))?,
         Signature(html) => this.update(cx, |fax, cx| fax.set_signature(html.map(Into::into), cx))?,
         Script(script) => editor.update(cx, |editor, cx| editor.script(script, cx)),
         Sends(body, sig) => checks.expect(&editor, body, *sig, cx),

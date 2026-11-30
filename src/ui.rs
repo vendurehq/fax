@@ -1,5 +1,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +20,7 @@ use crate::compose::{Composer, ComposerEvent, Outgoing, Recipient, Suggest};
 use crate::config::Config;
 use crate::contacts::{self, Contacts};
 use crate::editor::{self, Editor, EditorEvent, Parts};
-use crate::gmail::{self, Fetched, Gmail, Hold, Label, SPAM, TRASH, Thread, ThreadRef};
+use crate::gmail::{self, Fetched, Gmail, Hold, Label, SPAM, Source, TRASH, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
 use crate::net::{self, Tally};
@@ -33,6 +35,7 @@ mod files;
 mod labels;
 mod respond;
 pub mod scenes;
+mod search;
 
 use actions::{Kind, Tip};
 
@@ -54,6 +57,15 @@ const PIECE: usize = 12;
 /// The store keeps the data of at most this many threads, about 10 views of 50.
 /// Above it, the views that the user saw longest ago go first.
 const STORED_THREADS: usize = 500;
+/// The open view keeps the data of at most this many threads. Its list grows with each
+/// page, but the threads farthest from the place of the user lose their data. Their rows
+/// show as loading rows, and load again when they come near.
+const LOADED_THREADS: usize = 300;
+/// The rows this near the top row in view, above and below it, load their data.
+const NEAR: usize = 30;
+/// The next page loads when the end of the list is this many rows below the top row in
+/// view, or nearer.
+const NEAR_END: usize = 30;
 /// Rows that show while the threads of a view load.
 const LOADING_ROWS: usize = 8;
 const INBOX: &str = "INBOX";
@@ -74,14 +86,20 @@ enum View {
     Category(Category),
     /// A Gmail label of the user, or one of `SYSTEM_VIEWS`, by label id.
     Label(String),
+    /// All Mail: each thread except spam and trash.
+    All,
+    /// The results of a Gmail search query.
+    Search(String),
 }
 
 impl View {
-    /// Gmail label whose threads this view shows.
-    fn source(&self) -> &str {
+    /// The threads that this view shows.
+    fn source(&self) -> Source {
         match self {
-            View::Label(id) => id,
-            _ => INBOX,
+            View::Label(id) => Source::Label(id.clone()),
+            View::All => Source::All,
+            View::Search(query) => Source::Search(query.clone()),
+            _ => INBOX.into(),
         }
     }
 }
@@ -93,8 +111,10 @@ enum Group {
     /// Jev has not answered yet, or no API key is set.
     Unsorted,
     Category(Category),
-    /// All threads of the Gmail label that `View::Label` shows.
+    /// All threads of a view that is not an inbox view: a label, All Mail or a search.
     Label,
+    /// Inbox threads after the first page. Jev does not sort them.
+    Older,
 }
 
 impl Group {
@@ -105,14 +125,31 @@ impl Group {
             Group::Unsorted => "Unsorted",
             Group::Category(category) => category.name(),
             Group::Label => "Label",
+            Group::Older => "Older",
         }
     }
 }
 
 enum Row {
     Header(Group, usize),
-    /// Index into `Fax::threads`.
-    Thread(usize),
+    /// A listed thread: its index into `Fax::listed`, and into `Fax::threads` when it
+    /// has data. A row without data shows as a loading row.
+    Thread(usize, Option<usize>),
+}
+
+/// What the list knows of a row, to keep its place when rows come and go.
+#[derive(PartialEq)]
+enum RowKey {
+    Header(Group),
+    /// The hash of the thread id.
+    Thread(u64),
+    Loading(usize),
+}
+
+fn row_key(id: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct Compose {
@@ -143,8 +180,16 @@ struct Stored {
 /// The sync of the open view. A newer sync, or a sign-out, ends it.
 struct Run {
     id: u64,
-    /// The Gmail label id of the view.
-    source: String,
+    source: Source,
+    /// The token of the page that this run lists, or `None` for a sync from the top.
+    page: Option<String>,
+    /// The threads that the list asks for.
+    size: usize,
+    /// The run lists nothing. It fetches the rows near the place of the user that have
+    /// no data.
+    fill: bool,
+    /// The token of the page after the list, when it has arrived.
+    next: Option<String>,
     started: Instant,
     tally: Arc<Tally>,
     /// The threads to fetch, top of the list first, with `full` for each. `None`
@@ -162,8 +207,13 @@ impl Run {
     /// One line on stderr. It has counts, a label id and times only, never mail content.
     fn report(&self, outcome: &str) {
         eprintln!(
-            "fax: sync view={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
+            "fax: sync view={} page={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
             self.source,
+            match (self.fill, &self.page) {
+                (true, _) => "fill",
+                (false, Some(_)) => "next",
+                (false, None) => "first",
+            },
             self.listed,
             self.fetched,
             self.tally.line(),
@@ -186,12 +236,15 @@ pub struct Fax {
     labels: Arc<HashMap<String, String>>,
     /// The user's own Gmail labels, without `Fax/*`.
     user_labels: Vec<Label>,
-    /// Gmail label id that `threads` came from.
-    loaded: String,
+    /// The source that `threads` came from.
+    loaded: Source,
     /// The list of the loaded view, in the order of Gmail. `threads` has the listed
-    /// threads that have data, in the same order.
+    /// threads that have data, in the same order. At most `LOADED_THREADS` have data.
     listed: Vec<ThreadRef>,
     threads: Vec<Thread>,
+    /// The token of the page after `listed`. `None` at the end of the list, and until
+    /// the first list of the view arrives.
+    next_page: Option<String>,
     /// What `threads` holds of each thread that came from Gmail. A thread
     /// without an entry is complete.
     meta: HashMap<String, ThreadMeta>,
@@ -201,9 +254,9 @@ pub struct Fax {
     /// Threads of the session that are not in `threads`, so that a view change
     /// fetches only the threads that are new or changed. Sign-out clears it.
     store: HashMap<String, Stored>,
-    /// The last list of each view that the user saw, except the open one, by label id.
+    /// The last list of each view that the user saw, except the open one, by source.
     /// The view seen last is at the end.
-    lists: Vec<(String, Vec<ThreadRef>)>,
+    lists: Vec<(Source, Vec<ThreadRef>)>,
     /// Threads whose bodies a fetch is loading. Each thread has one fetch at a time.
     loading: HashSet<String>,
     triage: HashMap<String, Triage>,
@@ -217,7 +270,12 @@ pub struct Fax {
     next_run: u64,
     /// The id of the sync that runs. The fetch workers of an older one stop.
     current_run: Arc<AtomicU64>,
-    list_scroll: ScrollHandle,
+    /// The rows of the list. It lays out only the rows in view.
+    list: ListState,
+    /// The rows that the list has, to tell it what changed.
+    row_keys: Vec<RowKey>,
+    /// The place of the user: the index into `listed` of the top row in view.
+    seen: usize,
     /// The reply box: the text and the signature.
     reply: Entity<Editor>,
     compose: Option<Compose>,
@@ -239,6 +297,7 @@ pub struct Fax {
     next_action: u64,
     notice: Option<actions::Notice>,
     picker: Option<labels::Picker>,
+    search: search::Search,
     /// The attachments of the open thread.
     files: files::Files,
     /// Demo mode: all fixture threads. A view shows those that have its label.
@@ -286,6 +345,7 @@ impl Fax {
             loaded: INBOX.into(),
             listed: Vec::new(),
             threads: Vec::new(),
+            next_page: None,
             meta: HashMap::new(),
             epoch: 0,
             store: HashMap::new(),
@@ -301,7 +361,9 @@ impl Fax {
             run: None,
             next_run: 0,
             current_run: Arc::default(),
-            list_scroll: ScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            row_keys: Vec::new(),
+            seen: 0,
             reply,
             compose: None,
             contacts: Rc::default(),
@@ -313,12 +375,17 @@ impl Fax {
             next_action: 0,
             notice: None,
             picker: None,
+            search: search::Search::default(),
             files: files::Files::default(),
             fixture: None,
             hovered: None,
             outbox: Vec::new(),
             _subscriptions: subscriptions,
         };
+        let fax = cx.weak_entity();
+        this.list.set_scroll_handler(move |_, _, cx| {
+            fax.update(cx, |fax, cx| fax.scrolled(cx)).ok();
+        });
         this.focus.focus(window, cx);
         if let (Ok(config), Some(token)) = (&this.config, refresh_token) {
             this.connect(config.clone(), token, cx);
@@ -464,6 +531,8 @@ impl Fax {
         self.current_run.store(0, Ordering::Relaxed);
         self.listed.clear();
         self.threads.clear();
+        self.reset_list();
+        self.next_page = None;
         self.meta.clear();
         self.store.clear();
         self.lists.clear();
@@ -476,6 +545,7 @@ impl Fax {
         self.actions.clear();
         self.notice = None;
         self.picker = None;
+        self.search = search::Search::default();
         self.removed = Arc::default();
         self.set_status("", cx);
     }
@@ -487,13 +557,17 @@ impl Fax {
 
     // ---- sync and triage ----
 
-    /// Sync the open view. A sync that runs ends, and this one starts at once.
+    /// Sync the open view. A sync that runs ends, and this one starts at once. It lists
+    /// as many threads as the view has, at least a page and at most `MAX_RESULTS`, so
+    /// that the user keeps the place and the list has no gap. See `merge_top` for a
+    /// longer list.
     fn sync(&mut self, cx: &mut Context<Self>) {
         if let Some(fixture) = &self.fixture {
-            let source = self.view.source().to_string();
+            let source = self.view.source();
             let threads: Vec<Thread> = fixture
                 .iter()
                 .filter(|thread| actions::in_view(thread, &source))
+                .filter(|thread| search::demo_matches(&source, thread))
                 .cloned()
                 .collect();
             self.listed = threads
@@ -511,6 +585,19 @@ impl Fax {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
+        let size = self.listed.len().clamp(gmail::PAGE_SIZE, gmail::MAX_RESULTS);
+        self.start_run(None, size, cx);
+        self.set_status("Syncing…", cx);
+        self.load_labels(gmail, cx);
+        self.list(cx);
+    }
+
+    /// Start a run of the open view that lists `size` threads from the page `page` on.
+    /// A run that runs ends.
+    fn start_run(&mut self, page: Option<String>, size: usize, cx: &mut Context<Self>) {
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
         if let Some(old) = self.run.take() {
             old.report("replaced");
         }
@@ -518,7 +605,11 @@ impl Fax {
         self.current_run.store(self.next_run, Ordering::Relaxed);
         self.run = Some(Run {
             id: self.next_run,
-            source: self.view.source().to_string(),
+            source: self.view.source(),
+            page,
+            size,
+            fill: false,
+            next: None,
             started: Instant::now(),
             tally: Arc::default(),
             wanted: None,
@@ -527,8 +618,80 @@ impl Fax {
             limits: 0,
             _hold: gmail.hold(),
         });
-        self.set_status("Syncing…", cx);
-        self.load_labels(gmail, cx);
+        cx.notify();
+    }
+
+    /// The list scrolled. The top row in view is the place of the user now.
+    fn scrolled(&mut self, cx: &mut Context<Self>) {
+        let top = self.list.logical_scroll_top().item_ix;
+        self.seen = self
+            .rows()
+            .iter()
+            .skip(top)
+            .find_map(|row| match row {
+                Row::Thread(at, _) => Some(*at),
+                Row::Header(..) => None,
+            })
+            .unwrap_or(self.listed.len());
+        self.load_near(cx);
+    }
+
+    /// The rows near the place of the user, as indexes into `listed`.
+    fn near(&self) -> Range<usize> {
+        let end = (self.seen + NEAR).min(self.listed.len());
+        self.seen.saturating_sub(NEAR).min(end)..end
+    }
+
+    /// The rows near the place of the user that have no data: from the place down
+    /// first, then up.
+    fn near_missing(&self) -> Vec<(String, bool)> {
+        let shown: HashSet<&str> = self.threads.iter().map(|t| t.id.as_str()).collect();
+        let near = self.near();
+        let at = self.seen.clamp(near.start, near.end);
+        (at..near.end)
+            .chain((near.start..at).rev())
+            .map(|index| &self.listed[index].id)
+            .filter(|id| !shown.contains(id.as_str()))
+            .map(|id| (id.clone(), false))
+            .collect()
+    }
+
+    /// Load what the place of the user needs: the data of the rows near it, else the
+    /// next page when the end of the list is near. While a run runs, the run does it
+    /// when it ends.
+    fn load_near(&mut self, cx: &mut Context<Self>) {
+        if self.run.is_some() {
+            return;
+        }
+        let missing = self.near_missing();
+        if missing.is_empty() {
+            return self.load_more(cx);
+        }
+        self.start_run(None, 0, cx);
+        let listed = self.listed.len();
+        if let Some(run) = &mut self.run {
+            run.fill = true;
+            run.listed = listed;
+            run.wanted = Some(missing);
+        }
+        self.fetch_next(cx);
+    }
+
+    /// Load the next page of the open view when the end of the list is near the place
+    /// of the user. The inbox views of Jev show the first page only, so they do not page.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        let pages = matches!(
+            self.view,
+            View::Inbox | View::Label(_) | View::All | View::Search(_)
+        );
+        if self.run.is_some() || !pages || self.seen + NEAR_END < self.listed.len() {
+            return;
+        }
+        let Some(page) = self.next_page.clone() else {
+            return;
+        };
+        self.start_run(Some(page), gmail::PAGE_SIZE, cx);
+        self.set_status("Loading older threads…", cx);
         self.list(cx);
     }
 
@@ -598,16 +761,34 @@ impl Fax {
             return;
         };
         let (id, source, tally) = (run.id, run.source.clone(), run.tally.clone());
+        let (size, page) = (run.size, run.page.clone());
         cx.spawn(async move |this, cx| {
             let session = gmail.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { gmail.thread_refs(&source, &tally) })
+                .spawn(async move { gmail.thread_refs(&source, size, page.as_deref(), &tally) })
                 .await;
-            this.update(cx, |this, cx| this.take_list(id, &session, result, cx))
+            this.update(cx, |this, cx| this.take_page(id, &session, result, cx))
                 .ok();
         })
         .detach();
+    }
+
+    /// Take a list and the token of the page after it.
+    fn take_page(
+        &mut self,
+        run: u64,
+        session: &Arc<Gmail>,
+        result: Result<(Vec<ThreadRef>, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let result = result.map(|(listed, next)| {
+            if let Some(active) = self.run.as_mut().filter(|active| active.id == run) {
+                active.next = next;
+            }
+            listed
+        });
+        self.take_list(run, session, result, cx);
     }
 
     /// Take the list of the view. The threads that the app has show at once. The sync
@@ -626,13 +807,25 @@ impl Fax {
             Ok(listed) => listed,
             Err(error) => return self.run_failed(error, cx),
         };
-        if self.loaded == INBOX {
-            let inbox: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
-            self.cache.prune(&inbox);
+        let run = self.run.as_mut().expect("the run is current");
+        let (page, size, next) = (run.page.is_some(), run.size, run.next.take());
+        let before = self.listed.len();
+        self.search.listed(&self.loaded);
+        if page {
+            self.next_page = next;
+            self.append(listed, cx);
+        } else {
+            let listed = self.merge_top(listed, size, next);
+            if self.loaded == INBOX {
+                let inbox: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+                self.cache.prune(&inbox);
+            }
+            self.set_listed(listed, Vec::new(), cx);
         }
-        self.set_listed(listed, Vec::new(), cx);
         // A thread that Gmail lists with the same history id keeps its data. The open
-        // thread loads again with its bodies when it has none.
+        // thread loads again with its bodies when it has none. The run fetches the first
+        // page, the rows near the place of the user, the rows that have data and a new
+        // page. The other rows load when they come near.
         let selected = self.selected.clone();
         let have: HashMap<String, String> = self
             .meta
@@ -640,8 +833,19 @@ impl Fax {
             .filter(|(id, meta)| meta.bodies || selected.as_ref() != Some(*id))
             .map(|(id, meta)| (id.clone(), meta.history_id.clone()))
             .collect();
+        let first = gmail::PAGE_SIZE.min(self.listed.len());
+        let new = if page { before.min(self.listed.len()) } else { self.listed.len() };
+        let mut fetch: HashSet<&str> = self.threads.iter().map(|t| t.id.as_str()).collect();
+        for r in self.listed[..first]
+            .iter()
+            .chain(&self.listed[self.near()])
+            .chain(&self.listed[new..])
+        {
+            fetch.insert(&r.id);
+        }
         let wanted = gmail::changed(&self.listed, &have)
             .into_iter()
+            .filter(|t| fetch.contains(t.id.as_str()))
             .map(|t| (t.id.clone(), selected.as_ref() == Some(&t.id)))
             .collect();
         let count = self.listed.len();
@@ -650,6 +854,66 @@ impl Fax {
             run.wanted = Some(wanted);
         }
         self.fetch_next(cx);
+    }
+
+    /// A sync lists at most `MAX_RESULTS` threads from the top. When the view has more,
+    /// the threads after them keep the places of the last list, and the token of the
+    /// page after the last list stays. So the list has no gap and no thread twice.
+    fn merge_top(
+        &mut self,
+        top: Vec<ThreadRef>,
+        size: usize,
+        next: Option<String>,
+    ) -> Vec<ThreadRef> {
+        if next.is_none() || self.listed.len() <= size {
+            self.next_page = next;
+            return top;
+        }
+        let tail: Vec<ThreadRef> = {
+            let old: HashMap<&str, usize> = self
+                .listed
+                .iter()
+                .enumerate()
+                .map(|(at, r)| (r.id.as_str(), at))
+                .collect();
+            let ids: HashSet<&str> = top.iter().map(|r| r.id.as_str()).collect();
+            // A thread moves up only, when it gets a message. So the last thread of the
+            // new list that the old list has marks where the old list goes on. A thread
+            // above that place that the new list does not have left the view.
+            let start = top
+                .iter()
+                .rev()
+                .find_map(|r| old.get(r.id.as_str()))
+                .map_or(0, |at| at + 1);
+            self.listed[start..]
+                .iter()
+                .filter(|r| !ids.contains(r.id.as_str()))
+                .cloned()
+                .collect()
+        };
+        let mut merged = top;
+        merged.extend(tail);
+        merged
+    }
+
+    /// Put the threads of a next page after the list. A thread that the list has keeps
+    /// its place. The store gives the data that it has.
+    fn append(&mut self, page: Vec<ThreadRef>, cx: &mut Context<Self>) {
+        let new: Vec<ThreadRef> = {
+            let have: HashSet<&str> = self.listed.iter().map(|r| r.id.as_str()).collect();
+            page.into_iter()
+                .filter(|r| !have.contains(r.id.as_str()))
+                .collect()
+        };
+        let mut threads = std::mem::take(&mut self.threads);
+        for r in &new {
+            if let Some(stored) = self.store.remove(&r.id) {
+                self.meta.insert(r.id.clone(), stored.meta);
+                threads.push(stored.thread);
+            }
+        }
+        self.listed.extend(new);
+        self.set_threads(threads, cx);
     }
 
     /// The next threads that the sync fetches.
@@ -661,6 +925,13 @@ impl Fax {
     /// Fetch the next piece, or end the sync when nothing is left. A piece that would
     /// take the quota of the last minute above the limit waits first.
     fn fetch_next(&mut self, cx: &mut Context<Self>) {
+        // A fill follows the place of the user.
+        if self.run.as_ref().is_some_and(|run| run.fill) {
+            let missing = self.near_missing();
+            if let Some(run) = &mut self.run {
+                run.wanted = Some(missing);
+            }
+        }
         let piece = self.piece();
         let (Some(gmail), Some(run)) = (self.gmail.clone(), &mut self.run) else {
             return;
@@ -754,15 +1025,24 @@ impl Fax {
             }
             return;
         }
+        let mut gone = Vec::new();
         if let Some(active) = &mut self.run {
             let wanted = active.wanted.get_or_insert_default();
             if result.is_ok() {
-                wanted.drain(..asked.min(wanted.len()));
+                // Gmail gives no data for a thread that is gone since the list.
+                gone = wanted
+                    .drain(..asked.min(wanted.len()))
+                    .map(|(id, _)| id)
+                    .filter(|id| !fetched.iter().any(|f| &f.thread.id == id))
+                    .collect();
                 active.limits = 0;
             } else {
                 wanted.retain(|(id, _)| !fetched.iter().any(|f| &f.thread.id == id));
             }
             active.fetched += fetched.len();
+        }
+        if !gone.is_empty() {
+            self.listed.retain(|r| !gone.contains(&r.id));
         }
         // A body fetch that runs can hold older data than the piece.
         if fetched.iter().any(|f| self.loading.contains(&f.thread.id)) {
@@ -780,6 +1060,9 @@ impl Fax {
     /// A request of the sync failed. After a rate limit, the list keeps what it has, the
     /// status says how long the wait is, and the sync goes on after it.
     fn run_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        if let Some(run) = &self.run {
+            self.search.failed(&run.source, &error);
+        }
         if let (Some(limited), Some(run)) = (error.downcast_ref::<net::Limited>(), &mut self.run) {
             let wait = net::backoff(run.limits.min(5), limited.0, rand::random::<f64>());
             run.limits += 1;
@@ -806,11 +1089,11 @@ impl Fax {
         };
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
-            // A listed thread that Gmail gave no data for does not show.
-            let threads = &self.threads;
-            self.listed.retain(|r| threads.iter().any(|t| t.id == r.id));
-            let now = chrono::Local::now().format("%H:%M");
-            self.set_status(format!("Synced {now}"), cx);
+            if !run.fill {
+                let now = chrono::Local::now().format("%H:%M");
+                self.set_status(format!("Synced {now}"), cx);
+            }
+            self.load_near(cx);
         }
         cx.notify();
     }
@@ -826,9 +1109,10 @@ impl Fax {
     ) {
         let mut old_meta = std::mem::take(&mut self.meta);
         let mut known: HashMap<String, Thread> = HashMap::new();
+        let ids: HashSet<&str> = listed.iter().map(|r| r.id.as_str()).collect();
         for thread in std::mem::take(&mut self.threads) {
             let meta = old_meta.remove(&thread.id);
-            if listed.iter().any(|r| r.id == thread.id) {
+            if ids.contains(thread.id.as_str()) {
                 if let Some(meta) = meta {
                     self.meta.insert(thread.id.clone(), meta);
                 }
@@ -856,7 +1140,13 @@ impl Fax {
 
     /// Put fetched threads into the open view, where Gmail lists them.
     fn place(&mut self, fetched: Vec<Fetched>) {
-        let rank = |listed: &[ThreadRef], id: &str| listed.iter().position(|r| r.id == id);
+        let rank: HashMap<&str, usize> = self
+            .listed
+            .iter()
+            .enumerate()
+            .map(|(at, r)| (r.id.as_str(), at))
+            .collect();
+        let mut other = Vec::new();
         for Fetched {
             thread,
             history_id,
@@ -867,29 +1157,29 @@ impl Fax {
                 history_id,
                 bodies: full,
             };
-            let Some(at) = rank(&self.listed, &thread.id) else {
-                self.stow(thread, Some(meta));
+            let Some(&at) = rank.get(thread.id.as_str()) else {
+                other.push((thread, meta));
                 continue;
             };
             self.meta.insert(thread.id.clone(), meta);
-            if let Some(slot) = self.threads.iter_mut().find(|t| t.id == thread.id) {
-                *slot = thread;
-                continue;
+            let place = |t: &Thread| rank.get(t.id.as_str()).copied().unwrap_or(usize::MAX);
+            match self.threads.binary_search_by_key(&at, place) {
+                Ok(index) => self.threads[index] = thread,
+                Err(index) => self.threads.insert(index, thread),
             }
-            let index = self
-                .threads
-                .iter()
-                .position(|t| rank(&self.listed, &t.id).is_some_and(|other| other > at))
-                .unwrap_or(self.threads.len());
-            self.threads.insert(index, thread);
+        }
+        for (thread, meta) in other {
+            self.stow(thread, Some(meta));
         }
     }
 
-    /// The listed threads of the open view that have no data yet.
+    /// The listed threads of the open view that have no data.
+    #[cfg(test)]
     fn missing(&self) -> usize {
+        let shown: HashSet<&str> = self.threads.iter().map(|t| t.id.as_str()).collect();
         self.listed
             .iter()
-            .filter(|r| !self.threads.iter().any(|t| t.id == r.id))
+            .filter(|r| !shown.contains(r.id.as_str()))
             .count()
     }
 
@@ -924,9 +1214,11 @@ impl Fax {
         }
     }
 
-    /// Leave the open view: its list and its threads go into the store.
+    /// Leave the open view: its list and its threads go into the store. The list keeps
+    /// what one sync can list again.
     fn stash(&mut self) {
-        let listed = std::mem::take(&mut self.listed);
+        let mut listed = std::mem::take(&mut self.listed);
+        listed.truncate(gmail::MAX_RESULTS);
         self.lists.retain(|(source, _)| *source != self.loaded);
         self.lists.push((self.loaded.clone(), listed));
         let mut meta = std::mem::take(&mut self.meta);
@@ -953,8 +1245,10 @@ impl Fax {
     /// A thread that an action took out of the view since then does not show.
     fn open_source(&mut self, cx: &mut Context<Self>) {
         self.stash();
+        self.reset_list();
         self.selected = None;
-        self.loaded = self.view.source().to_string();
+        self.next_page = None;
+        self.loaded = self.view.source();
         let at = self
             .lists
             .iter()
@@ -971,13 +1265,21 @@ impl Fax {
                 threads.push(stored.thread);
             }
         }
+        let shown: HashSet<&str> = threads.iter().map(|t: &Thread| t.id.as_str()).collect();
         self.listed = listed
             .into_iter()
-            .filter(|r| threads.iter().any(|t: &Thread| t.id == r.id))
+            .filter(|r| shown.contains(r.id.as_str()))
             .collect();
         self.epoch += 1;
         self.set_threads(threads, cx);
         self.sync(cx);
+    }
+
+    /// The list of a new view starts at its top.
+    fn reset_list(&mut self) {
+        self.list.reset(0);
+        self.row_keys.clear();
+        self.seen = 0;
     }
 
     fn set_labels(&mut self, labels: Vec<Label>) {
@@ -1015,6 +1317,8 @@ impl Fax {
             View::Action => Group::Action.title().into(),
             View::Rest => Group::Rest.title().into(),
             View::Category(category) => category.name().into(),
+            View::All => "All Mail".into(),
+            View::Search(query) => format!("Search: {query}").into(),
             View::Label(id) => SYSTEM_VIEWS
                 .iter()
                 .find(|(system, ..)| system == id)
@@ -1026,17 +1330,21 @@ impl Fax {
 
     fn group_title(&self, group: Group) -> SharedString {
         match group {
+            // The header of the list shows the query.
+            Group::Label if matches!(self.view, View::Search(_)) => "Results".into(),
             Group::Label => self.view_title(&self.view),
             group => group.title().into(),
         }
     }
 
     fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
-        self.triage = threads
+        self.threads = threads;
+        self.trim();
+        self.triage = self
+            .threads
             .iter()
             .filter_map(|t| Some((t.id.clone(), self.cache.get(&t.id, &t.last().id)?)))
             .collect();
-        self.threads = threads;
         if !self
             .threads
             .iter()
@@ -1058,6 +1366,46 @@ impl Fax {
         }
     }
 
+    /// Above `LOADED_THREADS`, the threads farthest from the place of the user lose their
+    /// data. The first page and the open thread keep it.
+    fn trim(&mut self) {
+        if self.threads.len() <= LOADED_THREADS {
+            return;
+        }
+        let far: HashSet<usize> = {
+            let rank: HashMap<&str, usize> = self
+                .listed
+                .iter()
+                .enumerate()
+                .map(|(at, r)| (r.id.as_str(), at))
+                .collect();
+            let distance = |t: &Thread| match rank.get(t.id.as_str()) {
+                _ if self.selected.as_ref() == Some(&t.id) => 0,
+                Some(&at) if at < gmail::PAGE_SIZE => 0,
+                Some(&at) => at.abs_diff(self.seen),
+                None => usize::MAX,
+            };
+            let mut order: Vec<(usize, usize)> = self
+                .threads
+                .iter()
+                .enumerate()
+                .map(|(index, t)| (distance(t), index))
+                .collect();
+            order.sort_unstable();
+            order[LOADED_THREADS..].iter().map(|(_, index)| *index).collect()
+        };
+        let meta = &mut self.meta;
+        let mut index = 0;
+        self.threads.retain(|t| {
+            let keep = !far.contains(&index);
+            index += 1;
+            if !keep {
+                meta.remove(&t.id);
+            }
+            keep
+        });
+    }
+
     fn triage_unsorted(&mut self, cx: &mut Context<Self>) {
         let (Some(gmail), Ok(config)) = (self.gmail.clone(), &self.config) else {
             return;
@@ -1071,9 +1419,18 @@ impl Fax {
         }
         // Jev needs the body of the newest message. A thread without bodies fetches it.
         let removed = self.removed.lock().unwrap().clone();
+        // Jev sorts the first page of the inbox. Older pages stay in "Older", so that
+        // a scroll through old mail starts no Jev requests.
+        let first: HashSet<&str> = self
+            .listed
+            .iter()
+            .take(gmail::PAGE_SIZE)
+            .map(|r| r.id.as_str())
+            .collect();
         let jobs: Vec<(Thread, bool)> = self
             .threads
             .iter()
+            .filter(|t| first.contains(t.id.as_str()))
             .filter(|t| !self.triage.contains_key(&t.id) && !self.queued.contains(&t.id))
             .filter(|t| !removed.contains(&t.id))
             .map(|t| (t.clone(), self.partial(&t.id)))
@@ -1150,19 +1507,36 @@ impl Fax {
     // ---- list ----
 
     fn rows(&self) -> Vec<Row> {
-        if let View::Label(_) = self.view {
-            let threads = (0..self.threads.len()).map(Row::Thread);
-            return std::iter::once(Row::Header(Group::Label, self.threads.len()))
+        let data: HashMap<&str, usize> = self
+            .threads
+            .iter()
+            .enumerate()
+            .map(|(index, t)| (t.id.as_str(), index))
+            .collect();
+        let listed = self
+            .listed
+            .iter()
+            .enumerate()
+            .map(|(at, r)| (at, data.get(r.id.as_str()).copied()));
+        if let View::Label(_) | View::All | View::Search(_) = self.view {
+            if self.listed.is_empty() {
+                return Vec::new();
+            }
+            let threads = listed.map(|(at, index)| Row::Thread(at, index));
+            return std::iter::once(Row::Header(Group::Label, self.listed.len()))
                 .chain(threads)
-                .filter(|_| !self.threads.is_empty())
                 .collect();
         }
         let (mut action, mut rest, mut unsorted) = (Vec::new(), Vec::new(), Vec::new());
-        for (index, thread) in self.threads.iter().enumerate() {
-            match self.triage.get(&thread.id) {
-                Some(triage) if triage.needs_action() => action.push(index),
-                Some(_) => rest.push(index),
-                None => unsorted.push(index),
+        let mut older = Vec::new();
+        for (at, index) in listed {
+            let row = Row::Thread(at, index);
+            let triage = index.and_then(|index| self.triage.get(&self.threads[index].id));
+            match triage {
+                _ if at >= gmail::PAGE_SIZE => older.push(row),
+                Some(triage) if triage.needs_action() => action.push(row),
+                Some(_) => rest.push(row),
+                None => unsorted.push(row),
             }
         }
         let groups = match self.view {
@@ -1170,20 +1544,24 @@ impl Fax {
                 (Group::Action, action),
                 (Group::Rest, rest),
                 (Group::Unsorted, unsorted),
+                (Group::Older, older),
             ],
             View::Action => vec![(Group::Action, action)],
             View::Rest => vec![(Group::Rest, rest)],
             View::Category(category) => {
-                rest.retain(|i| self.triage[&self.threads[*i].id].category == category);
+                rest.retain(|row| {
+                    matches!(row, Row::Thread(_, Some(index))
+                        if self.triage[&self.threads[*index].id].category == category)
+                });
                 vec![(Group::Category(category), rest)]
             }
-            View::Label(_) => unreachable!("handled above"),
+            View::Label(_) | View::All | View::Search(_) => unreachable!("handled above"),
         };
         let mut rows = Vec::new();
         for (group, threads) in groups {
             if !threads.is_empty() {
                 rows.push(Row::Header(group, threads.len()));
-                rows.extend(threads.into_iter().map(Row::Thread));
+                rows.extend(threads);
             }
         }
         rows
@@ -1195,11 +1573,13 @@ impl Fax {
         if self.loaded != INBOX {
             return 0;
         }
+        if *view == View::Inbox {
+            return self.listed.len();
+        }
         self.threads
             .iter()
             .filter(|thread| match (view, self.triage.get(&thread.id)) {
-                (View::Label(_), _) => false,
-                (View::Inbox, _) => true,
+                (View::Label(_) | View::All | View::Search(_) | View::Inbox, _) => false,
                 (View::Action, Some(triage)) => triage.needs_action(),
                 (View::Rest, Some(triage)) => !triage.needs_action(),
                 (View::Category(category), Some(triage)) => {
@@ -1386,8 +1766,8 @@ impl Fax {
             .iter()
             .enumerate()
             .filter_map(|(row, item)| match item {
-                Row::Thread(index) => Some((row, self.threads[*index].id.as_str())),
-                Row::Header(..) => None,
+                Row::Thread(_, Some(index)) => Some((row, self.threads[*index].id.as_str())),
+                Row::Thread(_, None) | Row::Header(..) => None,
             })
             .collect();
         if threads.is_empty() {
@@ -1402,8 +1782,9 @@ impl Fax {
         };
         let (row, id) = threads[next];
         let id = id.to_string();
-        self.list_scroll.scroll_to_item(row);
+        self.list.scroll_to_reveal_item(row);
         self.select(&id, window, cx);
+        self.scrolled(cx);
     }
 
     fn modify(&mut self, id: &str, add: Vec<String>, remove: Vec<String>, cx: &mut Context<Self>) {
@@ -1654,6 +2035,7 @@ impl Fax {
             ("c", false, _) => {
                 self.open_compose(window, cx);
             }
+            ("/", false, _) => self.open_search(window, cx),
             ("z", false, _) => self.undo(window, cx),
             ("r", false, Some(_)) => {
                 self.reply.update(cx, |reply, cx| reply.focus(window, cx));
@@ -1690,12 +2072,21 @@ impl Fax {
         })
     }
 
+    /// Escape closes the label picker or the file list, then leaves the search field,
+    /// then leaves a text field. On the list of a search, it goes back to the view
+    /// before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.is_some() {
             return self.close_labels(window, cx);
         }
         if self.files.picker.is_some() {
             return self.close_files(window, cx);
+        }
+        if self.search.is_open() {
+            return self.close_search(window, cx);
+        }
+        if self.focus.is_focused(window) && matches!(self.view, View::Search(_)) {
+            return self.leave_search(cx);
         }
         self.focus.focus(window, cx);
     }
@@ -1976,6 +2367,7 @@ fn group_icon(group: Group, p: Palette) -> AnyElement {
         Group::Unsorted => icon("circle-dashed", p.text_tertiary).into_any_element(),
         Group::Category(category) => dot(category_color(category, p)).into_any_element(),
         Group::Label => icon("tag", p.text_tertiary).into_any_element(),
+        Group::Older => icon("clock-arrow-down", p.text_tertiary).into_any_element(),
     }
 }
 
@@ -2320,6 +2712,12 @@ impl Fax {
                             cx,
                         )
                     }))
+                    .child(self.nav_item(
+                        View::All,
+                        icon("mails", p.text_tertiary).into_any_element(),
+                        p,
+                        cx,
+                    ))
                     .child(section_title("Categories", p))
                     .children(Category::ALL.into_iter().map(|category| {
                         self.nav_item(
@@ -2385,6 +2783,10 @@ impl Fax {
                             .find(|(system, ..)| system == id)
                             .map(|(_, _, name)| icon(name, p.text_tertiary).into_any_element())
                             .unwrap_or_else(|| group_icon(*group, p)),
+                        (View::All, Group::Label) => icon("mails", p.text_tertiary).into_any_element(),
+                        (View::Search(_), Group::Label) => {
+                            icon("search", p.text_tertiary).into_any_element()
+                        }
                         _ => group_icon(*group, p),
                     })
                     .child(self.group_title(*group))
@@ -2396,7 +2798,8 @@ impl Fax {
                     )
                     .into_any_element();
             }
-            Row::Thread(index) => &self.threads[*index],
+            Row::Thread(at, None) => return loading_row(*at, p).into_any_element(),
+            Row::Thread(_, Some(index)) => &self.threads[*index],
         };
         let last = thread.last();
         let unread = thread.unread();
@@ -2525,7 +2928,33 @@ impl Fax {
             .into_any_element()
     }
 
-    fn render_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    /// Tell the list which rows changed since the last frame, so that it keeps its place.
+    fn show_rows(&mut self, rows: &[Row], loading: usize) {
+        let keys: Vec<RowKey> = rows
+            .iter()
+            .map(|row| match row {
+                Row::Header(group, _) => RowKey::Header(*group),
+                Row::Thread(at, _) => RowKey::Thread(row_key(&self.listed[*at].id)),
+            })
+            .chain((0..loading).map(RowKey::Loading))
+            .collect();
+        if keys == self.row_keys {
+            return;
+        }
+        let old = &self.row_keys;
+        let start = old.iter().zip(&keys).take_while(|(a, b)| a == b).count();
+        let end = old[start..]
+            .iter()
+            .rev()
+            .zip(keys[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.list
+            .splice(start..old.len() - end, keys.len() - start - end);
+        self.row_keys = keys;
+    }
+
+    fn render_list(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
         let rows = self.rows();
         let column = div()
             .flex()
@@ -2545,39 +2974,44 @@ impl Fax {
                     .pr_2()
                     .border_b_1()
                     .border_color(p.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(theme::WEIGHT_MEDIUM)
-                            .child(self.view_title(&self.view)),
-                    )
+                    .children(self.render_back(p, cx))
+                    .child(self.render_title(p))
+                    .children(self.render_search_button(p, cx))
                     .child(
                         icon_button("sync", "refresh-cw", p)
                             .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
                     ),
             );
-        // While a sync runs, a row that has no data yet shows as a loading row. Before
-        // the list arrives, an empty view shows loading rows too.
+        // A row without data shows as a loading row. Before the list arrives, an empty
+        // view shows loading rows too, and so does the end of the list while its next
+        // page is listed.
         let loading = match &self.run {
-            Some(run) if run.wanted.is_none() && rows.is_empty() => LOADING_ROWS,
-            Some(_) => self.missing().min(LOADING_ROWS),
-            None => 0,
+            Some(run) if run.wanted.is_none() && (rows.is_empty() || run.page.is_some()) => {
+                LOADING_ROWS
+            }
+            _ => 0,
         };
         if rows.is_empty() && loading == 0 {
-            return column.child(empty_state("inbox", "No mail here", p));
+            let (icon_name, text) = self.empty_text();
+            return column.child(empty_state(icon_name, text, p));
         }
+        self.show_rows(&rows, loading);
+        let rows = Rc::new(rows);
         column.child(
-            div()
-                .id("thread-list")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .pb_2()
-                .overflow_y_scroll()
-                .track_scroll(&self.list_scroll)
-                .children(rows.iter().map(|row| self.render_row(row, p, cx)))
-                .children((0..loading).map(|index| loading_row(index, p))),
+            list(
+                self.list.clone(),
+                // An item of the list is as wide as its content, unless it fills the list.
+                cx.processor(move |this, index: usize, _, cx| {
+                    let row = match rows.get(index) {
+                        Some(row) => this.render_row(row, p, cx),
+                        None => loading_row(index, p).into_any_element(),
+                    };
+                    div().flex().flex_col().w_full().child(row).into_any_element()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .pb_2(),
         )
     }
 
@@ -2887,7 +3321,8 @@ mod tests {
             .iter()
             .map(|row| match row {
                 Row::Header(group, count) => format!("{} {count}", fax.group_title(*group)),
-                Row::Thread(index) => fax.threads[*index].id.clone(),
+                Row::Thread(_, Some(index)) => fax.threads[*index].id.clone(),
+                Row::Thread(at, None) => format!("loading {}", fax.listed[*at].id),
             })
             .collect()
     }
@@ -2912,6 +3347,7 @@ mod tests {
                 fax.gmail = Some(Arc::new(Gmail::new(Auth::new(config(), "token".into()))));
                 fax.me = "me@example.com".into();
                 fax.threads = vec![thread("news"), thread("todo"), thread("new")];
+                fax.listed = refs(&["news", "todo", "new"]);
                 let news = Triage {
                     action: 0.02,
                     category: Category::Newsletter,
@@ -3841,6 +4277,74 @@ mod tests {
         }
     }
 
+    /// Reply all and forward on a thread that is open in `view`.
+    fn answer_in(cx: &mut TestAppContext, view: View) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_view(view.clone(), cx);
+                let session = fax.gmail.clone().unwrap();
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+            })
+        })
+        .unwrap();
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |_, cx| cx.notify()));
+        open(cx, window, "a");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("a")));
+        cx.read(|cx| assert!(fax.read(cx).view == view));
+        let recipients = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let composer = fax.read(cx).compose.as_ref().unwrap().view.read(cx);
+                composer.recipients(cx)
+            })
+        };
+        // Reply all from the control of the first message.
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
+        let (to, cc, subject) = recipients(cx);
+        assert_eq!(to, ["Ann Lee <ann@example.com>", "Bob <bob@example.com>"]);
+        assert_eq!(cc, ["Cy <cy@example.com>"]);
+        assert_eq!(subject, "Re: Subject a");
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        // Forward with its key.
+        press(cx, window, "f");
+        let (to, _, subject) = recipients(cx);
+        assert!(to.is_empty());
+        assert_eq!(subject, "Fwd: Re: Subject a");
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("threadId: a\r\n") && sent[0].contains("To: zed@example.com\r\n"));
+    }
+
+    /// The list lays out a row as wide as its content, unless the row fills the list.
+    /// A narrow row would have its hover buttons in the middle, under a click.
+    #[gpui_kit::test]
+    fn a_row_with_a_short_sender_opens_on_a_click(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.threads[0].messages[0].from_name = "Me".into();
+                cx.notify();
+            })
+        });
+        open(cx, window, "a");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("a")));
+    }
+
+    #[gpui_kit::test]
+    fn reply_all_and_forward_work_in_all_mail(cx: &mut TestAppContext) {
+        answer_in(cx, View::All);
+    }
+
+    #[gpui_kit::test]
+    fn reply_all_and_forward_work_in_a_search(cx: &mut TestAppContext) {
+        answer_in(cx, View::Search("subject".into()));
+    }
+
     #[gpui_kit::test]
     fn a_forward_says_that_the_attachments_are_not_included(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
@@ -4159,6 +4663,339 @@ mod tests {
                 fax.act("b", super::Kind::Archive, window, cx);
                 assert!(!fax.store["b"].thread.has_label("INBOX"));
                 assert_eq!(fax.store["b"].meta.history_id, "", "it loads again");
+            })
+        })
+        .unwrap();
+    }
+
+    fn names(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|n| format!("t{n:03}")).collect()
+    }
+
+    fn refs_of(ids: &[String]) -> Vec<ThreadRef> {
+        ids.iter().map(|id| listed(id, "1")).collect()
+    }
+
+    /// Give the sync that runs the data of each thread that it wants.
+    fn fetch_all(fax: &mut Fax, session: &Arc<Gmail>, cx: &mut gpui_kit::Context<Fax>) {
+        while fax.run.as_ref().is_some_and(|run| run.wanted.is_some()) {
+            let piece = fax.piece();
+            let arrived = piece.iter().map(|(id, _)| fetched(id, "1", false)).collect();
+            fax.take_piece(run(fax), session, piece.len(), arrived, Ok(()), cx);
+        }
+    }
+
+    /// Scroll the list so that the row `at` of the list is the top row in view.
+    fn scroll(fax: &mut Fax, at: usize, cx: &mut gpui_kit::Context<Fax>) {
+        fax.seen = at;
+        fax.load_near(cx);
+    }
+
+    /// The rows `range` of the list have data.
+    fn loaded(fax: &Fax, range: std::ops::Range<usize>) -> bool {
+        let shown: std::collections::HashSet<&str> =
+            fax.threads.iter().map(|t| t.id.as_str()).collect();
+        range.into_iter().all(|at| shown.contains(fax.listed[at].id.as_str()))
+    }
+
+    fn listed_ids(fax: &Fax) -> Vec<String> {
+        fax.listed.iter().map(|r| r.id.clone()).collect()
+    }
+
+    #[gpui_kit::test]
+    fn older_threads_load_page_by_page_and_a_sync_keeps_them(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            fax.set_view(View::All, cx);
+            assert_eq!(fax.run.as_ref().unwrap().size, 50, "a view lists a page first");
+            let first = names(0..50);
+            fax.take_page(run(fax), &session, Ok((refs_of(&first), Some("p2".into()))), cx);
+            assert_eq!(fax.next_page.as_deref(), Some("p2"));
+            // No next page while the sync runs.
+            let syncing = run(fax);
+            fax.load_more(cx);
+            assert_eq!(run(fax), syncing);
+            fetch_all(fax, &session, cx);
+            assert!(fax.run.is_none());
+
+            // At the top, no page loads. Near the end, the next page loads after the list.
+            fax.load_more(cx);
+            assert!(fax.run.is_none());
+            scroll(fax, 49, cx);
+            let paging = fax.run.as_ref().expect("the next page loads");
+            assert_eq!((paging.page.as_deref(), paging.size), (Some("p2"), 50));
+            assert_eq!(fax.status, "Loading older threads…");
+            // Its list has a thread that moved from the first page. It keeps its place.
+            let mut second = names(50..60);
+            second.insert(0, "t049".into());
+            fax.take_page(run(fax), &session, Ok((refs_of(&second), None)), cx);
+            assert_eq!(fax.listed.len(), 60);
+            assert_eq!(fax.listed[49].id, "t049");
+            assert_eq!(wanted(fax).len(), 10, "it fetches only the new threads");
+            fetch_all(fax, &session, cx);
+            assert_eq!(ids(fax), names(0..60));
+            // The end of the list: nothing more loads.
+            assert_eq!(fax.next_page, None);
+            fax.load_more(cx);
+            assert!(fax.run.is_none());
+
+            // A sync lists as many threads as the view has, so the list has no gap, and
+            // it fetches only what changed.
+            scroll(fax, 0, cx);
+            fax.sync(cx);
+            assert_eq!(fax.run.as_ref().unwrap().size, 60);
+            fax.take_page(run(fax), &session, Ok((refs_of(&names(0..60)), Some("p3".into()))), cx);
+            assert!(fax.run.is_none(), "nothing changed");
+            assert_eq!(ids(fax), names(0..60));
+            assert_eq!(fax.next_page.as_deref(), Some("p3"));
+
+            // A view change drops the token. Back in the view, the sync lists all of its
+            // last list again and gives a new token.
+            fax.set_view(View::Inbox, cx);
+            assert_eq!(fax.next_page, None);
+            fax.set_view(View::All, cx);
+            assert_eq!(ids(fax), names(0..60));
+            assert_eq!(fax.next_page, None);
+            assert_eq!(fax.run.as_ref().unwrap().size, 60);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_inbox_pages_to_its_end_and_keeps_its_data_bounded(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            let session = Arc::new(Gmail::offline());
+            fax.gmail = Some(session.clone());
+            fax.config = Ok(Config {
+                typesafe_api_key: Some("key".into()),
+                ..config()
+            });
+            fax.me = "me@example.com".into();
+            fax.sync(cx);
+            let first = Ok((refs_of(&names(0..50)), Some("p1".into())));
+            fax.take_page(run(fax), &session, first, cx);
+            fetch_all(fax, &session, cx);
+            // 13 pages of 50. Each page has a token, but the last. Each page has the last
+            // thread of the page before it too, as when a thread moves down.
+            let pages = 13;
+            for page in 1..pages {
+                let end = fax.listed.len();
+                scroll(fax, end - 1, cx);
+                let paging = fax.run.as_ref().expect("the next page loads");
+                assert_eq!(paging.page, Some(format!("p{page}")));
+                let mut refs = names(page * 50..page * 50 + 50);
+                refs.insert(0, format!("t{:03}", page * 50 - 1));
+                let next = (page + 1 < pages).then(|| format!("p{}", page + 1));
+                fax.take_page(run(fax), &session, Ok((refs_of(&refs), next)), cx);
+                fetch_all(fax, &session, cx);
+                assert!(fax.threads.len() <= super::LOADED_THREADS);
+            }
+            // The last page has no token, so nothing more loads.
+            assert_eq!(fax.next_page, None);
+            assert!(fax.run.is_none());
+            assert_eq!(listed_ids(fax), names(0..650), "in order, once each, no gap");
+            assert_eq!(fax.rows().len(), 650 + 2, "with the titles Unsorted and Older");
+            // The data has a bound. The first page and the rows near the place keep it.
+            assert_eq!(fax.threads.len(), super::LOADED_THREADS);
+            assert!(fax.meta.len() <= super::LOADED_THREADS);
+            assert!(fax.store.len() <= super::STORED_THREADS);
+            assert!(loaded(fax, 0..50) && loaded(fax, 600..650));
+            assert!(!loaded(fax, 270..330), "far rows lose their data");
+            // Jev sorts the first page only.
+            assert_eq!(fax.queued.len(), 50);
+            assert!(fax.queued.iter().all(|id| id.as_str() < "t050"));
+
+            // Back up the list, the rows near the place load again, and only those.
+            scroll(fax, 300, cx);
+            assert!(fax.run.as_ref().is_some_and(|run| run.fill));
+            assert_eq!(wanted(fax).len(), 2 * super::NEAR);
+            fetch_all(fax, &session, cx);
+            assert!(loaded(fax, 270..330));
+            assert!(fax.threads.len() <= super::LOADED_THREADS);
+            scroll(fax, 0, cx);
+            assert!(fax.run.is_none() && loaded(fax, 0..super::NEAR));
+            assert_eq!(fax.queued.len(), 50, "a scroll starts no Jev request");
+
+            // A sync of the long list lists the most that one call gives. Two threads
+            // are new and one went. The threads after the 500 keep their places, and
+            // the open thread and the place stay.
+            scroll(fax, 380, cx);
+            fetch_all(fax, &session, cx);
+            fax.selected = Some("t400".into());
+            let rows = fax.rows();
+            fax.show_rows(&rows, 0);
+            let row = rows
+                .iter()
+                .position(|row| matches!(row, Row::Thread(at, _) if fax.listed[*at].id == "t400"))
+                .unwrap();
+            fax.list.scroll_to(gpui_kit::ListOffset {
+                item_ix: row,
+                offset_in_item: gpui_kit::px(0.),
+            });
+            fax.sync(cx);
+            assert_eq!(fax.run.as_ref().unwrap().size, crate::gmail::MAX_RESULTS);
+            let mut top = vec!["n1".to_string(), "n2".to_string()];
+            top.extend(names(0..499).into_iter().filter(|id| id != "t010"));
+            fax.take_page(run(fax), &session, Ok((refs_of(&top), Some("s1".into()))), cx);
+            let mut all = top.clone();
+            all.extend(names(499..650));
+            assert_eq!(listed_ids(fax), all, "no gap and no thread twice");
+            assert_eq!(fax.next_page, None, "the end of the view stays the end");
+            // It fetches the new threads, the open thread with its bodies, and a row
+            // near the place that moved into it without data.
+            let fetch = [("n1", false), ("n2", false), ("t349", false), ("t400", true)];
+            assert_eq!(wanted(fax), fetch.map(|(id, full)| (id.to_string(), full)));
+            fetch_all(fax, &session, cx);
+            assert_eq!(fax.selected.as_deref(), Some("t400"));
+            let rows = fax.rows();
+            fax.show_rows(&rows, 0);
+            let top_row = fax.list.logical_scroll_top().item_ix;
+            assert!(matches!(rows[top_row], Row::Thread(at, _) if fax.listed[at].id == "t400"));
+            assert!(fax.threads.len() <= super::LOADED_THREADS);
+            assert!(fax.store.len() <= super::STORED_THREADS);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_action_and_its_undo_work_far_down_a_long_list(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                let all = names(0..600);
+                let arrived = all.iter().map(|id| fetched(id, "1", false)).collect();
+                fax.set_listed(refs_of(&all), arrived, cx);
+                assert_eq!(fax.threads.len(), super::LOADED_THREADS);
+                let shows = |fax: &Fax, id: &str| fax.threads.iter().any(|t| t.id == id);
+                // "t400" has no data. Near it, it loads again.
+                assert!(!shows(fax, "t400"));
+                assert_eq!(order(fax)[400 + 2], "loading t400");
+                scroll(fax, 390, cx);
+                fetch_all(fax, &session, cx);
+                assert!(shows(fax, "t400"));
+                // Archive takes it out of the inbox. Undo puts it back in its place, also
+                // after the user went far up the list.
+                fax.act("t400", super::Kind::Archive, window, cx);
+                assert!(!fax.listed.iter().any(|r| r.id == "t400"));
+                scroll(fax, 100, cx);
+                fetch_all(fax, &session, cx);
+                fax.undo(window, cx);
+                assert_eq!(listed_ids(fax), names(0..600));
+                let thread = fax.threads.iter().find(|t| t.id == "t400").unwrap();
+                assert!(thread.has_label("INBOX"));
+                // Delete takes a far thread out, and the others keep their order.
+                scroll(fax, 440, cx);
+                fetch_all(fax, &session, cx);
+                fax.act("t450", super::Kind::Delete, window, cx);
+                let mut rest = names(0..600);
+                rest.retain(|id| id != "t450");
+                assert_eq!(listed_ids(fax), rest);
+                assert!(fax.threads.len() <= super::LOADED_THREADS);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn jev_sorts_the_first_page_of_the_inbox_only(cx: &mut TestAppContext) {
+        with_fax(cx, |fax, cx| {
+            fax.gmail = Some(Arc::new(Gmail::offline()));
+            fax.config = Ok(Config {
+                typesafe_api_key: Some("key".into()),
+                ..config()
+            });
+            fax.me = "me@example.com".into();
+            let all = names(0..52);
+            let arrived = all.iter().map(|id| fetched(id, "1", false)).collect();
+            fax.set_listed(refs_of(&all), arrived, cx);
+            assert_eq!(fax.queued.len(), 50);
+            assert!(!fax.queued.contains("t050") && !fax.queued.contains("t051"));
+            let order = order(fax);
+            assert_eq!(order[0], "Unsorted 50");
+            assert_eq!(&order[51..], ["Older 2", "t050", "t051"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_search_runs_from_its_field_and_goes_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| fax.set_view(View::Label("L1".into()), cx))
+        })
+        .unwrap();
+        press(cx, window, "/");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let text = fax.search.text(cx).expect("the field is open");
+            assert_eq!(text, "", "the key is not typed");
+        });
+        input(cx, window, "from:ann \"open point\"");
+        press(cx, window, "enter");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let query = "from:ann \"open point\"".to_string();
+                assert!(fax.view == View::Search(query.clone()));
+                assert_eq!(fax.view_title(&fax.view), "Search: from:ann \"open point\"");
+                assert_eq!(fax.run.as_ref().unwrap().source, super::Source::Search(query));
+                // Gmail refuses the query. The field stays open and says why.
+                let session = fax.gmail.clone().unwrap();
+                let refused = anyhow::anyhow!("HTTP 400: Invalid query");
+                fax.take_page(run(fax), &session, Err(refused), cx);
+                assert_eq!(fax.status, "HTTP 400: Invalid query");
+                assert!(fax.search.is_open());
+                assert_eq!(fax.empty_text().1, "Gmail did not accept this search");
+            })
+        })
+        .unwrap();
+        // The query is changed and runs again. An empty result is calm.
+        input(cx, window, " x");
+        press(cx, window, "enter");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.take_page(run(fax), &session, Ok((Vec::new(), None)), cx);
+                assert!(fax.threads.is_empty() && fax.run.is_none());
+                assert_eq!(fax.empty_text().1, "No conversations match this search");
+            })
+        })
+        .unwrap();
+        // Escape leaves the field and keeps the results. The next one goes back.
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.search.is_open());
+            assert!(matches!(fax.view, View::Search(_)));
+        });
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).view == View::Label("L1".into())));
+    }
+
+    #[gpui_kit::test]
+    fn actions_in_a_search_and_in_all_mail_keep_archived_threads(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                for view in [View::All, View::Search("subject".into())] {
+                    fax.set_view(view, cx);
+                    fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                    // Archive keeps the thread, and Undo gives it its inbox back.
+                    fax.act("a", super::Kind::Archive, window, cx);
+                    assert_eq!(ids(fax), ["a", "b", "c"]);
+                    assert!(!fax.threads[0].has_label("INBOX"));
+                    fax.undo(window, cx);
+                    assert!(fax.threads[0].has_label("INBOX"));
+                    // Delete takes it out, and Undo puts it back in its place.
+                    fax.act("b", super::Kind::Delete, window, cx);
+                    assert_eq!(ids(fax), ["a", "c"]);
+                    fax.undo(window, cx);
+                    assert_eq!(ids(fax), ["a", "b", "c"]);
+                }
+                // A search for the inbox loses the archived thread.
+                fax.set_view(View::Search("in:inbox subject".into()), cx);
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                fax.act("c", super::Kind::Archive, window, cx);
+                assert_eq!(ids(fax), ["a", "b"]);
             })
         })
         .unwrap();
