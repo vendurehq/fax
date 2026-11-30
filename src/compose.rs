@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{
     Backspace, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
@@ -10,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::editor::{self, Editor, EditorEvent, Parts};
+use crate::reply::Quote;
 use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
@@ -102,6 +104,13 @@ pub struct Composer {
     link: Option<LinkPrompt>,
     /// Set while the dialog asks whether to discard the message.
     confirm: Option<Confirm>,
+    /// The dialog answers a message. Its recipients and subject are not
+    /// content of the user, so a close without text asks nothing.
+    answer: bool,
+    /// The original of the answer has not loaded yet. Send waits for it.
+    waiting: bool,
+    /// The attachments of a forwarded message that the mail does not have.
+    missing: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -171,8 +180,74 @@ impl Composer {
             popup: None,
             link: None,
             confirm: None,
+            answer: false,
+            waiting: false,
+            missing: Vec::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Fill the dialog for an answer to a message: a reply all, a reply to
+    /// one message or a forward. Without `quote`, the original has not
+    /// loaded yet, and the dialog does not send before `set_quote`.
+    pub fn respond(
+        &mut self,
+        to: Vec<Recipient>,
+        cc: Vec<Recipient>,
+        subject: String,
+        quote: Option<(Quote, Vec<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.answer = true;
+        let empty = to.is_empty();
+        self.fields[1].shown = !cc.is_empty();
+        self.fields[0].chips = to;
+        self.fields[1].chips = cc;
+        self.subject
+            .update(cx, |input, cx| input.set_value(subject, window, cx));
+        self.waiting = true;
+        self.set_quote(quote, cx);
+        // A forward starts in To, an answer in the body.
+        if empty {
+            self.fields[0]
+                .input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.editor
+                .update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The original of the answer, and the attachments that the mail
+    /// does not have.
+    pub fn set_quote(&mut self, quote: Option<(Quote, Vec<String>)>, cx: &mut Context<Self>) {
+        let Some((quote, missing)) = quote else {
+            return;
+        };
+        self.waiting = false;
+        self.missing = missing;
+        self.editor
+            .update(cx, |editor, cx| editor.set_quote(Some(quote), cx));
+        cx.notify();
+    }
+
+    /// The dialog waits for the original of its answer.
+    #[cfg(test)]
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// The chips of To and Cc as header items, and the subject.
+    #[cfg(test)]
+    pub fn recipients(&self, cx: &App) -> (Vec<String>, Vec<String>, String) {
+        let items = |field: &AddressField| field.chips.iter().map(address).collect();
+        (
+            items(&self.fields[0]),
+            items(&self.fields[1]),
+            self.subject.read(cx).value().to_string(),
+        )
     }
 
     fn field(&mut self, field: Field) -> &mut AddressField {
@@ -385,6 +460,9 @@ impl Composer {
     }
 
     fn has_content(&self, cx: &App) -> bool {
+        if self.answer {
+            return !self.editor.read(cx).is_empty(cx);
+        }
         self.fields
             .iter()
             .any(|field| !field.chips.is_empty() || !field.input.read(cx).value().trim().is_empty())
@@ -434,7 +512,8 @@ impl Composer {
             self.take_addresses(field, true, window, cx);
         }
         cx.notify();
-        if !self.has_recipient(cx) || self.fields.iter().any(|field| field.invalid) {
+        if self.waiting || !self.has_recipient(cx) || self.fields.iter().any(|field| field.invalid)
+        {
             return;
         }
         // The editor gives the parts as `EditorEvent::Output`.
@@ -443,7 +522,7 @@ impl Composer {
 
     fn finish_send(&mut self, parts: Parts, cx: &mut Context<Self>) {
         let addresses = |field: &AddressField| field.chips.iter().map(address).collect();
-        let Parts { text, html, .. } = parts;
+        let (text, html) = parts.mail();
         cx.emit(ComposerEvent::Send(Outgoing {
             to: addresses(&self.fields[0]),
             cc: addresses(&self.fields[1]),
@@ -798,7 +877,7 @@ impl Composer {
                         .test_support(),
                 );
         }
-        let ready = self.has_recipient(cx);
+        let ready = self.has_recipient(cx) && !self.waiting;
         footer
             .child(
                 text_button("compose-close", "Close", p)
@@ -807,6 +886,13 @@ impl Composer {
                     .test_support(),
             )
             .child(div().flex_1())
+            .when(self.waiting, |footer| {
+                footer.child(
+                    div()
+                        .text_color(p.text_tertiary)
+                        .child("Loading the original…"),
+                )
+            })
             .child(
                 div()
                     .text_size(theme::TEXT_MINI)
@@ -895,6 +981,33 @@ impl Render for Composer {
                 )
         });
 
+        // A forward that cannot take the attachments of the original says so.
+        let missing = (!self.missing.is_empty()).then(|| {
+            let names = self.missing.join(", ");
+            div()
+                .id("compose-missing-attachments")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px(PADDING_X)
+                .py(px(8.))
+                .border_t_1()
+                .border_color(p.border)
+                .text_color(p.text_secondary)
+                .child(
+                    Icon::empty()
+                        .path("icons/paperclip.svg")
+                        .size_4()
+                        .flex_none()
+                        .text_color(p.yellow),
+                )
+                .child(div().min_w_0().truncate().child(format!(
+                    "Fax cannot forward attachments yet. Not included: {names}"
+                )))
+                .test_support()
+        });
+
         div()
             .absolute()
             .inset_0()
@@ -926,6 +1039,7 @@ impl Render for Composer {
                     .overflow_hidden()
                     .child(header)
                     .child(body)
+                    .children(missing)
                     .children(link)
                     .child(self.render_footer(p, cx)),
             )
