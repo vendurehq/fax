@@ -979,7 +979,7 @@ impl Composer {
         let ready = self.has_recipient(cx) && !self.waiting && problem.is_none();
         // The first thing that keeps the message from going out.
         let note = match (&self.note, problem, self.waiting) {
-            (Some(note), _, _) => Some((note.clone(), p.red)),
+            (Some(note), _, _) => Some((note.clone(), p.destructive_text)),
             (None, Some(problem), _) => {
                 // Grey while files load. A file that did not load is an error.
                 let has = |loading: bool| {
@@ -989,7 +989,7 @@ impl Composer {
                         _ => false,
                     })
                 };
-                let color = if has(true) && !has(false) { p.text_tertiary } else { p.red };
+                let color = if has(true) && !has(false) { p.text_tertiary } else { p.destructive_text };
                 Some((problem, color))
             }
             (None, None, true) => Some(("Loading the original…".to_string(), p.text_tertiary)),
