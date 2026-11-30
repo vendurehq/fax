@@ -142,14 +142,20 @@ pub(crate) fn from_paths(paths: &[PathBuf], demo: bool) -> (Vec<Attached>, Optio
     (files, error)
 }
 
+/// Whether `choose` may open the open panel. A test build never does. A
+/// capture never does, because the panel would take the focus.
+fn may_open_panel(capture: bool) -> bool {
+    !cfg!(test) && !capture
+}
+
 /// Open the native open panel, and give the chosen paths to `done`. A test
-/// build never opens it.
+/// build and a capture never open it.
 pub(crate) fn choose<T: 'static>(
     window: &mut Window,
     cx: &mut Context<T>,
     done: fn(&mut T, Vec<PathBuf>, &mut Window, &mut Context<T>),
 ) {
-    if cfg!(test) {
+    if !may_open_panel(crate::focus_guard::in_capture()) {
         return;
     }
     let chosen = cx.prompt_for_paths(PathPromptOptions {
@@ -361,9 +367,15 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use super::{forwarded, from_paths};
+    use super::{forwarded, from_paths, may_open_panel};
     use crate::attach::Source;
     use crate::gmail::{Attachment, AttachmentBody};
+
+    #[test]
+    fn a_capture_and_a_test_build_open_no_panel() {
+        assert!(!may_open_panel(true));
+        assert!(!may_open_panel(false));
+    }
 
     #[test]
     fn demo_mode_attaches_no_file_of_the_user() {
