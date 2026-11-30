@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::attachments;
 use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
@@ -45,6 +46,7 @@ const THREAD_FULL: u32 = 120;
 const MESSAGES_LIST: u32 = 5;
 const MESSAGE_METADATA: u32 = 20;
 const MESSAGE_FULL: u32 = 60;
+const ATTACHMENT_GET: u32 = 20;
 const LABELS_CREATE: u32 = 5;
 const THREAD_MODIFY: u32 = 10;
 const THREAD_TRASH: u32 = 20;
@@ -81,6 +83,38 @@ pub struct Message {
     pub rfc_id: String,
     pub references: String,
     pub reply_to: String,
+    /// Each MIME part that is not the text or the HTML body, in the order of
+    /// the payload, with the inline `cid:` parts. Empty after a metadata fetch.
+    pub attachments: Vec<Attachment>,
+    /// The message has an attachment that `attachments::listed` shows. After a
+    /// metadata fetch, the top-level Content-Type `multipart/mixed` tells it.
+    pub has_attachment: bool,
+}
+
+/// One part of a message that is not its text: a file or an inline image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub part_id: String,
+    /// The decoded file name. It is not a path: `attachments::safe_name` makes
+    /// a name for a file.
+    pub name: String,
+    pub mime_type: String,
+    /// Bytes of the decoded data.
+    pub size: u64,
+    /// The Content-ID, without `<` and `>`.
+    pub content_id: Option<String>,
+    /// Content-Disposition is `inline`, or the part has a Content-ID and no
+    /// disposition.
+    pub inline: bool,
+    pub body: AttachmentBody,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttachmentBody {
+    /// The id for `messages.attachments.get`.
+    Id(String),
+    /// Gmail sent the decoded bytes in the message.
+    Data(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +141,11 @@ impl Thread {
     /// Gmail shows a thread as starred when one of its messages has the star.
     pub fn starred(&self) -> bool {
         self.has_label(STARRED)
+    }
+
+    /// The list row shows a paperclip.
+    pub fn has_attachment(&self) -> bool {
+        self.messages.iter().any(|m| m.has_attachment)
     }
 
     /// Make the change of `op` in the local data, as Gmail makes it.
@@ -223,6 +262,10 @@ struct RawMessage {
 #[serde(rename_all = "camelCase")]
 struct Part {
     #[serde(default)]
+    part_id: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
     mime_type: String,
     #[serde(default)]
     headers: Vec<Header>,
@@ -239,8 +282,12 @@ struct Header {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct PartBody {
     data: Option<String>,
+    attachment_id: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 impl Part {
@@ -248,10 +295,77 @@ impl Part {
         if self.mime_type == mime_type
             && let Some(data) = &self.body.data
         {
-            // Gmail uses URL-safe base64. Padding is not guaranteed.
-            return URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok();
+            return decode_data(data);
         }
         self.parts.iter().find_map(|part| part.find(mime_type))
+    }
+
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map_or("", |h| h.value.as_str())
+    }
+
+    /// Add the parts that are not the body text to `out`, depth first.
+    fn attachments(&self, out: &mut Vec<Attachment>) {
+        let body = match (&self.body.attachment_id, &self.body.data) {
+            (Some(id), _) => Some(AttachmentBody::Id(id.clone())),
+            (None, Some(data)) => decode_data(data).map(AttachmentBody::Data),
+            (None, None) => None,
+        };
+        let mime_type = self.mime_type.to_ascii_lowercase();
+        // An attached message with a body of its own is one file. Without one,
+        // its parts are the attachments.
+        let message = mime_type == "message/rfc822" && body.is_some();
+        if !self.parts.is_empty() && !message {
+            for part in &self.parts {
+                part.attachments(out);
+            }
+            return;
+        }
+        let Some(body) = body else {
+            return;
+        };
+        if mime_type.starts_with("multipart/") {
+            return;
+        }
+        let disposition = self.header("Content-Disposition");
+        let named = attachments::part_name(
+            &self.filename,
+            disposition,
+            self.header("Content-Type"),
+        );
+        let attached = disposition
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("attachment");
+        // The text and the HTML of the mail.
+        if (mime_type == "text/plain" || mime_type == "text/html") && named.is_none() && !attached {
+            return;
+        }
+        let content_id = self.header("Content-ID").trim();
+        let content_id = content_id
+            .strip_prefix('<')
+            .and_then(|id| id.strip_suffix('>'))
+            .unwrap_or(content_id);
+        let content_id = (!content_id.is_empty()).then(|| content_id.to_string());
+        let inline = match disposition.trim() {
+            "" => content_id.is_some(),
+            value => value.to_ascii_lowercase().starts_with("inline"),
+        };
+        out.push(Attachment {
+            part_id: self.part_id.clone(),
+            name: named.unwrap_or_else(|| attachments::fallback_name(&mime_type)),
+            mime_type,
+            size: match &body {
+                AttachmentBody::Data(bytes) if self.body.size == 0 => bytes.len() as u64,
+                _ => self.body.size,
+            },
+            content_id,
+            inline,
+            body,
+        });
     }
 
     fn text(&self) -> String {
@@ -268,6 +382,35 @@ impl Part {
             .map(|text| collapse_blank_lines(&text))
             .unwrap_or_default()
     }
+}
+
+/// Gmail uses URL-safe base64. Padding is not guaranteed.
+fn decode_data(data: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok()
+}
+
+/// The attachments of a payload, and if the list row shows a paperclip. A
+/// payload of a metadata fetch has no parts and no body, so its Content-Type
+/// header tells it.
+fn parse_attachments(payload: &Part, html: Option<&str>) -> (Vec<Attachment>, bool) {
+    let mut found = Vec::new();
+    payload.attachments(&mut found);
+    let metadata = payload.parts.is_empty()
+        && payload.body.data.is_none()
+        && payload.body.attachment_id.is_none();
+    if metadata {
+        let mixed = payload
+            .header("Content-Type")
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/mixed");
+        return (found, mixed);
+    }
+    let shown = html.map(attachments::cid_refs).unwrap_or_default();
+    let listed = found.iter().any(|attachment| {
+        !attachments::shows_inline(attachment, &shown)
+    });
+    (found, listed)
 }
 
 fn collapse_blank_lines(text: &str) -> String {
@@ -314,6 +457,11 @@ fn parse_message(message: RawMessage) -> Message {
             .unwrap_or_default()
     };
     let (from_name, from_email) = parse_address(&header("From"));
+    let html = message
+        .payload
+        .find("text/html")
+        .map(|html| String::from_utf8_lossy(&html).into_owned());
+    let (attachments, has_attachment) = parse_attachments(&message.payload, html.as_deref());
     Message {
         from_name,
         from_email,
@@ -322,14 +470,13 @@ fn parse_message(message: RawMessage) -> Message {
         date: message.internal_date.parse().unwrap_or_default(),
         snippet: unescape(&message.snippet),
         body: message.payload.text(),
-        html: message
-            .payload
-            .find("text/html")
-            .map(|html| String::from_utf8_lossy(&html).into_owned()),
+        html,
         unread: message.label_ids.iter().any(|l| l == "UNREAD"),
         rfc_id: header("Message-ID"),
         references: header("References"),
         reply_to: header("Reply-To"),
+        attachments,
+        has_attachment,
         label_ids: message.label_ids,
         id: message.id,
     }
@@ -817,6 +964,8 @@ impl Gmail {
         } else {
             let mut query = vec![("format", "metadata")];
             query.extend(LIST_HEADERS.iter().map(|name| ("metadataHeaders", *name)));
+            // For the paperclip of the list row.
+            query.push(("metadataHeaders", "Content-Type"));
             self.get_with(call, &path, &query, tally)?
         };
         let history_id = raw.history_id.clone();
@@ -882,6 +1031,25 @@ impl Gmail {
             &Tally::default(),
         )?;
         Ok(parse_message(raw))
+    }
+
+    /// The decoded bytes of one attachment of the message `message_id`. Bytes
+    /// that came with the message cost nothing. Else it is one
+    /// `messages.attachments.get`, which the user waits for.
+    pub fn attachment(&self, message_id: &str, attachment: &Attachment) -> Result<Vec<u8>> {
+        let id = match &attachment.body {
+            AttachmentBody::Data(bytes) => return Ok(bytes.clone()),
+            AttachmentBody::Id(id) => id,
+        };
+        let body: PartBody = self.get(
+            ATTACHMENT_GET,
+            &format!("/messages/{message_id}/attachments/{id}"),
+            &[],
+        )?;
+        body.data
+            .as_deref()
+            .and_then(decode_data)
+            .context("attachment without data")
     }
 
     /// All labels of the account. Creates the `required` labels that do not exist.
@@ -1064,6 +1232,7 @@ mod tests {
             mime_type: "text/html".into(),
             body: PartBody {
                 data: Some(b64(html)),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1621,5 +1790,142 @@ mod tests {
         assert!(thread.has_label(TRASH) && thread.has_label(INBOX));
         thread.apply(&Op::Untrash);
         assert!(!thread.has_label(TRASH));
+    }
+
+    fn header(name: &str, value: &str) -> Value {
+        json!({"name": name, "value": value})
+    }
+
+    /// `multipart/mixed` with `multipart/related` (HTML and a `cid:` image)
+    /// inside, and `multipart/alternative` inside that. Then a PDF, a part
+    /// without a file name, a name in RFC 2231 form, and an attached message.
+    fn nested_json() -> Value {
+        json!({
+            "id": "m1",
+            "internalDate": "1",
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/mixed",
+                "filename": "",
+                "headers": [header("Content-Type", "multipart/mixed; boundary=a")],
+                "body": {"size": 0},
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "multipart/related",
+                        "filename": "",
+                        "body": {"size": 0},
+                        "parts": [
+                            {
+                                "partId": "0.0",
+                                "mimeType": "multipart/alternative",
+                                "filename": "",
+                                "body": {"size": 0},
+                                "parts": [
+                                    {"partId": "0.0.0", "mimeType": "text/plain", "filename": "",
+                                     "body": {"size": 3, "data": b64("Hi\n")}},
+                                    {"partId": "0.0.1", "mimeType": "text/html", "filename": "",
+                                     "body": {"size": 30, "data": b64("<p>Hi</p><img src=\"cid:logo@x\">")}}
+                                ]
+                            },
+                            {
+                                "partId": "0.1",
+                                "mimeType": "image/png",
+                                "filename": "logo.png",
+                                "headers": [
+                                    header("Content-Type", "image/png; name=\"logo.png\""),
+                                    header("Content-Disposition", "inline; filename=\"logo.png\""),
+                                    header("Content-ID", "<logo@x>")
+                                ],
+                                "body": {"size": 2048, "attachmentId": "ATT-logo"}
+                            }
+                        ]
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "application/pdf",
+                        "filename": "report.pdf",
+                        "headers": [header("Content-Disposition", "attachment; filename=\"report.pdf\"")],
+                        "body": {"size": 120000, "attachmentId": "ATT-pdf"}
+                    },
+                    {
+                        "partId": "2",
+                        "mimeType": "text/calendar",
+                        "filename": "",
+                        "headers": [header("Content-Type", "text/calendar; method=REQUEST")],
+                        "body": {"size": 5, "data": b64("BEGIN")}
+                    },
+                    {
+                        "partId": "3",
+                        "mimeType": "text/plain",
+                        "filename": "",
+                        "headers": [header("Content-Disposition",
+                            "attachment; filename*=UTF-8''Gr%C3%BC%C3%9Fe.txt")],
+                        "body": {"size": 4, "data": b64("text")}
+                    },
+                    {
+                        "partId": "4",
+                        "mimeType": "message/rfc822",
+                        "filename": "",
+                        "headers": [header("Content-Type", "message/rfc822")],
+                        "body": {"size": 900, "attachmentId": "ATT-eml"},
+                        "parts": [{"partId": "4.0", "mimeType": "text/plain", "filename": "",
+                                   "body": {"size": 5, "data": b64("inner")}}]
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn parses_the_attachments_of_nested_mail() {
+        let message = parse_message(serde_json::from_value(nested_json()).unwrap());
+        assert_eq!(message.body, "Hi");
+        let names: Vec<_> = message.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["logo.png", "report.pdf", "attachment.ics", "Grüße.txt", "message.eml"]
+        );
+        let logo = &message.attachments[0];
+        assert_eq!(logo.content_id.as_deref(), Some("logo@x"));
+        assert!(logo.inline);
+        assert_eq!(logo.body, AttachmentBody::Id("ATT-logo".into()));
+        let pdf = &message.attachments[1];
+        assert_eq!((pdf.part_id.as_str(), pdf.size, pdf.inline), ("1", 120000, false));
+        assert_eq!(message.attachments[2].body, AttachmentBody::Data(b"BEGIN".to_vec()));
+        assert_eq!(message.attachments[4].body, AttachmentBody::Id("ATT-eml".into()));
+        // The logo shows in the HTML, so the list leaves it out.
+        let listed: Vec<_> = attachments::listed(&message).iter().map(|a| a.part_id.clone()).collect();
+        assert_eq!(listed, ["1", "2", "3", "4"]);
+        assert!(message.has_attachment);
+    }
+
+    #[test]
+    fn inline_images_alone_show_no_paperclip() {
+        let mut raw = nested_json();
+        let parts = raw["payload"]["parts"].as_array_mut().unwrap();
+        parts.truncate(1);
+        let message = parse_message(serde_json::from_value(raw).unwrap());
+        assert_eq!(message.attachments.len(), 1);
+        assert!(!message.has_attachment);
+    }
+
+    #[test]
+    fn a_plain_mail_has_no_attachments() {
+        let thread = parse_thread(serde_json::from_value(thread_json()).unwrap()).unwrap();
+        assert!(thread.last().attachments.is_empty());
+        assert!(!thread.has_attachment());
+    }
+
+    #[test]
+    fn a_metadata_fetch_reads_the_paperclip_from_the_content_type() {
+        let mut raw = metadata_json();
+        let headers = raw["messages"][0]["payload"]["headers"].as_array_mut().unwrap();
+        headers.push(header("Content-Type", "multipart/mixed; boundary=\"b\""));
+        let thread = parse_thread(serde_json::from_value(raw).unwrap()).unwrap();
+        assert!(thread.has_attachment());
+        assert!(thread.last().attachments.is_empty());
+        let plain = parse_thread(serde_json::from_value(metadata_json()).unwrap()).unwrap();
+        assert!(!plain.has_attachment());
     }
 }
