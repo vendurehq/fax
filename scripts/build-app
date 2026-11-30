@@ -6,8 +6,9 @@
 # The default <dir> is dist/ in the repository. Variables:
 #
 #   FAX_GOOGLE_CLIENT_ID, FAX_GOOGLE_CLIENT_SECRET
-#       The Google OAuth client that the build carries. Without them, the
-#       app shows the setup screen at the first start.
+#       The Google OAuth client that the build carries. Only for a private
+#       build on your Mac. A build of GitHub never has them. Without them,
+#       the app shows the setup screen at the first start.
 #   FAX_BUNDLE_ID       The bundle identifier. Default: io.vendure.fax.
 #   FAX_VERSION         The version in Info.plist. Default: the version in Cargo.toml.
 #   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain.

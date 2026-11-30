@@ -633,7 +633,9 @@ pub const SCENES: &[Scene] = &[
         name: "setup-filled",
         steps: &[
             Setup,
-            Type("123456789012-demo.apps.googleusercontent.com"),
+            // Not the suffix of a Google client ID. The release workflow stops
+            // when the binary contains that suffix.
+            Type("123456789012-demo.apps.example.com"),
             Press("tab"),
             Type("demo-secret"),
         ],
@@ -649,6 +651,15 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "jev-key-saved",
         steps: &[Open("contract"), Press("cmd-,")],
+    },
+    // Updates. Demo mode sends no request: a check offers the next minor version.
+    Scene {
+        name: "update",
+        steps: &[Open("contract"), Press("cmd-shift-u")],
+    },
+    Scene {
+        name: "update-settings",
+        steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,")],
     },
     // Labels and filters.
     Scene {

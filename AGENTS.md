@@ -121,6 +121,8 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `jev-off` | The inbox without a Jev key: "Jev is off. Add key" in the sidebar |
 | `jev-key` | The Jev dialog (`⌘,`) without a key, with a masked key typed |
 | `jev-key-saved` | The Jev dialog with a key in the keychain: Remove key |
+| `update` | A check with `⌘⇧U` found a newer version: the notice in the sidebar |
+| `update-settings` | The settings dialog (`⌘,`) after that check: the version, the automatic check and Check now |
 
 `cargo run -- --scenes` lists them.
 

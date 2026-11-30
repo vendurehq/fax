@@ -1,0 +1,78 @@
+# Release Fax for a tag `v<version>`. See RELEASING.md.
+# The tag must be the version in Cargo.toml. The workflow builds Fax.app with
+# scripts/build-app and without a Google client, makes Fax.tar.gz (for the
+# update of the app), Fax-<version>.dmg (for the first install) and SHA256SUMS,
+# and creates a GitHub Release with these files. A tag with a pre-release part
+# (v1.2.0-rc.1) makes a pre-release. The app does not offer a pre-release.
+#
+# A release never contains a Google client. Each user adds a client on the
+# setup screen of the app. The workflow gets no Google secret, and it stops
+# when the binary contains a Google client ID or client secret.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "The tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml." >&2
+              exit 1
+          fi
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build Fax.app
+        run: scripts/build-app --out dist
+      - name: Check that the build has no Google client
+        # A Google client ID ends with .apps.googleusercontent.com. A client
+        # secret starts with GOCSPX-. The source has neither outside the tests.
+        run: |
+          if grep -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents/MacOS/Fax; then
+              echo "The binary contains a Google client. A release must not contain one." >&2
+              exit 1
+          fi
+      - name: Make the archive
+        # A ustar archive without the AppleDouble files of macOS. The app reads
+        # only regular files and directories from it.
+        run: COPYFILE_DISABLE=1 tar --format ustar -czf dist/Fax.tar.gz -C dist Fax.app
+      - name: Make the disk image
+        # The volume "Fax" with Fax.app and a link to /Applications, compressed
+        # (UDZO). hdiutil opens no window.
+        run: |
+          dmg="dist/Fax-${GITHUB_REF_NAME#v}.dmg"
+          mkdir "$RUNNER_TEMP/dmg"
+          ditto dist/Fax.app "$RUNNER_TEMP/dmg/Fax.app"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          hdiutil create -volname Fax -srcfolder "$RUNNER_TEMP/dmg" -fs HFS+ -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+      - name: Make SHA256SUMS
+        run: cd dist && shasum -a 256 Fax.tar.gz "Fax-${GITHUB_REF_NAME#v}.dmg" > SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          kind=""
+          case $GITHUB_REF_NAME in *-*) kind=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Fax ${GITHUB_REF_NAME#v}" --generate-notes $kind \
+              dist/Fax.tar.gz "dist/Fax-${GITHUB_REF_NAME#v}.dmg" dist/SHA256SUMS

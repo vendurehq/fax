@@ -11,7 +11,7 @@ Fax is a native Gmail client for macOS, written in Rust with GPUI. It talks to t
 
 ## State
 
-Fax is in early development. One Gmail account at a time. No releases yet: build it from source. The sections below and [Limits](#limits) say what works and what does not.
+Fax is in early development. One Gmail account at a time. Releases are on the [Releases page](https://github.com/vendurehq/fax/releases) of the repository. See [Updates](#updates). The sections below and [Limits](#limits) say what works and what does not.
 
 ## Requirements
 
@@ -77,34 +77,34 @@ The client ID and the secret come from the same source. A source with an ID and 
 
 ### Builds with a Google client
 
-A build can carry the client of an organization, so that its users do not do the setup:
+A release of GitHub has no Google client, and each user does the Google setup above. For a private build on your Mac, a build can carry the client of an organization, so that its users do not do the setup:
 
 ```sh
 FAX_GOOGLE_CLIENT_ID=… FAX_GOOGLE_CLIENT_SECRET=… scripts/build-app
 ```
 
-`cargo build` reads the two variables at compile time and puts the values into the binary. Cargo builds again when they change. The script prints only "set" or "not set" for each value. The binary contains the values, and `strings` shows them. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization.
+`cargo build` reads the two variables at compile time and puts the values into the binary. Cargo builds again when they change. The script prints only "set" or "not set" for each value. The binary contains the values, and `strings` shows them. Give such a build only to the people that the client is for. For an Internal client, that is the users of the organization. Never put the two values into a secret of the repository: the repository is public, so each person can download a release, and each signed-in GitHub user can download the artifacts of a run.
 
 `scripts/build-app` writes `dist/Fax.app` with an `Info.plist` and the license files, and signs it. Its variables:
 
 | Variable | Use |
 | --- | --- |
-| `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of the build. Set both or neither. |
+| `FAX_GOOGLE_CLIENT_ID`, `FAX_GOOGLE_CLIENT_SECRET` | The client of a private build. Set both or neither. |
 | `FAX_BUNDLE_ID` | The bundle identifier. Default `io.vendure.fax`. |
 | `FAX_VERSION` | The version in `Info.plist`. Default: the version in `Cargo.toml`. |
 | `FAX_SIGN_IDENTITY` | A "Developer ID Application" identity in your keychain. Without it, the signature is ad hoc, and Gatekeeper blocks the app on other Macs. |
 | `FAX_NOTARY_PROFILE` | A profile of `xcrun notarytool store-credentials`. With `FAX_SIGN_IDENTITY`, the script notarizes the app and staples the ticket. |
 
-The workflow "Build app" (`.github/workflows/build-app.yml`) runs the script with the repository secrets `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET`, and uploads `Fax.zip`. In a public repository, each signed-in GitHub user can download the artifacts of a run. The artifact stays for 1 day.
+The workflow "Release" (`.github/workflows/release.yml`) runs the script for a tag `v<version>` and publishes the app on a GitHub Release. See [RELEASING.md](RELEASING.md). The workflow "Build app" (`.github/workflows/build-app.yml`) is for a test build of any branch without a release. It uploads `Fax.zip` for 1 day. Both workflows build without a Google client, and both stop when the binary contains one.
 
-The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. The repository has no app icon yet.
+The app needs no file next to the binary. The fonts, the icons and the editor script are part of the binary. `scripts/build-app` puts the app icon `assets/icon/Fax.icns` into the bundle.
 
 ## Jev
 
 Jev is a classification model of TypeSafe (`api.typesafe.ai`). Each call costs money, so a build never contains a Jev key. Each user adds a key of their own:
 
 1. In the [TypeSafe console](https://console.typesafe.ai/), create an API key.
-2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar. Paste the key and click **Save to keychain**.
+2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar to open the settings. Paste the key and click **Save to keychain**.
 
 Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. The dialog removes only a key in the keychain. Without a key, the sidebar says "Jev is off. Add key", and the inbox threads stay in an "Unsorted" section.
 
@@ -116,8 +116,35 @@ Fax has no server. It sends data to these services only:
 - **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](#triage).
 - **Image hosts**: remote images of a mail load only when you click the image button of the thread. The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
+- **GitHub**: the update check. See [Updates](#updates).
 
 Fax keeps these files on your Mac: `config.json`, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token and the Jev key are in the keychain. Fax writes no mail content to its log on stderr.
+
+## Updates
+
+Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then once a day while it runs (`GET https://api.github.com/repos/vendurehq/fax/releases/latest`). When the release is newer than the running version, a notice at the bottom of the sidebar shows the version and "Release notes", which opens the release page in your browser.
+
+- **Check now.** Press `⌘⇧U`, or click **Check now** in the settings (`⌘,`). The status line says when Fax is up to date. While a notice shows, `⌘⇧U` opens the release page.
+- **Turn it off.** In the settings (`⌘,`), clear "Check for updates at the start and once a day". Fax writes `"check_for_updates": false` to `config.json`. `⌘⇧U` still works.
+- **What Fax sends.** One HTTPS request without a token, without account data and without an identifier of you or your Mac. The `User-Agent` is `Fax/<version>`. GitHub sees your IP address and the version of Fax. GitHub allows 60 requests per hour from one IP address without a token ([Rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)). Fax sends at most a few.
+- **Versions.** Fax compares `MAJOR.MINOR.PATCH` as numbers. The endpoint gives no drafts and no pre-releases ([Get the latest release](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)), and Fax ignores a tag with a pre-release part, such as `v1.2.0-rc.1`.
+- **Release text.** Fax does not show the text of a release. It reads only the tag, the page link and the state.
+- **Private repository.** GitHub answers 404 to a request without a token for a private repository ([Troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)). Fax then shows nothing. So the check works only when the repository is public.
+- Demo mode, a capture and a test build send no update request. The settings dialog shows the version of Fax.
+
+### Install a release
+
+1. On the [release page](https://github.com/vendurehq/fax/releases/latest), download `Fax-<version>.dmg`. `SHA256SUMS` has its SHA-256: `shasum -a 256 Fax-<version>.dmg`.
+2. Open the disk image and drag `Fax.app` to the `Applications` link.
+3. Open Fax. The release has no Google client, so Fax shows the setup screen. Do the [Google setup](#google-setup) and type the client ID and the client secret. Fax saves them in `config.json` with mode 0600.
+
+The project has no Apple Developer ID, so a release has an ad-hoc signature, and macOS blocks it at the first start. On macOS 15 and later, the Control-click override is gone ([Apple](https://developer.apple.com/news/?id=saqachfa)). Open the app one time, then open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax. Or remove the quarantine attribute in Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Fax.app
+```
+
+Do this only for an app that you downloaded from the release page of `vendurehq/fax`.
 
 ## Triage
 
@@ -332,7 +359,8 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘R` | Sync |
-| `⌘,` | Add or remove the Jev key |
+| `⌘,` | Settings: add or remove the Jev key, the update check |
+| `⌘⇧U` | Check for updates. While the update notice shows: open the release page |
 | `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
