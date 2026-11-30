@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{Fax, ThreadMeta};
-use crate::gmail::{INBOX, Op, SPAM, STARRED, TRASH, Thread, UNREAD};
+use crate::gmail::{self, INBOX, Op, SPAM, STARRED, Source, TRASH, Thread, UNREAD};
 use crate::theme::{self, Palette};
 
 /// How long a notice shows.
@@ -152,11 +152,34 @@ fn plan(kind: &Kind, thread: &Thread, label_name: &str) -> Option<Plan> {
     })
 }
 
-/// The thread belongs in the list of the Gmail label `source`. `threads.list` leaves
-/// out spam and trash, except in their own views.
-pub(super) fn in_view(thread: &Thread, source: &str) -> bool {
-    thread.has_label(source)
-        && ([SPAM, TRASH].contains(&source) || !(thread.has_label(SPAM) || thread.has_label(TRASH)))
+/// The thread belongs in the list of `source`. `threads.list` leaves out spam and trash,
+/// except in their own views and in a search that names them. All Mail keeps each other
+/// thread. A search cannot be checked here, so a thread stays in its results until the
+/// next sync, except when it goes to spam or trash, or a simple query with `in:inbox`
+/// loses its inbox.
+pub(super) fn in_view(thread: &Thread, source: &Source) -> bool {
+    let junk = thread.has_label(SPAM) || thread.has_label(TRASH);
+    match source {
+        Source::Label(id) => {
+            thread.has_label(id) && ([SPAM, TRASH].contains(&id.as_str()) || !junk)
+        }
+        Source::All => !junk,
+        Source::Search(query) => {
+            let places = gmail::query_places(query);
+            let names = |place: &str| places.iter().any(|p| p == place);
+            let scope = if names("anywhere") {
+                true
+            } else if names("spam") || names("trash") {
+                (names("spam") && thread.has_label(SPAM))
+                    || (names("trash") && thread.has_label(TRASH))
+            } else {
+                !junk
+            };
+            // With OR or a group, `in:inbox` can be one choice of several.
+            let simple = !query.contains(" OR ") && !query.contains(['(', '{']);
+            scope && !(simple && names("inbox") && !thread.has_label(INBOX))
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -553,7 +576,7 @@ impl Render for Tip {
 #[cfg(test)]
 mod tests {
     use super::{Kind, in_view, plan, undo_of};
-    use crate::gmail::{INBOX, Message, Op, SPAM, STARRED, TRASH, Thread};
+    use crate::gmail::{INBOX, Message, Op, SPAM, STARRED, Source, TRASH, Thread};
 
     fn thread(labels: &[&str]) -> Thread {
         let message = |id: &str| Message {
@@ -647,11 +670,45 @@ mod tests {
     #[test]
     fn spam_and_trash_show_only_in_their_views() {
         let trashed = thread(&[INBOX, TRASH]);
-        assert!(!in_view(&trashed, INBOX));
-        assert!(in_view(&trashed, TRASH));
-        assert!(in_view(&thread(&[INBOX, "L1"]), "L1"));
-        assert!(!in_view(&thread(&[SPAM, "L1"]), "L1"));
-        assert!(in_view(&thread(&[SPAM]), SPAM));
+        assert!(!in_view(&trashed, &INBOX.into()));
+        assert!(in_view(&trashed, &TRASH.into()));
+        assert!(in_view(&thread(&[INBOX, "L1"]), &"L1".into()));
+        assert!(!in_view(&thread(&[SPAM, "L1"]), &"L1".into()));
+        assert!(in_view(&thread(&[SPAM]), &SPAM.into()));
+        assert!(!in_view(&trashed, &Source::All));
+        assert!(!in_view(&thread(&[SPAM]), &Source::All));
+    }
+
+    /// The thread after `kind`, and whether it stays in the list of `source`.
+    fn stays(kind: Kind, labels: &[&str], source: &Source) -> bool {
+        let mut after = thread(labels);
+        let plan = plan(&kind, &after, "").unwrap();
+        plan.ops.iter().for_each(|op| after.apply(op));
+        in_view(&after, source)
+    }
+
+    #[test]
+    fn an_archived_thread_stays_in_all_mail_and_in_a_search() {
+        let search = |q: &str| Source::Search(q.into());
+        assert!(!stays(Kind::Archive, &[INBOX], &INBOX.into()));
+        assert!(stays(Kind::Archive, &[INBOX], &Source::All));
+        assert!(stays(Kind::Archive, &[INBOX], &search("from:maya")));
+        assert!(!stays(Kind::Archive, &[INBOX], &search("in:inbox from:maya")));
+        assert!(stays(Kind::Archive, &[INBOX], &search("in:inbox OR label:work")));
+        // Spam and trash leave All Mail and a search, as in Gmail.
+        for kind in [Kind::Delete, Kind::Spam] {
+            assert!(!stays(kind.clone(), &[INBOX], &Source::All));
+            assert!(!stays(kind.clone(), &[INBOX], &search("invoice")));
+            assert!(stays(kind, &[INBOX], &search("in:anywhere invoice")));
+        }
+        assert!(stays(Kind::Delete, &[INBOX], &search("in:trash")));
+        assert!(!stays(Kind::Restore, &[TRASH], &search("in:trash")));
+        assert!(stays(Kind::Restore, &[TRASH], &Source::All));
+        // Other changes keep the thread.
+        for kind in [Kind::MarkUnread, Kind::Star, Kind::Label("L1".into())] {
+            assert!(stays(kind.clone(), &[INBOX], &Source::All));
+            assert!(stays(kind, &[INBOX], &search("is:unread")));
+        }
     }
 
     #[test]
