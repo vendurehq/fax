@@ -39,6 +39,14 @@ pub fn parse_link(url: &str, token: &str) -> Option<(Respond, String)> {
     plain.then(|| (kind, id.to_string()))
 }
 
+/// The draft link of a message header: `fax:<token>/draft/<message id>`.
+pub fn parse_draft_link(url: &str, token: &str) -> Option<String> {
+    let (given, rest) = url.strip_prefix("fax:")?.split_once('/')?;
+    let id = rest.strip_prefix("draft/")?;
+    let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (token.len() >= 16 && given == token && plain).then(|| id.to_string())
+}
+
 /// The draft of `message`. `original` is the message that it answers or
 /// forwards. `files` are the loaded files of `message`.
 pub fn draft<'a>(
@@ -47,6 +55,8 @@ pub fn draft<'a>(
     files: &'a [mime::File],
 ) -> Draft<'a> {
     Draft {
+        from: None,
+        marker: None,
         to: &message.to,
         cc: &message.cc,
         bcc: &message.bcc,
@@ -108,7 +118,7 @@ impl Fax {
         };
         let message = match id {
             Some(id) => thread.messages.iter().find(|m| m.id == id),
-            None => thread.messages.last(),
+            None => Some(thread.last()),
         };
         let (Some(message), thread_id) = (message.cloned(), thread.id.clone()) else {
             return;

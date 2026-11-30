@@ -1,9 +1,8 @@
-# Build Fax.app with the Google client of the repository secrets
-# FAX_GOOGLE_CLIENT_ID and FAX_GOOGLE_CLIENT_SECRET, and upload it as an artifact.
-# Give the app only to the people that the client is for. For an Internal client,
-# that is the users of its Google Workspace organization. In a public repository,
-# each signed-in GitHub user can download the artifacts of a run. So the artifact
-# stays for 1 day only. Download it, then delete it on the page of the run.
+# Build Fax.app of any branch for a test, and upload it as an artifact. The
+# build has no Google client: the app shows the setup screen at the first
+# start. In a public repository, each signed-in GitHub user can download the
+# artifacts of a run, so a build of GitHub never gets a Google secret. The
+# artifact stays for 1 day.
 name: Build app
 
 on:
@@ -25,11 +24,12 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Build Fax.app
-        env:
-          FAX_GOOGLE_CLIENT_ID: ${{ secrets.FAX_GOOGLE_CLIENT_ID }}
-          FAX_GOOGLE_CLIENT_SECRET: ${{ secrets.FAX_GOOGLE_CLIENT_SECRET }}
         run: |
           scripts/build-app --out dist
+          if grep -a -F -q -e '.apps.googleusercontent.com' -e 'GOCSPX-' dist/Fax.app/Contents/MacOS/Fax; then
+              echo "The binary contains a Google client. A build of GitHub must not contain one." >&2
+              exit 1
+          fi
           # A zip keeps the mode bits and the signature. The artifact zip does not.
           ditto -c -k --keepParent dist/Fax.app dist/Fax.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

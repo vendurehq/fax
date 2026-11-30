@@ -64,6 +64,8 @@ pub struct Parts {
     pub empty: bool,
     /// The quote below the signature, as text and HTML.
     pub quote: Option<(String, String)>,
+    /// The quote is open in the editor. A draft keeps it.
+    pub open: bool,
 }
 
 impl Parts {
@@ -81,6 +83,8 @@ impl Parts {
 pub struct QuoteState {
     html: String,
     text: String,
+    #[serde(default)]
+    open: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +98,10 @@ pub enum EditorEvent {
     Link(Option<String>),
     /// The parts after `send`.
     Output(Parts),
+    /// The parts after `snapshot`, for a save of the draft.
+    Snapshot(Parts),
+    /// The user changed the content.
+    Edited,
     /// `⌘⇧A`: attach files.
     Attach,
     /// Files that the user dropped on the page. The page never gets them.
@@ -114,6 +122,8 @@ pub enum SignatureState {
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum Message {
     Ready,
+    /// The user changed the content.
+    Edit,
     Changed {
         empty: bool,
     },
@@ -253,11 +263,19 @@ pub struct Editor {
     /// The page has the keys.
     focused: bool,
     height: Pixels,
-    /// The app asked for the parts.
-    asked: bool,
+    /// The app asked for the parts, in this order. The page answers in the order
+    /// of the requests.
+    asked: std::collections::VecDeque<Ask>,
     opened: Instant,
     load_time: Option<Duration>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Why the app asked for the parts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    Send,
+    Save,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -286,13 +304,12 @@ impl Editor {
             Some(view) => Body::Web(view),
             None => {
                 let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12));
-                subscriptions.push(cx.subscribe(&text, |_, _, event: &InputEvent, cx| {
-                    if let InputEvent::PressEnter {
+                subscriptions.push(cx.subscribe(&text, |_, _, event: &InputEvent, cx| match event {
+                    InputEvent::PressEnter {
                         secondary: true, ..
-                    } = event
-                    {
-                        cx.emit(EditorEvent::Send);
-                    }
+                    } => cx.emit(EditorEvent::Send),
+                    InputEvent::Change => cx.emit(EditorEvent::Edited),
+                    _ => {}
                 }));
                 Body::Text(text)
             }
@@ -310,7 +327,7 @@ impl Editor {
             empty: true,
             focused: false,
             height: px(0.),
-            asked: false,
+            asked: Default::default(),
             opened: Instant::now(),
             load_time: None,
             _subscriptions: subscriptions,
@@ -421,6 +438,7 @@ impl Editor {
                 }
             }
             Message::Ready => {}
+            Message::Edit => cx.emit(EditorEvent::Edited),
             Message::Changed { empty } => self.empty = empty,
             Message::Height { px: height } => self.height = px(height),
             // A click in the page. The GPUI inputs lose the focus. A blur
@@ -450,9 +468,10 @@ impl Editor {
                 signature,
                 quote,
             } => {
-                if !std::mem::take(&mut self.asked) {
+                let Some(ask) = self.asked.pop_front() else {
                     return;
-                }
+                };
+                let open = quote.as_ref().is_some_and(|state| state.open);
                 let quote = quote
                     .zip(self.quote.as_ref())
                     .map(|(state, original)| original.wrap(&state.html, &state.text));
@@ -461,6 +480,7 @@ impl Editor {
                     html,
                     empty,
                     quote,
+                    open,
                 };
                 match (signature, &self.signature) {
                     (Some(SignatureState::Original), Some(original)) => {
@@ -471,7 +491,10 @@ impl Editor {
                     }
                     _ => {}
                 }
-                cx.emit(EditorEvent::Output(parts));
+                cx.emit(match ask {
+                    Ask::Send => EditorEvent::Output(parts),
+                    Ask::Save => EditorEvent::Snapshot(parts),
+                });
             }
         }
         cx.notify();
@@ -526,7 +549,17 @@ impl Editor {
 
     /// Ask for the parts. They come as `EditorEvent::Output`.
     pub fn send(&mut self, cx: &mut Context<Self>) {
-        self.asked = true;
+        self.ask(Ask::Send, cx);
+    }
+
+    /// Ask for the parts for a save. They come as `EditorEvent::Snapshot`, also
+    /// after a `reset` that follows this call.
+    pub fn snapshot(&mut self, cx: &mut Context<Self>) {
+        self.ask(Ask::Save, cx);
+    }
+
+    fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        self.asked.push_back(ask);
         match &self.body {
             Body::Web(_) => self.eval("fax.send()".into(), cx),
             Body::Text(text) => {
@@ -538,12 +571,16 @@ impl Editor {
                     html: markdown::to_html(&source),
                     empty: source.trim().is_empty(),
                     quote: self.quote.as_ref().map(|q| q.wrap(&q.html, &q.text)),
+                    open: false,
                 };
                 if let Some(signature) = &self.signature {
                     signature::append(&mut parts, &signature.text, &signature.html);
                 }
-                self.asked = false;
-                cx.emit(EditorEvent::Output(parts));
+                self.asked.pop_back();
+                cx.emit(match ask {
+                    Ask::Send => EditorEvent::Output(parts),
+                    Ask::Save => EditorEvent::Snapshot(parts),
+                });
             }
         }
     }
@@ -604,7 +641,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.asked = false;
+        // A send of the old content must not go out with the new one. A save of it
+        // still comes.
+        self.asked.retain(|ask| *ask == Ask::Save);
         match &self.body {
             Body::Web(_) => {
                 let html = signature.as_ref().map(|s| s.html.as_str());
@@ -617,6 +656,52 @@ impl Editor {
         self.signature = signature;
         self.quote = None;
         self.quoted = false;
+        cx.notify();
+    }
+
+    /// Show a saved draft: the body HTML, which goes through the clean step of a
+    /// paste, the signature as the draft has it, and the quote with its state. The
+    /// signature of the account does not come after this.
+    pub fn open_draft(
+        &mut self,
+        body: &str,
+        signature: Option<Signature>,
+        quote: Option<(Quote, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settled = true;
+        self.quoted = true;
+        match &self.body {
+            Body::Web(_) => {
+                let arg = |html: Option<&str>| html.map_or("null".into(), js_string);
+                let (head, html, forward, open) = match &quote {
+                    Some((quote, open)) => (
+                        js_string(&quote.head_text),
+                        js_string(&quote.html),
+                        quote.kind == Respond::Forward,
+                        *open,
+                    ),
+                    None => ("null".into(), "null".into(), false, false),
+                };
+                self.eval(
+                    format!(
+                        "fax.openDraft({}, {}, {head}, {html}, {forward}, {open})",
+                        js_string(body),
+                        arg(signature.as_ref().map(|s| s.html.as_str())),
+                    ),
+                    cx,
+                );
+            }
+            Body::Text(text) => {
+                let plain = html2text::config::plain_no_decorate()
+                    .string_from_read(body.as_bytes(), 10_000)
+                    .unwrap_or_default();
+                text.update(cx, |text, cx| text.set_value(plain.trim().to_string(), window, cx));
+            }
+        }
+        self.signature = signature;
+        self.quote = quote.map(|(quote, _)| quote);
         cx.notify();
     }
 

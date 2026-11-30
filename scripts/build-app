@@ -6,8 +6,9 @@
 # The default <dir> is dist/ in the repository. Variables:
 #
 #   FAX_GOOGLE_CLIENT_ID, FAX_GOOGLE_CLIENT_SECRET
-#       The Google OAuth client that the build carries. Without them, the
-#       app shows the setup screen at the first start.
+#       The Google OAuth client that the build carries. Only for a private
+#       build on your Mac. A build of GitHub never has them. Without them,
+#       the app shows the setup screen at the first start.
 #   FAX_BUNDLE_ID       The bundle identifier. Default: io.vendure.fax.
 #   FAX_VERSION         The version in Info.plist. Default: the version in Cargo.toml.
 #   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain.
@@ -49,11 +50,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/target/release/fax-mail" "$app/Contents/MacOS/Fax"
 cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
-icon_key=""
-if [ -f "$root/assets/Fax.icns" ]; then
-    cp "$root/assets/Fax.icns" "$app/Contents/Resources/Fax.icns"
-    icon_key="<key>CFBundleIconFile</key><string>Fax</string>"
-fi
+cp "$root/assets/icon/Fax.icns" "$app/Contents/Resources/Fax.icns"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,7 +65,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
-    $icon_key
+    <key>CFBundleIconFile</key><string>Fax</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>

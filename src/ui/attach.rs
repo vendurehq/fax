@@ -269,10 +269,17 @@ impl Fax {
     /// one `messages.attachments.get` each (20 units), which the user waits
     /// for. Each chip shows its result.
     pub(super) fn load_forwarded(&mut self, files: &[Attached], cx: &mut Context<Self>) {
-        let (Some(compose), Some(gmail)) = (&self.compose, self.gmail.clone()) else {
+        let Some(answer) = self.compose.as_ref().and_then(|compose| compose.answer.as_ref()) else {
             return;
         };
-        let Some(answer) = &compose.answer else {
+        let attachments = answer.message.attachments.clone();
+        self.load_files(files, &attachments, cx);
+    }
+
+    /// Load the bytes of the files of the composer that wait for them. `attachments`
+    /// are the parts of the message that has them.
+    pub(super) fn load_files(&mut self, files: &[Attached], attachments: &[Attachment], cx: &mut Context<Self>) {
+        let (Some(compose), Some(gmail)) = (&self.compose, self.gmail.clone()) else {
             return;
         };
         let view = compose.view.clone();
@@ -280,9 +287,7 @@ impl Fax {
             let Source::Loading { message, part } = &file.source else {
                 continue;
             };
-            let Some(attachment) = answer
-                .message
-                .attachments
+            let Some(attachment) = attachments
                 .iter()
                 .find(|a| &a.part_id == part)
                 .cloned()
@@ -323,6 +328,7 @@ impl Fax {
         }
         if self.fixture.is_some() {
             self.reply_files.add(demo::attachable(), cx);
+            self.reply_changed(cx);
             return cx.notify();
         }
         choose(window, cx, |this: &mut Self, paths, _, cx| this.reply_paths(paths, cx));
@@ -334,7 +340,10 @@ impl Fax {
             return;
         }
         let (files, error) = from_paths(&paths, self.fixture.is_some());
-        self.reply_files.add(files, cx);
+        if !files.is_empty() {
+            self.reply_files.add(files, cx);
+            self.reply_changed(cx);
+        }
         if let Some(error) = error {
             self.set_status(error, cx);
         }
@@ -343,6 +352,7 @@ impl Fax {
 
     pub(super) fn remove_reply_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.reply_files.remove(index);
+        self.reply_changed(cx);
         if !self.reply_files.focus(index, window, cx) {
             self.reply.update(cx, |reply, cx| reply.focus(window, cx));
         }
