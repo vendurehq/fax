@@ -433,6 +433,23 @@ pub const SCENES: &[Scene] = &[
             Press("escape"),
         ],
     },
+    // Selection and bulk actions.
+    Scene {
+        name: "select",
+        steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("shift-j")],
+    },
+    Scene {
+        name: "select-labels",
+        steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("l")],
+    },
+    Scene {
+        name: "select-archive",
+        steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("e")],
+    },
+    Scene {
+        name: "select-all-mail",
+        steps: &[AllMail, Press("cmd-a")],
+    },
 ];
 
 /// Put the caret after the name in the signature.
