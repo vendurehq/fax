@@ -304,7 +304,9 @@ impl Fax {
         }
         self.config = config::load();
         let new = self.current_client().map(|(id, _)| id);
-        if self.gmail.is_some() && old.map(|(id, _)| id) != new {
+        // A new client signs out, also before Gmail loads: the scheduled and held
+        // messages of the old account must not go out through the new client.
+        if old.map(|(id, _)| id) != new {
             self.sign_out(cx);
         }
         self.close_setup_file(window, cx);
