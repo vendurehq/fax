@@ -27,7 +27,7 @@ jobs:
             run: cargo test --locked --offline
           - name: clippy
             run: cargo clippy --locked --offline --all-targets -- -D warnings
-          - name: release
+          - name: release-build
             run: cargo build --locked --offline --release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
