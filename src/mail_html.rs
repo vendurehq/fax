@@ -48,6 +48,13 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .email { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .date { flex: none; color: var(--tertiary); font-size: 12px; }
+/* Reply, reply all and forward for one message. */
+.answer { flex: none; display: flex; gap: 2px; margin-right: -4px; }
+.answer a { display: flex; align-items: center; justify-content: center; width: 24px;
+  height: 24px; border-radius: 6px; color: var(--tertiary); }
+.answer a:hover { background: var(--hover); color: var(--secondary); }
+.answer svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
 .text { font-size: 15px; line-height: 24px; color: var(--secondary); white-space: pre-wrap;
   overflow-wrap: anywhere; }
 /* HTML mail assumes a white page. The containment keeps the mail, also its
@@ -196,6 +203,41 @@ pub fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The links of a message header: `fax:<token>/<kind>/<message id>`. As
+/// with the attachment rows, only the links of this page have the token, so
+/// a link or a refresh in the mail cannot open a composer. The app takes the
+/// link with `ui::respond::parse_link`. The paths are the Lucide icons.
+fn answer_links(id: &str, token: &str) -> String {
+    const LINKS: [(&str, &str, &str); 3] = [
+        (
+            "reply",
+            "Reply",
+            r#"<path d="M20 18v-2a4 4 0 0 0-4-4H4"/><path d="m9 17-5-5 5-5"/>"#,
+        ),
+        (
+            "reply-all",
+            "Reply all",
+            r#"<path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/><path d="m7 17-5-5 5-5"/>"#,
+        ),
+        (
+            "forward",
+            "Forward",
+            r#"<path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#,
+        ),
+    ];
+    let links: String = LINKS
+        .iter()
+        .map(|(kind, title, paths)| {
+            format!(
+                "<a href=\"fax:{}/{kind}/{}\" title=\"{title}\"><svg viewBox=\"0 0 24 24\">{paths}</svg></a>",
+                escape(token),
+                escape(id)
+            )
+        })
+        .collect();
+    format!("<nav class=\"answer\">{links}</nav>")
+}
+
 fn message(message: &Message, date: &str, page: &Page) -> String {
     let name = if message.from_name.is_empty() {
         &message.from_email
@@ -215,11 +257,12 @@ fn message(message: &Message, date: &str, page: &Page) -> String {
     };
     format!(
         "<article><header><div class=\"avatar\">{}</div><div class=\"name\">{}</div>\
-         <div class=\"email\">{}</div><div class=\"date\">{}</div></header>{body}{}</article>",
+         <div class=\"email\">{}</div><div class=\"date\">{}</div>{}</header>{body}{}</article>",
         escape(&initial),
         escape(name),
         escape(&message.from_email),
         escape(date),
+        answer_links(&message.id, page.token),
         files(message, page.token),
     )
 }
@@ -267,6 +310,7 @@ mod tests {
                 rfc_id: String::new(),
                 references: String::new(),
                 reply_to: String::new(),
+                cc: String::new(),
                 attachments: Vec::new(),
                 has_attachment: false,
             }],
@@ -284,6 +328,8 @@ mod tests {
         assert!(page.contains("<div class=\"name\">Ann &lt;b&gt;Lee&lt;/b&gt;</div>"));
         assert!(page.contains("<div class=\"date\">day 7</div>"));
         assert!(page.contains("<div class=\"avatar\">A</div>"));
+        assert!(page.contains(&format!("<a href=\"fax:{TOKEN}/reply-all/m\" title=\"Reply all\">")));
+        assert!(page.contains(&format!("<a href=\"fax:{TOKEN}/forward/m\" title=\"Forward\">")));
     }
 
     #[test]

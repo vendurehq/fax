@@ -608,6 +608,7 @@ mod tests {
             from_name: String::new(),
             from_email: String::new(),
             to: String::new(),
+            cc: String::new(),
             subject: String::new(),
             date: 0,
             snippet: String::new(),
