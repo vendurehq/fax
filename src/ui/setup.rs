@@ -56,13 +56,18 @@ impl Fax {
     /// configuration has no client.
     pub fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = cx.new(|cx| InputState::new(window, cx).placeholder("Client ID"));
-        let secret = cx.new(|cx| InputState::new(window, cx).placeholder("Client secret").masked(true));
+        let secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Client secret")
+                .masked(true)
+        });
         for input in [&id, &secret] {
-            let events = cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.save_client(window, cx);
-                }
-            });
+            let events =
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.save_client(window, cx);
+                    }
+                });
             self.setup._events.push(events);
         }
         id.update(cx, |input, cx| input.focus(window, cx));
@@ -115,7 +120,13 @@ impl Fax {
                         .text_color(p.text_secondary)
                         .child((index + 1).to_string()),
                 )
-                .child(div().flex_1().min_w_0().text_color(p.text_secondary).child(*step))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(p.text_secondary)
+                        .child(*step),
+                )
         });
         let field = |label: &'static str, input: &Entity<InputState>| {
             div()
@@ -178,16 +189,19 @@ impl Fax {
                                         }
                                     }),
                             )
-                            .child(
-                                primary_button("setup-save", "Save", p)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_client(window, cx)
-                                    })),
-                            ),
+                            .child(primary_button("setup-save", "Save", p).on_click(
+                                cx.listener(|this, _, window, cx| this.save_client(window, cx)),
+                            )),
                     )
-                    .child(div().text_size(theme::TEXT_MINI).text_color(p.text_tertiary).child(
-                        format!("Fax saves them in {}. Only your user can read the file.", shown(&config::path())),
-                    ))
+                    .child(
+                        div()
+                            .text_size(theme::TEXT_MINI)
+                            .text_color(p.text_tertiary)
+                            .child(format!(
+                                "Fax saves them in {}. Only your user can read the file.",
+                                shown(&config::path())
+                            )),
+                    )
             })
     }
 
@@ -200,7 +214,11 @@ impl Fax {
     }
 
     pub(super) fn open_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("TypeSafe API key").masked(true));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("TypeSafe API key")
+                .masked(true)
+        });
         let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.save_jev(window, cx);
@@ -319,7 +337,9 @@ impl Fax {
                             .font_weight(theme::WEIGHT_MEDIUM)
                             .cursor_pointer()
                             .hover(|style| style.bg(p.hover))
-                            .on_click(cx.listener(|this, _, window, cx| this.remove_jev(window, cx)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.remove_jev(window, cx)),
+                            )
                             .child("Remove key")
                             .test_support(),
                     ),
@@ -381,7 +401,13 @@ mod tests {
     #[test]
     fn the_steps_name_the_client_type_and_both_audiences() {
         let text = STEPS.join(" ");
-        for part in ["Gmail API", "Internal", "External", "test user", "Desktop app"] {
+        for part in [
+            "Gmail API",
+            "Internal",
+            "External",
+            "test user",
+            "Desktop app",
+        ] {
             assert!(text.contains(part), "{part}");
         }
     }

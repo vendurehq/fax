@@ -58,7 +58,9 @@ pub fn load() -> Result<Config, String> {
     } else {
         read(&path())
     };
-    resolve(&env, file, BUILT_IN, || keychain().ok()?.get_password().ok())
+    resolve(&env, file, BUILT_IN, || {
+        keychain().ok()?.get_password().ok()
+    })
 }
 
 fn read(path: &Path) -> File {
@@ -96,22 +98,21 @@ fn resolve(
             "This build has a client ID, but no client secret",
         ),
     ];
-    let (google_client_id, google_client_secret) = match sources
-        .into_iter()
-        .find(|(id, _, _)| id.is_some())
-    {
-        Some((Some(id), Some(secret), _)) => (id, secret),
-        Some((_, _, problem)) => return Err(problem.into()),
-        None => return Err("No Google OAuth client".into()),
-    };
-    let (typesafe_api_key, jev_key_from) = match (set(env("TYPESAFE_API_KEY")), set(file.typesafe_api_key)) {
-        (Some(key), _) => (Some(key), Some(KeySource::Env)),
-        (None, Some(key)) => (Some(key), Some(KeySource::File)),
-        (None, None) => match set(keychain()) {
-            Some(key) => (Some(key), Some(KeySource::Keychain)),
-            None => (None, None),
-        },
-    };
+    let (google_client_id, google_client_secret) =
+        match sources.into_iter().find(|(id, _, _)| id.is_some()) {
+            Some((Some(id), Some(secret), _)) => (id, secret),
+            Some((_, _, problem)) => return Err(problem.into()),
+            None => return Err("No Google OAuth client".into()),
+        };
+    let (typesafe_api_key, jev_key_from) =
+        match (set(env("TYPESAFE_API_KEY")), set(file.typesafe_api_key)) {
+            (Some(key), _) => (Some(key), Some(KeySource::Env)),
+            (None, Some(key)) => (Some(key), Some(KeySource::File)),
+            (None, None) => match set(keychain()) {
+                Some(key) => (Some(key), Some(KeySource::Keychain)),
+                None => (None, None),
+            },
+        };
     Ok(Config {
         google_client_id,
         google_client_secret,
@@ -203,7 +204,10 @@ mod tests {
 
     fn client(config: &Result<Config, String>) -> (String, String) {
         let config = config.as_ref().unwrap();
-        (config.google_client_id.clone(), config.google_client_secret.clone())
+        (
+            config.google_client_id.clone(),
+            config.google_client_secret.clone(),
+        )
     }
 
     fn pair(id: &str, secret: &str) -> (String, String) {
@@ -238,7 +242,12 @@ mod tests {
     fn the_id_and_the_secret_come_from_one_source() {
         let variables = env(&[("FAX_GOOGLE_CLIENT_ID", "env-id")]);
         let config = resolve(&variables, File::default(), BUILT, || None);
-        assert!(config.err().unwrap().contains("FAX_GOOGLE_CLIENT_SECRET is not"));
+        assert!(
+            config
+                .err()
+                .unwrap()
+                .contains("FAX_GOOGLE_CLIENT_SECRET is not")
+        );
 
         let in_file = file(Some("file-id"), None, None);
         let config = resolve(&env(&[]), in_file, BUILT, || None);
@@ -256,7 +265,12 @@ mod tests {
             ("FAX_GOOGLE_CLIENT_SECRET", ""),
             ("TYPESAFE_API_KEY", " "),
         ]);
-        let config = resolve(&variables, file(Some(""), Some(""), Some("")), BUILT, || None);
+        let config = resolve(
+            &variables,
+            file(Some(""), Some(""), Some("")),
+            BUILT,
+            || None,
+        );
         assert_eq!(client(&config), pair("built-id", "built-secret"));
         assert_eq!(config.unwrap().typesafe_api_key, None);
     }
@@ -306,13 +320,19 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
 
-        std::fs::write(&path, r#"{ "google_client_id": "old", "typesafe_api_key": "file-key" }"#)
-            .unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "google_client_id": "old", "typesafe_api_key": "file-key" }"#,
+        )
+        .unwrap();
         write_client(&path, "new-id", "new-secret").unwrap();
         let config = resolve(&env(&[]), read(&path), NONE, || None).unwrap();
         assert_eq!(client(&Ok(config.clone())), pair("new-id", "new-secret"));
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
