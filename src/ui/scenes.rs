@@ -501,6 +501,51 @@ pub const SCENES: &[Scene] = &[
         name: "select-all-mail",
         steps: &[AllMail, Press("cmd-a")],
     },
+    // Labels and filters.
+    Scene {
+        name: "label-create",
+        steps: &[Open("contract"), Press("l"), Type("Pending review")],
+    },
+    Scene {
+        name: "label-created",
+        steps: &[Open("contract"), Press("l"), Type("Pending review"), Press("enter")],
+    },
+    Scene {
+        name: "label-new",
+        steps: &[Press("shift-l"), Type("Clients/Acme")],
+    },
+    Scene {
+        name: "label-taken",
+        steps: &[Press("shift-l"), Type("clients"), Press("enter")],
+    },
+    Scene {
+        name: "label-nested",
+        steps: &[
+            Press("shift-l"),
+            Type("Clients/Acme"),
+            Press("enter"),
+            Press("shift-l"),
+            Type("Clients/Acme/2026"),
+            Press("enter"),
+            View("L-clients"),
+        ],
+    },
+    Scene {
+        name: "label-rename",
+        steps: &[View("L-clients"), Press("shift-r")],
+    },
+    Scene {
+        name: "label-delete",
+        steps: &[View("L-clients"), Press("shift-d")],
+    },
+    Scene {
+        name: "label-deleted",
+        steps: &[View("L-clients"), Press("shift-d"), Press("enter")],
+    },
+    Scene {
+        name: "filters",
+        steps: &[Press("shift-f")],
+    },
 ];
 
 /// Put the caret after the name in the signature.

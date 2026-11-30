@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use chrono::{Duration, Local, TimeZone};
 
 use crate::contacts::Contacts;
+use crate::filters::{Action, Criteria, Filter};
 use crate::gmail::{Attachment, AttachmentBody, Label, Message, Thread};
 use crate::jev::{Category, Triage};
 
@@ -589,4 +590,62 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
         labels,
         contacts,
     }
+}
+
+/// The Gmail filters of the fixture account.
+pub fn filters() -> Vec<Filter> {
+    let filter = |id: &str, criteria: Criteria, add: &[&str], remove: &[&str]| Filter {
+        id: id.into(),
+        criteria,
+        action: Action {
+            add_label_ids: add.iter().map(|l| l.to_string()).collect(),
+            remove_label_ids: remove.iter().map(|l| l.to_string()).collect(),
+            forward: None,
+        },
+    };
+    vec![
+        filter(
+            "demo-1",
+            Criteria {
+                from: Some("billing@example.com".into()),
+                ..Criteria::default()
+            },
+            &["L-receipts"],
+            &["INBOX", "UNREAD"],
+        ),
+        filter(
+            "demo-2",
+            Criteria {
+                subject: Some("Weekly digest".into()),
+                ..Criteria::default()
+            },
+            &["L-reading"],
+            &["INBOX"],
+        ),
+        filter(
+            "demo-3",
+            Criteria {
+                from: Some("maya.okafor@example.com".into()),
+                has_attachment: true,
+                ..Criteria::default()
+            },
+            &["L-clients", "STARRED"],
+            &[],
+        ),
+        Filter {
+            action: Action {
+                forward: Some("travel.desk@example.com".into()),
+                ..Action::default()
+            },
+            ..filter(
+                "demo-4",
+                Criteria {
+                    query: Some("flight OR boarding".into()),
+                    ..Criteria::default()
+                },
+                &["L-travel"],
+                &[],
+            )
+        },
+    ]
 }
