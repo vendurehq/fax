@@ -317,7 +317,8 @@ impl Fax {
 
     /// `⌘⇧A` or the paperclip of the reply box.
     pub(super) fn attach_to_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_thread().is_none() {
+        // The selection panel hides the reply box.
+        if self.selected_thread().is_none() || !self.selection.is_empty() {
             return;
         }
         if self.fixture.is_some() {
