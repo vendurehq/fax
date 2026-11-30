@@ -18,6 +18,7 @@ mod mime;
 mod net;
 mod oauth;
 mod reply;
+mod schedule;
 mod signature;
 mod smart;
 mod smart_log;
