@@ -33,9 +33,10 @@ const REFRESH_PAGES: usize = 20;
 /// with `format=metadata` costs 20, so this is 3,000 units per minute.
 const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
 /// The headers that the list and the thread header show.
-const LIST_HEADERS: [&str; 6] = [
+const LIST_HEADERS: [&str; 7] = [
     "From",
     "To",
+    "Cc",
     "Subject",
     "Message-ID",
     "References",
@@ -74,6 +75,8 @@ pub struct Message {
     pub from_name: String,
     pub from_email: String,
     pub to: String,
+    /// The raw `Cc` header, as `to`.
+    pub cc: String,
     pub subject: String,
     /// Milliseconds since the Unix epoch.
     pub date: i64,
@@ -470,6 +473,7 @@ fn parse_message(message: RawMessage) -> Message {
         from_name,
         from_email,
         to: header("To"),
+        cc: header("Cc"),
         subject: header("Subject"),
         date: message.internal_date.parse().unwrap_or_default(),
         snippet: unescape(&message.snippet),
@@ -653,7 +657,8 @@ pub struct Draft<'a> {
     /// Plain text. It is the fallback part when `html` is set.
     pub body: &'a str,
     pub html: Option<&'a str>,
-    /// The message that this draft answers.
+    /// The message that this draft answers or forwards. It gives
+    /// `In-Reply-To` and `References`.
     pub reply_to: Option<&'a Message>,
 }
 
@@ -671,6 +676,18 @@ fn push_base64_part(out: &mut String, content_type: &str, text: &str) {
 }
 
 impl Draft<'_> {
+    /// The headers, then the text part and the HTML part, without an
+    /// encoding. Demo mode keeps it for the checks of the scenes.
+    pub fn readable(&self) -> String {
+        let raw = self.rfc822();
+        let headers = raw.split("MIME-Version:").next().unwrap_or_default();
+        format!(
+            "{headers}\r\n{}\r\n\r\n{}",
+            self.body,
+            self.html.unwrap_or_default()
+        )
+    }
+
     /// RFC 5322 text for `messages.send`.
     fn rfc822(&self) -> String {
         let one_line = |text: &str| text.replace(['\r', '\n'], " ");
@@ -1526,6 +1543,7 @@ mod tests {
                     "headers": [
                         {"name": "From", "value": "\"Lee, Ann\" <ann@example.com>"},
                         {"name": "To", "value": "me@example.com"},
+                        {"name": "Cc", "value": "Bob <bob@example.com>"},
                         {"name": "Subject", "value": "Contract"},
                         {"name": "Message-ID", "value": "<abc@example.com>"},
                         {"name": "References", "value": "<old@example.com>"},
@@ -1535,6 +1553,13 @@ mod tests {
                 "sizeEstimate": 4096
             }]
         })
+    }
+
+    #[test]
+    fn asks_for_the_headers_of_a_reply() {
+        for name in ["To", "Cc", "Reply-To", "Message-ID", "References"] {
+            assert!(LIST_HEADERS.contains(&name), "{name}");
+        }
     }
 
     #[test]
@@ -1550,6 +1575,7 @@ mod tests {
         assert_eq!(message.rfc_id, "<abc@example.com>");
         assert_eq!(message.references, "<old@example.com>");
         assert_eq!(message.reply_to, "team@example.com");
+        assert_eq!(message.cc, "Bob <bob@example.com>");
         assert_eq!(message.snippet, "Can you sign & return it?");
         assert_eq!(message.date, 1_700_000_000_000);
         assert!(message.unread);

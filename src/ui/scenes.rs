@@ -62,6 +62,15 @@ pub enum Step {
     /// A real key event, as AppKit sends it to the window: a key such as
     /// `cmd-b`, or `text:` and the characters. Captures only.
     Native(&'static str),
+    /// Follow a link of the mail view, as a click on it does: a control of a
+    /// message header, such as `reply-all/contract-0`. The step adds the
+    /// scheme and the token of the page.
+    Link(&'static str),
+    /// The next message that the app sends must contain each of these
+    /// texts: its headers, the thread id and the two parts, as
+    /// `Draft::readable` gives them. A text that starts with `!` must not
+    /// be in it. A capture with another message fails.
+    Mail(&'static [&'static str]),
     /// Show the attachment with this name in the open thread as a save that
     /// still loads. No request goes out.
     Busy(&'static str),
@@ -361,6 +370,41 @@ pub const SCENES: &[Scene] = &[
         name: "loading-more",
         steps: &[Older(40), More],
     },
+    // Reply all, reply to one message, forward and the quote.
+    Scene {
+        name: "reply-quote-open",
+        steps: &[
+            Open("contract"),
+            Press("r"),
+            Type("Yes, 12 January works for us."),
+            Press("cmd-shift-o"),
+            Scroll(1.),
+        ],
+    },
+    Scene {
+        name: "reply-all",
+        steps: &[
+            Open("contract"),
+            Press("a"),
+            Type("Thanks, Maya. 12 January works for the team."),
+        ],
+    },
+    Scene {
+        name: "reply-older",
+        steps: &[
+            Open("contract"),
+            Link("reply-all/contract-0"),
+            Press("cmd-shift-o"),
+        ],
+    },
+    Scene {
+        name: "forward",
+        steps: &[Open("contract"), Press("f")],
+    },
+    Scene {
+        name: "forward-attachments",
+        steps: &[Open("invoice"), Press("f")],
+    },
     // Attachments: the rows below the mail, the file list (`v`), an inline
     // `cid:` image, a save that loads, and the notice after a save.
     Scene {
@@ -430,6 +474,18 @@ const PASTE: &str = "fax.paste('<meta charset=utf-8><div style=\"font-family:Com
 const NO_STYLES: &str = "[...document.getElementById('doc').children] \
     .filter((n) => !n.hasAttribute('data-fax-signature')) \
     .every((n) => !n.hasAttribute('style') && !n.querySelector('[style], font, span, script'))";
+
+/// A quote with each kind of hostile content and a remote image. Each
+/// script would set `window.faxHostile`.
+const HOSTILE_QUOTE: &str = "fax.reset(null); fax.setQuote('On a day, Kim Doe <kim@example.com> wrote:', \
+    '<p>Quoted text</p><img src=\"https://example.com/pixel.png\" alt=\"pixel\">\
+    <script>window.faxHostile = 8</script><img src=\"x\" onerror=\"window.faxHostile = 9\">\
+    <a href=\"javascript:window.faxHostile = 10\">a link</a><style>#doc { display: none }</style>\
+    <iframe srcdoc=\"<script>parent.faxHostile = 11</script>\"></iframe>', false)";
+
+/// The editor loaded no remote resource.
+const NO_REMOTE: &str = "performance.getEntriesByType('resource').every((e) => !/^https?:/.test(e.name)) \
+    && !document.querySelector('#doc img[src^=\"http\"]')";
 
 /// Scenes that check the editor script: its input rules, its keys, its
 /// serializer and its clean step. Each `Expect` and `Sends` step fails the
@@ -734,6 +790,107 @@ pub const CHECKS: &[Scene] = &[
             Expect("fax.output().empty && fax.output().signature === 'original'"),
         ],
     },
+    // Reply all to the newest message: the recipients, the headers of the
+    // thread and the quote below the signature.
+    Scene {
+        name: "check-reply-all",
+        steps: &[
+            Open("contract"),
+            Press("a"),
+            Type("Thanks, I will check."),
+            Expect("document.getElementById('doc').lastChild.hasAttribute('data-fax-quote')"),
+            Sends("Thanks, I will check.", Sig::Default),
+            Mail(&[
+                "threadId: contract\r\n",
+                "To: Maya Okafor <maya.okafor@example.com>, Lena Fischer <lena.fischer@example.com>\r\n",
+                "Cc: Theo Brandt <theo.brandt@example.com>\r\n",
+                "Subject: Re: Contract review before Friday\r\n",
+                "In-Reply-To: <contract-2@example.com>\r\n\
+                 References: <contract-0@example.com> <contract-1@example.com> <contract-2@example.com>\r\n",
+                "!alex.morgan@example.com>,",
+                " Maya Okafor <maya.okafor@example.com> wrote:\n\n\
+                 > Good catch. Legal changed it to 30 days. The new draft is in the folder.\n>\n",
+                "www.example.com\n\nOn ",
+                "<div dir=\"ltr\" class=\"gmail_attr\">On ",
+                "<blockquote class=\"gmail_quote\" style=\"margin:0px 0px 0px 0.8ex;\
+                 border-left:1px solid rgb(204,204,204);padding-left:1ex\">\
+                 <p style=\"margin:0 0 12px\">Good catch.",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // The control of the first message: a reply to it, not to the newest.
+    Scene {
+        name: "check-reply-older",
+        steps: &[
+            Open("contract"),
+            Link("reply/contract-0"),
+            Type("Section 4 is fine."),
+            Sends("Section 4 is fine.", Sig::Default),
+            Mail(&[
+                "threadId: contract\r\n",
+                "To: Maya Okafor <maya.okafor@example.com>\r\n",
+                "!Cc:",
+                "Subject: Re: Contract review before Friday\r\n",
+                "In-Reply-To: <contract-0@example.com>\r\nReferences: <contract-0@example.com>\r\n",
+                " Maya Okafor <maya.okafor@example.com> wrote:\n\n> Hi Alex,\n>\n> The draft contract",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A forward: the header block, the original, no attachments.
+    Scene {
+        name: "check-forward",
+        steps: &[
+            Open("invoice"),
+            Press("f"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Press("tab"),
+            Type("See below."),
+            Expect("document.querySelector('[data-fax-quote][data-open]') !== null"),
+            Sends("See below.", Sig::Default),
+            Mail(&[
+                "threadId: invoice\r\n",
+                "To: maya.okafor@example.com\r\n",
+                "Subject: Fwd: Invoice 2318: two items are wrong\r\n",
+                "In-Reply-To: <invoice-0@example.com>\r\nReferences: <invoice-0@example.com>\r\n",
+                "www.example.com\n\n---------- Forwarded message ---------\n\
+                 From: Lena Fischer <lena.fischer@example.com>\nDate: ",
+                "\nSubject: Invoice 2318: two items are wrong\nTo: <alex.morgan@example.com>\n\n\nHello Alex,",
+                "<div dir=\"ltr\" class=\"gmail_attr\">---------- Forwarded message ---------<br>\
+                 From: <strong class=\"gmail_sendername\" dir=\"auto\">Lena Fischer</strong>",
+                "!<blockquote",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A hostile quote runs no script and loads no remote image. It is
+    // closed, opens with its key, stays below the signature after cmd-shift-s,
+    // and its control removes it.
+    Scene {
+        name: "check-quote",
+        steps: &[
+            Open("contract"),
+            Script(HOSTILE_QUOTE),
+            Expect(CLEAN),
+            Expect(NO_REMOTE),
+            Expect("document.querySelector('[data-fax-quote-content] img[data-fax-src]') !== null"),
+            Expect("document.querySelector('[data-fax-quote-content]').offsetParent === null"),
+            Press("r"),
+            Press("cmd-shift-o"),
+            Expect("document.querySelector('[data-fax-quote-content]').offsetParent !== null"),
+            Expect("fax.output().quote.html.includes('<img src=\"https://example.com/pixel.png\" alt=\"pixel\"') \
+                    || fax.output().quote.html"),
+            Expect("fax.output().quote.text === 'Quoted text\\n\\npixela link' || fax.output().quote.text"),
+            Expect(NO_REMOTE),
+            Press("cmd-shift-s"),
+            Expect("!document.querySelector('[data-fax-signature]') && !!document.querySelector('[data-fax-quote]')"),
+            Script("document.querySelector('[data-fax-quote-remove]').dispatchEvent(\
+                    new MouseEvent('mousedown', { bubbles: true, cancelable: true }))"),
+            Expect("!document.querySelector('[data-fax-quote]') && fax.output().quote === null"),
+        ],
+    },
     // Real key events: text, cmd-b, an input rule, Enter, cmd-k with a
     // selection, and cmd-enter.
     Scene {
@@ -886,7 +1043,8 @@ impl Fax {
             }
             progress.fetch_add(1, Ordering::Relaxed);
             let captured = this.update_in(cx, |_, window, _| capture(window, &path))?;
-            let failures = checks.finish();
+            let outbox = this.read_with(cx, |fax, _| fax.outbox.clone())?;
+            let failures = checks.finish(&outbox);
             for failure in &failures {
                 eprintln!("{}: check failed: {failure}", scene.name);
             }
@@ -1049,6 +1207,14 @@ fn play(
         Signature(html) => this.update(cx, |fax, cx| fax.set_signature(html.map(Into::into), cx))?,
         Script(script) => editor.update(cx, |editor, cx| editor.script(script, cx)),
         Sends(body, sig) => checks.expect(&editor, body, *sig, cx),
+        Link(path) => this.update(cx, |fax, cx| {
+            let url = format!("fax:{}/{path}", fax.files.token);
+            fax.mail_link(&url, window, cx)
+        })?,
+        Mail(texts) => {
+            let next = this.read_with(cx, |fax, _| fax.outbox.len())?;
+            checks.mails.borrow_mut().push((next, texts));
+        }
         Busy(name) => this.update(cx, |fax, cx| fax.show_busy(name, cx))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
@@ -1193,6 +1359,9 @@ async fn expect(
 struct Checks {
     failures: RefCell<Vec<String>>,
     sends: RefCell<Vec<Send>>,
+    /// The index in the outbox of each message that a `Mail` step waits
+    /// for, and its texts.
+    mails: RefCell<Vec<(usize, &'static [&'static str])>>,
 }
 
 struct Send {
@@ -1225,8 +1394,24 @@ impl Checks {
         });
     }
 
-    /// Compare each send with the parts of `markdown.rs` and `signature.rs`.
-    fn finish(&self) -> Vec<String> {
+    /// Compare each send with the parts of `markdown.rs` and `signature.rs`,
+    /// and each message of the outbox with its `Mail` step.
+    fn finish(&self, outbox: &[String]) -> Vec<String> {
+        for (index, texts) in self.mails.take() {
+            let Some(mail) = outbox.get(index) else {
+                self.fail(format!("no message {} was sent", index + 1));
+                continue;
+            };
+            for text in texts {
+                let found = match text.strip_prefix('!') {
+                    Some(absent) => !mail.contains(absent),
+                    None => mail.contains(text),
+                };
+                if !found {
+                    self.fail(format!("message {}: {text:?} fails in {mail:?}", index + 1));
+                }
+            }
+        }
         for send in self.sends.take() {
             let Some(got) = send.got.take() else {
                 self.fail(format!("no send for {:?}", send.body));
@@ -1236,6 +1421,7 @@ impl Checks {
                 text: markdown::to_text(send.body),
                 html: markdown::to_html(send.body),
                 empty: send.body.trim().is_empty(),
+                quote: None,
             };
             let (mut text, mut html) = (got.text.as_str(), got.html.as_str());
             match send.sig {
