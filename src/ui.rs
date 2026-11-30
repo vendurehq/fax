@@ -33,6 +33,8 @@ use crate::theme::{self, Palette, palette};
 mod actions;
 mod bulk;
 mod files;
+mod filter_list;
+mod label_edit;
 mod labels;
 mod respond;
 pub mod scenes;
@@ -304,6 +306,9 @@ pub struct Fax {
     selection: select::Selection,
     notice: Option<actions::Notice>,
     picker: Option<labels::Picker>,
+    /// The dialog to create, rename or delete a label.
+    label_edit: Option<label_edit::Dialog>,
+    filter_list: Option<filter_list::FilterList>,
     search: search::Search,
     /// The attachments of the open thread.
     files: files::Files,
@@ -384,6 +389,8 @@ impl Fax {
             selection: select::Selection::default(),
             notice: None,
             picker: None,
+            label_edit: None,
+            filter_list: None,
             search: search::Search::default(),
             files: files::Files::default(),
             fixture: None,
@@ -556,6 +563,8 @@ impl Fax {
         self.selection.clear();
         self.notice = None;
         self.picker = None;
+        self.label_edit = None;
+        self.filter_list = None;
         self.search = search::Search::default();
         self.removed = Arc::default();
         self.set_status("", cx);
@@ -1299,7 +1308,7 @@ impl Fax {
             .into_iter()
             .filter(|label| label.user)
             .partition(|label| label.name.starts_with("Fax/"));
-        user.sort_by_key(|label| label.name.to_lowercase());
+        user.sort_by_key(|label| label_edit::sort_key(&label.name));
         self.labels = Arc::new(fax.into_iter().map(|l| (l.name, l.id)).collect());
         self.user_labels = user;
         // The label of the open view can vanish in Gmail.
@@ -1308,6 +1317,13 @@ impl Fax {
             && !SYSTEM_VIEWS.iter().any(|(system, ..)| system == id)
         {
             self.view = View::Inbox;
+        }
+        // The label of an open dialog can vanish in Gmail too.
+        if let Some(label_edit::Mode::Rename(id) | label_edit::Mode::Delete(id)) =
+            self.label_edit.as_ref().map(|dialog| &dialog.mode)
+            && !self.user_labels.iter().any(|label| &label.id == id)
+        {
+            self.label_edit = None;
         }
     }
 
@@ -2067,6 +2083,16 @@ impl Fax {
             ("a", false, Some(_)) => self.respond(Respond::ReplyAll, None, window, cx),
             ("f", false, Some(_)) => self.respond(Respond::Forward, None, window, cx),
             ("l", false, Some(_)) => self.open_labels(window, cx),
+            ("l", true, _) => self.open_label_dialog(label_edit::Mode::Create, window, cx),
+            ("r", true, _) if self.view_label().is_some() => {
+                let id = self.view_label().unwrap_or_default();
+                self.open_label_dialog(label_edit::Mode::Rename(id), window, cx);
+            }
+            ("d", true, _) if self.view_label().is_some() => {
+                let id = self.view_label().unwrap_or_default();
+                self.open_label_dialog(label_edit::Mode::Delete(id), window, cx);
+            }
+            ("f", true, _) => self.open_filters(window, cx),
             ("v", false, Some(_)) => self.open_files(window, cx),
             (key, shift, Some(id)) => {
                 let Some(kind) = self.key_action(key, shift) else {
@@ -2097,10 +2123,16 @@ impl Fax {
         })
     }
 
-    /// Escape closes the label picker or the file list, then leaves the search field,
+    /// Escape closes a label dialog, the filters, the label picker or the file list, then leaves the search field,
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label_edit.is_some() {
+            return self.close_label_dialog(window, cx);
+        }
+        if self.filter_list.is_some() {
+            return self.close_filters(window, cx);
+        }
         if self.picker.is_some() {
             return self.close_labels(window, cx);
         }
@@ -2732,17 +2764,7 @@ impl Fax {
                             cx,
                         )
                     }))
-                    .when(!self.user_labels.is_empty(), |nav| {
-                        nav.child(section_title("Labels", p))
-                    })
-                    .children(self.user_labels.iter().map(|label| {
-                        self.nav_item(
-                            View::Label(label.id.clone()),
-                            dot(label_color(label, p)).into_any_element(),
-                            p,
-                            cx,
-                        )
-                    })),
+                    .child(self.render_label_nav(p, cx)),
             )
             .child(
                 div()
@@ -2761,6 +2783,13 @@ impl Fax {
                             .text_color(p.text_tertiary)
                             .child(status),
                     )
+                    .child(with_tip(
+                        icon_button("filters-open", "funnel", p).on_click(
+                            cx.listener(|this, _, window, cx| this.open_filters(window, cx)),
+                        ),
+                        "Filters",
+                        "⇧F",
+                    ))
                     .child(
                         icon_button("sign-out", "log-out", p)
                             .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
@@ -3255,6 +3284,8 @@ impl Render for Fax {
                 && self.compose.is_none()
                 && self.picker.is_none()
                 && self.files.picker.is_none()
+                && self.label_edit.is_none()
+                && self.filter_list.is_none()
                 && self.selection.is_empty();
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
@@ -3297,6 +3328,8 @@ impl Render for Fax {
             .children(self.render_notice(p, cx))
             .children(self.render_labels(p, cx))
             .children(self.render_files(p, cx))
+            .children(self.render_label_dialog(p, cx))
+            .children(self.render_filters(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
@@ -3350,7 +3383,7 @@ mod tests {
         }
     }
 
-    fn label(id: &str, name: &str, user: bool) -> Label {
+    pub(super) fn label(id: &str, name: &str, user: bool) -> Label {
         Label {
             id: id.into(),
             name: name.into(),
@@ -3945,7 +3978,7 @@ mod tests {
 
     /// A window with the threads "a", "b" and "c" in the inbox, signed in to an
     /// account whose requests fail without network. `demo` makes the requests stay local.
-    fn inbox(
+    pub(super) fn inbox(
         cx: &mut TestAppContext,
         demo: bool,
     ) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Fax>) {
@@ -3975,16 +4008,16 @@ mod tests {
         (window, fax)
     }
 
-    fn ids(fax: &Fax) -> Vec<String> {
+    pub(super) fn ids(fax: &Fax) -> Vec<String> {
         fax.threads.iter().map(|t| t.id.clone()).collect()
     }
 
-    fn press(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
+    pub(super) fn press(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, key: &str) {
         cx.update_window(window, |_, window, cx| window.press(key, cx))
             .unwrap();
     }
 
-    fn open(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) {
+    pub(super) fn open(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) {
         cx.update_window(window, |_, window, cx| {
             window.click(SharedString::from(format!("thread-{id}")), cx)
         })
