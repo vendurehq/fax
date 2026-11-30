@@ -15,7 +15,10 @@ use super::{
     Change, Fax, View, dot, icon, icon_button, label_color, pill, primary_button, with_tip,
 };
 use crate::gmail::{self, Gmail, Thread};
-use crate::smart::{Answer, Example, ExampleText, MATCH, Mode, SmartFilter, SmartStore, Texts};
+use crate::smart::{
+    Act, Actions, Answer, Example, ExampleText, MATCH, Mode, SmartFilter, SmartStore, Texts,
+    changes, decide, effective, known_sender,
+};
 use crate::theme::{self, Palette};
 
 const ROW_HEIGHT: Pixels = px(32.);
@@ -29,12 +32,16 @@ pub(super) struct Smart {
     pub(super) loading: bool,
     pub(super) editor: Option<Editor>,
     picker: Option<Picker>,
+    /// The changes that the filters made in Gmail.
+    pub(super) log: crate::smart_log::Log,
+    /// The log shows, with this entry highlighted.
+    pub(super) log_view: Option<usize>,
 }
 
 impl Smart {
     /// A dialog covers the window, so the web view must hide.
     pub(super) fn covers(&self) -> bool {
-        self.editor.is_some() || self.picker.is_some()
+        self.editor.is_some() || self.picker.is_some() || self.log_view.is_some()
     }
 
     pub(super) fn picker_open(&self) -> bool {
@@ -64,6 +71,9 @@ pub(super) struct Editor {
     pub(super) description: Entity<TextareaState>,
     pub(super) mode: Mode,
     pub(super) label: Option<String>,
+    pub(super) star: bool,
+    pub(super) skip_inbox: bool,
+    pub(super) mark_read: bool,
     pub(super) examples: Vec<Example>,
     /// The first click on Delete asks, the second deletes.
     confirm_delete: bool,
@@ -112,7 +122,7 @@ impl Fax {
         self.smart.store.save();
         self.load_examples(cx);
         if self.fixture.is_some() && self.jev_key().is_some() {
-            self.demo_answers();
+            self.demo_answers(cx);
         } else {
             self.triage_unsorted(cx);
         }
@@ -201,18 +211,10 @@ impl Fax {
         }
     }
 
-    /// Do the actions of a filter that the user turned on for its matches that
-    /// have no action yet.
+    /// Do the actions of a filter that the user turned on, or whose actions changed,
+    /// for its matches that have no action yet.
     fn act_on_matches(&mut self, id: u32, cx: &mut Context<Self>) {
         let Some(filter) = self.smart.store.get(id).cloned() else {
-            return;
-        };
-        let Some(label) = filter
-            .actions
-            .label
-            .clone()
-            .filter(|_| filter.mode == Mode::On)
-        else {
             return;
         };
         let removed = self.removed.lock().unwrap().clone();
@@ -230,29 +232,40 @@ impl Fax {
             .filter(|(_, a)| a.probability >= MATCH && !a.acted)
             .collect();
         for (thread, answer) in due {
-            if !thread.has_label(&label) {
-                let add = vec![label.clone()];
-                // Demo mode keeps the change in the local data, as an action does.
-                if self.config.is_err() {
-                    self.changed(
-                        &thread.id,
-                        &Change {
-                            add,
-                            remove: Vec::new(),
-                        },
-                    );
-                } else {
-                    self.modify(&thread.id, add, Vec::new(), cx);
-                }
-            }
-            let answer = Answer {
-                acted: true,
-                ..answer
-            };
-            self.cache
-                .set_answer(&thread.id, &thread.last().id, id, answer);
+            self.do_acts(&thread, &filter, answer, cx);
         }
         self.cache.save();
+    }
+
+    /// Do the acts of `filter` for its answer on a thread, write them to the log
+    /// and mark the answer as acted on. The acts that hide the thread need the
+    /// sender of an example and a triage that needs no action.
+    fn do_acts(&mut self, thread: &Thread, filter: &SmartFilter, answer: Answer, cx: &mut Context<Self>) {
+        let calm = self.triage.get(&thread.id).is_some_and(|t| !t.needs_action());
+        let may_hide = calm && known_sender(filter, &self.smart.texts, &thread.last().from_email);
+        let acts = decide(filter, Some(answer.probability), may_hide);
+        if !acts.iter().any(|act| *act != Act::Show) {
+            return;
+        }
+        let done = effective(&acts, |label| {
+            thread.has_label(label) || (label == gmail::UNREAD && thread.messages.iter().any(|m| m.unread))
+        });
+        if !done.is_empty() {
+            let (add, remove) = changes(&done);
+            // Demo mode keeps the change in the local data, as an action does.
+            if self.config.is_err() {
+                self.changed(&thread.id, &Change { add, remove });
+            } else {
+                self.modify(&thread.id, add, remove, cx);
+            }
+            self.log_acts(&thread.id, &[(filter.id, done)]);
+        }
+        let answer = Answer {
+            acted: true,
+            ..answer
+        };
+        self.cache
+            .set_answer(&thread.id, &thread.last().id, filter.id, answer);
     }
 
     // ---- more like this, not this ----
@@ -453,6 +466,9 @@ impl Fax {
             description,
             mode: filter.as_ref().map_or(Mode::Preview, |f| f.mode),
             label: filter.as_ref().and_then(|f| f.actions.label.clone()),
+            star: filter.as_ref().is_some_and(|f| f.actions.star),
+            skip_inbox: filter.as_ref().is_some_and(|f| f.actions.skip_inbox),
+            mark_read: filter.as_ref().is_some_and(|f| f.actions.mark_read),
             examples: filter.map_or(examples, |f| f.examples),
             confirm_delete: false,
             _events: events,
@@ -495,14 +511,20 @@ impl Fax {
         let description = editor.description.read(cx).value().to_string();
         let (id, turned_on) = match editor.id.and_then(|id| self.smart.store.get_mut(id)) {
             Some(filter) => {
-                let was_on = filter.mode == Mode::On && filter.actions.label == editor.label;
+                let actions = Actions {
+                    label: editor.label.clone(),
+                    star: editor.star,
+                    skip_inbox: editor.skip_inbox,
+                    mark_read: editor.mark_read,
+                };
+                let was_on = filter.mode == Mode::On && filter.actions == actions;
                 filter.set_text(&name, &description);
                 if filter.examples != editor.examples {
                     filter.examples = editor.examples;
                     filter.revision += 1;
                 }
                 filter.mode = editor.mode;
-                filter.actions.label = editor.label;
+                filter.actions = actions;
                 (filter.id, !was_on && filter.mode == Mode::On)
             }
             None => {
@@ -510,7 +532,12 @@ impl Fax {
                 let mut filter = SmartFilter::new(id, &name, &description);
                 filter.examples = editor.examples;
                 filter.mode = editor.mode;
-                filter.actions.label = editor.label;
+                filter.actions = Actions {
+                    label: editor.label,
+                    star: editor.star,
+                    skip_inbox: editor.skip_inbox,
+                    mark_read: editor.mark_read,
+                };
                 self.smart.store.filters.push(filter);
                 (id, false)
             }
@@ -592,7 +619,7 @@ impl Fax {
     /// Demo mode has no Jev. A filter matches a fixture thread when a word of its
     /// description is in the sender, the subject or the body, or when the thread is a
     /// matching example.
-    pub(super) fn demo_answers(&mut self) {
+    pub(super) fn demo_answers(&mut self, cx: &mut Context<Self>) {
         let filters = self.smart.store.active().cloned().collect::<Vec<_>>();
         for thread in self.threads.clone() {
             for filter in &filters {
@@ -612,39 +639,15 @@ impl Fax {
             }
         }
         for filter in filters.iter().filter(|f| f.mode == Mode::On) {
-            let id = filter.id;
-            let due: Vec<(Thread, Answer)> = self
-                .threads
-                .iter()
-                .filter_map(|t| Some((t.clone(), self.smart_answer(id, t)?)))
-                .filter(|(_, a)| a.probability >= MATCH && !a.acted)
-                .collect();
-            for (thread, answer) in due {
-                if let Some(label) = &filter.actions.label {
-                    let add = vec![label.clone()];
-                    self.changed(
-                        &thread.id,
-                        &Change {
-                            add,
-                            remove: Vec::new(),
-                        },
-                    );
-                }
-                let answer = Answer {
-                    acted: true,
-                    ..answer
-                };
-                self.cache
-                    .set_answer(&thread.id, &thread.last().id, id, answer);
-            }
+            self.act_on_matches(filter.id, cx);
         }
     }
 
     /// Demo mode: put in the filters of the fixture.
-    pub(super) fn demo_smart_filters(&mut self) {
+    pub(super) fn demo_smart_filters(&mut self, cx: &mut Context<Self>) {
         self.smart.store.filters = crate::demo::smart_filters();
         self.load_examples_now();
-        self.demo_answers();
+        self.demo_answers(cx);
     }
 
     fn load_examples_now(&mut self) {
@@ -674,6 +677,15 @@ impl Fax {
                     .text_color(p.text_tertiary)
                     .child("Smart filters"),
             )
+            .when(!self.smart.store.filters.is_empty(), |title| {
+                title.child(with_tip(
+                    icon_button("smart-log-open", "list", p)
+                        .size_5()
+                        .on_click(cx.listener(|this, _, _, cx| this.open_log(cx))),
+                    "What smart filters did",
+                    "⇧H",
+                ))
+            })
             .when(self.smart.store.can_add(), |title| {
                 title.child(with_tip(
                     icon_button("smart-new", "plus", p)
@@ -738,6 +750,20 @@ impl Fax {
             .label
             .as_ref()
             .and_then(|label| self.label(label));
+        let actions = &filter.actions;
+        let extra: Vec<&str> = [
+            (actions.star, "stars"),
+            (actions.skip_inbox, "skips the inbox"),
+            (actions.mark_read, "marks as read"),
+        ]
+        .into_iter()
+        .filter_map(|(on, text)| on.then_some(text))
+        .collect();
+        let extra = match extra.split_last() {
+            None => String::new(),
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        };
         let what: AnyElement = match (filter.mode, label) {
             (Mode::Off, _) => {
                 "Off. Jev does not check new mail for this filter.".into_any_element()
@@ -753,7 +779,13 @@ impl Fax {
                 .child("On. Adds the label")
                 .child(pill(label.name.clone(), label_color(label, p), p))
                 .child("in Gmail.")
+                .when(!extra.is_empty(), |line| line.child(format!("Also {extra}.")))
                 .into_any_element(),
+            (Mode::On, None) if !extra.is_empty() => {
+                let mut chars = extra.chars();
+                let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+                format!("On. {first}{}.", chars.as_str()).into_any_element()
+            }
             (Mode::On, None) => "On. Shows the matches in Fax.".into_any_element(),
         };
         Some(
@@ -779,8 +811,13 @@ impl Fax {
                                 .text_size(theme::TEXT_MINI)
                                 .text_color(p.text_tertiary)
                                 .child(format!(
-                                    "Runs while Fax is open, on the {} newest inbox threads.",
-                                    gmail::PAGE_SIZE
+                                    "Runs while Fax is open, on the {} newest inbox threads.{}",
+                                    gmail::PAGE_SIZE,
+                                    if actions.skip_inbox && filter.mode == Mode::On {
+                                        " Mail that skips the inbox leaves this view. ⇧H shows it."
+                                    } else {
+                                        ""
+                                    }
                                 )),
                         ),
                 )
@@ -992,6 +1029,23 @@ impl Fax {
             .child(icon("plus", p.text_tertiary))
             .on_click(cx.listener(|this, _, window, cx| this.new_filter_label(window, cx)))
         });
+        type Flag = fn(&mut Editor) -> &mut bool;
+        let flags: [(&str, &str, bool, Flag); 3] = [
+            ("star", "Star", editor.star, |e| &mut e.star),
+            ("skip-inbox", "Skip the inbox", editor.skip_inbox, |e| &mut e.skip_inbox),
+            ("mark-read", "Mark as read", editor.mark_read, |e| &mut e.mark_read),
+        ];
+        let hides = flags.map(|(id, text, on, flag)| {
+            choice(format!("smart-{id}").into(), text.into(), on, None).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(editor) = &mut this.smart.editor {
+                        let value = flag(editor);
+                        *value = !*value;
+                        cx.notify();
+                    }
+                },
+            ))
+        });
         let examples = editor.examples.iter().map(|example| {
             let thread_id = example.thread_id.clone();
             let subject: SharedString = self
@@ -1131,6 +1185,16 @@ impl Fax {
                     .children(new_label)
                     .into_any_element(),
             ))
+            .child(field(
+                "When on, also do this. Fax hides mail only at 90% or more, when Jev says \
+                 that it needs no action and its sender is a sender of an example.",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(hides)
+                    .into_any_element(),
+            ))
             .child(
                 div()
                     .flex()
@@ -1154,7 +1218,7 @@ impl Fax {
 }
 
 /// The scrim below a dialog. A click on it closes the dialog.
-fn overlay(
+pub(super) fn overlay(
     id: &'static str,
     p: Palette,
     cx: &mut Context<Fax>,
