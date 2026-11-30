@@ -157,7 +157,7 @@ impl Fax {
         }
         match (key, modifiers.shift) {
             ("o", false) => self.import_setup_file(window, cx),
-            ("e", true) if settings => self.open_export(window, cx),
+            ("s", false) if settings => self.open_export(window, cx),
             _ => return false,
         }
         true
@@ -414,7 +414,7 @@ impl Fax {
                         ),
                     )
                     .child(
-                        button("settings-export", "Export…", Some("⌘⇧E"), p.text, p)
+                        button("settings-export", "Export…", Some("⌘S"), p.text, p)
                             .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
                     ),
             )
@@ -873,7 +873,7 @@ mod app_tests {
     #[gpui_kit::test]
     fn the_export_choice_toggles_with_its_keys_and_escape_closes_it(cx: &mut TestAppContext) {
         let (window, fax) = demo(cx);
-        keys(cx, window, "cmd-, cmd-shift-e");
+        keys(cx, window, "cmd-, cmd-s");
         assert_eq!(dialog(cx, &fax).as_deref(), Some("export true true"));
         keys(cx, window, "c");
         assert_eq!(dialog(cx, &fax).as_deref(), Some("export false true"));
@@ -885,7 +885,7 @@ mod app_tests {
         keys(cx, window, "j enter");
         assert_eq!(dialog(cx, &fax), None);
         assert_eq!(status(cx, &fax), "Demo mode saves nothing");
-        keys(cx, window, "cmd-, cmd-shift-e escape");
+        keys(cx, window, "cmd-, cmd-s escape");
         assert_eq!(dialog(cx, &fax), None);
     }
 

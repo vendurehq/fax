@@ -131,7 +131,7 @@ An organization gives the same Google client and Jev key to its members with a s
 
 Each of `google_client` and `jev_key` is optional, but a file has at least one. The file never holds a token, an account, a mail address or a path. Fax refuses a file with an unknown field, another `version`, a value that is too long, a client ID that is not the ID of a Google OAuth client, or more than 16 kB.
 
-- **Export.** In the settings (`⌘,`), click **Export…** (`⌘⇧E`). Choose the parts (`C` for the client, `J` for the Jev key) and press `Enter`. Fax writes the file with mode 0600 to the place that you choose. The file contains the client secret and the Jev key as plain text. Share it in a password manager, not by mail or chat.
+- **Export.** In the settings (`⌘,`), click **Export…** (`⌘S`). Choose the parts (`C` for the client, `J` for the Jev key) and press `Enter`. Fax writes the file with mode 0600 to the place that you choose. The file contains the client secret and the Jev key as plain text. Share it in a password manager, not by mail or chat.
 - **Import.** Click **Import…** (`⌘O`) in the settings or **Import setup file…** on the setup screen, drop the file on the setup screen, or open it in Finder. Fax shows the client ID, the last 4 characters of the secret and of the key, and what the import adds or replaces on this Mac. Nothing changes before you press `Enter` or click **Import**. The import saves the secret and the key in the keychain and the client ID in `config.json`. It sends no request and does not sign in. When it replaces the client of a signed-in account with another client, Fax signs out. A client of the environment variables and a Jev key of `TYPESAFE_API_KEY` or `config.json` stay, and the confirmation says so.
 
 Finder opens a `.faxsetup` file with Fax only in a build of `scripts/build-app`, which declares the file type in `Info.plist`.
@@ -423,7 +423,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘R` | Sync |
 | `⌘,` | Settings: add or remove the Jev key, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
-| `⌘⇧E` | In the settings: export a setup file |
+| `⌘S` | In the settings: export a setup file |
 | `⌘⇧U` | Check for updates. While the update notice shows: open the release page |
 | `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 

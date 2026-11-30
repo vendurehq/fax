@@ -662,7 +662,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "setup-file-export",
-        steps: &[Open("contract"), Press("cmd-,"), Press("cmd-shift-e")],
+        steps: &[Open("contract"), Press("cmd-,"), Press("cmd-s")],
     },
     Scene {
         name: "setup-file-import",

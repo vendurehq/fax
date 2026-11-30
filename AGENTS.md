@@ -124,7 +124,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `update` | A check with `⌘⇧U` found a newer version: the notice in the sidebar |
 | `update-settings` | The settings dialog (`⌘,`) after that check: the version, the automatic check and Check now |
 | `setup-file-settings` | The settings dialog with the Google client (Sign out, Remove) and the setup file (Import, Export) |
-| `setup-file-export` | The export of a setup file (`⌘⇧E`): the parts to choose and the warning about the secrets |
+| `setup-file-export` | The export of a setup file (`⌘S`): the parts to choose and the warning about the secrets |
 | `setup-file-import` | The confirmation of an import (`⌘O`) in the settings: the client ID, the masked secret and key, what it replaces |
 | `setup-file-import-setup` | The confirmation of an import on the setup screen: it adds the Google client |
 | `setup-file-error` | An import of a file with an unknown field: the error |
