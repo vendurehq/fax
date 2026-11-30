@@ -294,6 +294,7 @@
       quoted = {
         html: blocks(content.childNodes, true, false),
         text: textBlocks(parse(blocks(content.childNodes, false, false)).childNodes).join('\n\n'),
+        open: quote().hasAttribute('data-open'),
       };
     }
     return {
@@ -314,6 +315,12 @@
     range.selectNodeContents(doc);
     const pad = parseFloat(getComputedStyle(doc).paddingBottom) || 0;
     return Math.ceil(range.getBoundingClientRect().bottom + scrollY + pad);
+  }
+
+  // A change of the user. The app saves the draft after a pause.
+  function edited() {
+    changed();
+    post({ t: 'edit' });
   }
 
   function changed() {
@@ -399,7 +406,7 @@
   function toggleQuote() {
     const q = quote();
     if (q) q.toggleAttribute('data-open');
-    changed();
+    edited();
   }
 
   function removeQuote() {
@@ -407,7 +414,7 @@
     const q = quote();
     if (q) q.remove();
     ensureParagraph();
-    changed();
+    edited();
   }
 
   // A click on a control of the quote. The caret stays where it is.
@@ -544,7 +551,7 @@
     outer.after(p);
     if (!outer.children.length) outer.remove();
     caretTo(p, 0);
-    changed();
+    edited();
   }
 
   // ---- links ----
@@ -580,7 +587,7 @@
       document.execCommand('createLink', false, url);
     }
     saved = null;
-    changed();
+    edited();
   }
 
   // ---- keys ----
@@ -637,7 +644,7 @@
       else inlineRule();
     }
     ensureParagraph();
-    changed();
+    edited();
   }
 
   // Pasted HTML keeps its structure and loses its styles. Plain text keeps
@@ -650,7 +657,7 @@
       document.execCommand('insertText', false, plain);
     }
     ensureParagraph();
-    changed();
+    edited();
   }
 
   // A paste or a drop that WebKit starts itself, such as from the context
@@ -715,6 +722,26 @@
       settled = true;
       const sig = signature();
       if (sig) sig.remove();
+      ensureParagraph();
+      edited();
+    },
+    // A saved draft: the body, the signature as the draft has it (or null for
+    // none), and the quote (or null for none). The body is hostile input, as a
+    // paste: it goes through the same clean step. A signature of the account
+    // does not come after this.
+    openDraft(body, sig, head, quoteHtml, forward, open) {
+      doc.replaceChildren();
+      saved = null;
+      original = null;
+      settled = true;
+      quoteSettled = true;
+      const parsed = parse(blocks(clean(parse(body)).childNodes, false, false));
+      doc.append(...parsed.childNodes);
+      if (sig !== null) addSignature(sig);
+      if (head !== null) {
+        addQuote(head, quoteHtml, forward);
+        quote().toggleAttribute('data-open', open);
+      }
       ensureParagraph();
       changed();
     },

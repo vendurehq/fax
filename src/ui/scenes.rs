@@ -81,6 +81,18 @@ pub enum Step {
     /// Show the file with this name in the open composer as a forwarded
     /// file whose bytes did not load.
     Fails(&'static str),
+    /// Put the drafts of `demo::drafts` into Gmail of demo mode and into their
+    /// threads.
+    Drafts,
+    /// Open the draft with this id in the composer.
+    OpenDraft(&'static str),
+    /// The open composer, or else the reply box, saves its draft now.
+    Save,
+    /// The saves of drafts fail with this error, or work again with `None`.
+    SaveError(Option<&'static str>),
+    /// The draft of the open composer changes in another app. With `true`, the
+    /// other app sends or discards it.
+    Elsewhere(bool),
 }
 
 /// The signature that `Sends` expects.
@@ -265,7 +277,7 @@ pub const SCENES: &[Scene] = &[
             Type("maya.okafor@example.com,"),
             Press("tab"),
             Type("Quick question"),
-            Press("escape"),
+            Press("cmd-shift-d"),
         ],
     },
     Scene {
@@ -500,6 +512,68 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "select-all-mail",
         steps: &[AllMail, Press("cmd-a")],
+    },
+    // Drafts. See `ui/drafts.rs`.
+    Scene {
+        name: "drafts",
+        steps: &[Drafts, View("DRAFT"), Open("draft-offsite")],
+    },
+    Scene {
+        name: "drafts-discard",
+        steps: &[Drafts, View("DRAFT"), Open("draft-offsite"), Press("#")],
+    },
+    Scene {
+        name: "draft-thread",
+        steps: &[Drafts, Open("contract")],
+    },
+    Scene {
+        name: "draft-open",
+        steps: &[Drafts, OpenDraft("r-contract")],
+    },
+    Scene {
+        name: "draft-foreign",
+        steps: &[Drafts, OpenDraft("r-budget")],
+    },
+    Scene {
+        name: "draft-saved",
+        steps: &[
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Venue"),
+            Press("tab"),
+            Body("The venue is booked."),
+            Save,
+        ],
+    },
+    Scene {
+        name: "draft-retry",
+        steps: &[
+            SaveError(Some("HTTP 503: Backend Error")),
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Venue"),
+            Press("tab"),
+            Body("The venue is booked."),
+            Save,
+        ],
+    },
+    Scene {
+        name: "draft-changed",
+        steps: &[Drafts, OpenDraft("r-offsite"), Body("A new agenda."), Elsewhere(false), Save],
+    },
+    Scene {
+        name: "draft-gone",
+        steps: &[Drafts, OpenDraft("r-offsite"), Body("A new agenda."), Elsewhere(true), Save],
+    },
+    Scene {
+        name: "draft-discard",
+        steps: &[Drafts, OpenDraft("r-offsite"), Press("cmd-shift-d")],
+    },
+    Scene {
+        name: "reply-draft",
+        steps: &[Open("contract"), Press("r"), Type("I agree with 30 days."), Save],
     },
 ];
 
@@ -1093,6 +1167,101 @@ pub const CHECKS: &[Scene] = &[
             Native("cmd-enter"),
         ],
     },
+    // Drafts: a save and an open give the same message, with each part.
+    Scene {
+        name: "check-draft-round-trip",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Round trip"),
+            Press("tab"),
+            Body(BODY),
+            Save,
+            Press("escape"),
+            OpenDraft("r-new-1"),
+            Expect("!!document.querySelector('[data-fax-signature]')"),
+            Sends(BODY, Sig::Default),
+            Mail(&["To: maya.okafor@example.com\r\n", "Subject: Round trip\r\n", "!X-Fax-Draft"]),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-draft-signature-edited",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Edited"),
+            Press("tab"),
+            Type("Back on Monday."),
+            Script(CARET_IN_SIGNATURE),
+            Type(" (away)"),
+            Save,
+            Press("escape"),
+            OpenDraft("r-new-1"),
+            Sends("Back on Monday.", Sig::Edited("Alex Morgan (away)")),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-draft-signature-removed",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Removed"),
+            Press("tab"),
+            Type("No signature."),
+            Press("cmd-shift-s"),
+            Save,
+            Press("escape"),
+            OpenDraft("r-new-1"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Sends("No signature.", Sig::Removed),
+            Press("cmd-enter"),
+        ],
+    },
+    // The quote of a reply all: open after a save, and the headers of the answer.
+    Scene {
+        name: "check-draft-quote",
+        steps: &[
+            Open("contract"),
+            Press("a"),
+            Type("Agreed."),
+            Press("cmd-shift-o"),
+            Save,
+            Press("escape"),
+            OpenDraft("r-new-1"),
+            Expect("document.querySelector('[data-fax-quote-content]').offsetParent !== null"),
+            Expect("fax.output().quote.open === true"),
+            Mail(&[
+                "threadId: contract\r\n",
+                "In-Reply-To: <contract-2@example.com>\r\n\
+                 References: <contract-0@example.com> <contract-1@example.com> <contract-2@example.com>\r\n",
+                "Subject: Re: Contract review before Friday\r\n",
+                "<div dir=\"ltr\" class=\"gmail_attr\">On ",
+                "!X-Fax-Draft",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A draft of Gmail web goes through the clean step of a paste.
+    Scene {
+        name: "check-draft-import",
+        steps: &[
+            Drafts,
+            OpenDraft("r-budget"),
+            Expect(NO_STYLES),
+            Expect("!document.querySelector('#doc table') || document.getElementById('doc').innerHTML"),
+            Expect("fax.output().text.includes('Q1') || fax.output().text"),
+        ],
+    },
+    // A hostile draft of another app runs no script.
+    Scene {
+        name: "check-draft-hostile",
+        steps: &[Drafts, OpenDraft("r-invoice"), Expect(CLEAN), Expect(NO_REMOTE)],
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static Scene> {
@@ -1152,6 +1321,8 @@ impl Fax {
         fax.triage = fixture.triage;
         fax.contacts = Rc::new(fixture.contacts.into());
         fax.set_signature(Some(demo::SIGNATURE.into()), cx);
+        // Drafts stay in memory. The step `Drafts` adds those of the fixture.
+        fax.demo_drafts(false, cx);
         fax.status = "Demo data".into();
 
         let progress = Arc::new(AtomicUsize::new(0));
@@ -1202,6 +1373,18 @@ impl Fax {
                             && result != "true"
                         {
                             checks.fail(format!("step {}: `{script}` gave {result}", index + 1));
+                        }
+                    }
+                    // A composer that closes saves first. The draft opens after a request.
+                    OpenDraft(_) => {
+                        while this.read_with(cx, |fax, _| fax.compose.is_some())? {
+                            cx.background_executor().timer(FRAME).await;
+                            draw();
+                        }
+                        cx.update(|window, cx| play(&this, step, &checks, window, cx))??;
+                        while this.read_with(cx, |fax, _| fax.compose.is_none())? {
+                            cx.background_executor().timer(FRAME).await;
+                            draw();
                         }
                     }
                     // Outside of a `Fax` update: a key event can update `Fax`.
@@ -1427,6 +1610,11 @@ fn play(
                 });
             }
         })?,
+        Drafts => this.update(cx, |fax, cx| fax.demo_drafts(true, cx))?,
+        OpenDraft(id) => this.update(cx, |fax, cx| fax.open_draft(Some((*id).into()), None, window, cx))?,
+        Save => this.update(cx, |fax, cx| fax.save_now(cx))?,
+        SaveError(error) => this.update(cx, |fax, _| fax.demo_save_error(*error))?,
+        Elsewhere(gone) => this.update(cx, |fax, _| fax.demo_draft_elsewhere(*gone))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())
@@ -1633,6 +1821,7 @@ impl Checks {
                 html: markdown::to_html(send.body),
                 empty: send.body.trim().is_empty(),
                 quote: None,
+                open: false,
             };
             let (mut text, mut html) = (got.text.as_str(), got.html.as_str());
             match send.sig {
@@ -1644,7 +1833,7 @@ impl Checks {
                 Sig::Removed => {}
                 Sig::Edited(edit) => {
                     let (Some((t, sig_text)), Some((h, sig_html))) =
-                        (text.split_once("\n\n-- \n"), html.split_once("<br><div>"))
+                        (text.split_once("\n\n-- \n"), html.split_once(crate::drafts::SIGNATURE_START))
                     else {
                         self.fail(format!("no signature in {got:?}"));
                         continue;
