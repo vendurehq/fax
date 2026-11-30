@@ -52,7 +52,8 @@ pub enum Step {
     /// `cmd-b`, or `text:` and the characters. Captures only.
     Native(&'static str),
     /// Follow a link of the mail view, as a click on it does: a control of a
-    /// message header, such as `fax:reply-all/contract-0`.
+    /// message header, such as `reply-all/contract-0`. The step adds the
+    /// scheme and the token of the page.
     Link(&'static str),
     /// The next message that the app sends must contain each of these
     /// texts: its headers, the thread id and the two parts, as
@@ -326,7 +327,7 @@ pub const SCENES: &[Scene] = &[
         name: "reply-older",
         steps: &[
             Open("contract"),
-            Link("fax:reply-all/contract-0"),
+            Link("reply-all/contract-0"),
             Press("cmd-shift-o"),
         ],
     },
@@ -757,7 +758,7 @@ pub const CHECKS: &[Scene] = &[
         name: "check-reply-older",
         steps: &[
             Open("contract"),
-            Link("fax:reply/contract-0"),
+            Link("reply/contract-0"),
             Type("Section 4 is fine."),
             Sends("Section 4 is fine.", Sig::Default),
             Mail(&[
@@ -1083,7 +1084,10 @@ fn play(
         Signature(html) => this.update(cx, |fax, cx| fax.set_signature(html.map(Into::into), cx))?,
         Script(script) => editor.update(cx, |editor, cx| editor.script(script, cx)),
         Sends(body, sig) => checks.expect(&editor, body, *sig, cx),
-        Link(url) => this.update(cx, |fax, cx| fax.mail_link(url, window, cx))?,
+        Link(path) => this.update(cx, |fax, cx| {
+            let url = format!("fax:{}/{path}", fax.files.token);
+            fax.mail_link(&url, window, cx)
+        })?,
         Mail(texts) => {
             let next = this.read_with(cx, |fax, _| fax.outbox.len())?;
             checks.mails.borrow_mut().push((next, texts));

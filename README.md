@@ -115,7 +115,7 @@ The reply box below an open thread is the same editor, with the same signature. 
 
 ## Reply all and forward
 
-Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients.
+Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients. Each link has a random token of the page, as the attachment rows have. A link, a form or a refresh in the mail does not know it, so it cannot open a composer.
 
 - **Reply all** puts the sender, or the Reply-To address, and the other To addresses in To, and the Cc addresses in Cc. Your address and duplicates are removed. An answer to your own message goes to its To and Cc.
 - **Forward** has empty recipients and the subject `Fwd: …`. The original follows the header block "Forwarded message" with From, Date, Subject, To and Cc.

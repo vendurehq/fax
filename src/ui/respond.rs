@@ -16,10 +16,16 @@ pub struct Answer {
     pub kind: Respond,
 }
 
-/// A link of a message header in the mail view: `fax:<kind>/<message id>`.
-/// The mail view has no script, so its controls are links.
-pub fn parse_link(url: &str) -> Option<(Respond, String)> {
-    let (kind, id) = url.strip_prefix("fax:")?.split_once('/')?;
+/// A link of a message header in the mail view:
+/// `fax:<token>/<kind>/<message id>`. The mail view has no script, so its
+/// controls are links. Only the header links of the page with `token` have
+/// the token. A link, a form or a refresh of the mail itself gives `None`.
+pub fn parse_link(url: &str, token: &str) -> Option<(Respond, String)> {
+    let (given, rest) = url.strip_prefix("fax:")?.split_once('/')?;
+    if token.len() < 16 || given != token {
+        return None;
+    }
+    let (kind, id) = rest.split_once('/')?;
     let kind = match kind {
         "reply" => Respond::Reply,
         "reply-all" => Respond::ReplyAll,
@@ -104,9 +110,10 @@ impl Fax {
         }
     }
 
-    /// A link of the mail view.
+    /// A link of the mail view. Links of the mail itself and links of an
+    /// older page have another token and do nothing.
     pub(super) fn mail_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((kind, id)) = parse_link(url) {
+        if let Some((kind, id)) = parse_link(url, &self.files.token) {
             self.respond(kind, Some(&id), window, cx);
         }
     }
@@ -162,27 +169,105 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro.
+    use std::collections::HashMap;
+
     use super::parse_link;
+    use crate::gmail::{Message, Thread};
+    use crate::mail_html::{Page, document};
     use crate::reply::Respond;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
     fn reads_the_links_of_the_mail_view() {
         assert_eq!(
-            parse_link("fax:reply-all/contract-0"),
+            parse_link(&format!("fax:{TOKEN}/reply-all/contract-0"), TOKEN),
             Some((Respond::ReplyAll, "contract-0".into()))
         );
         assert_eq!(
-            parse_link("fax:forward/18c2f"),
+            parse_link(&format!("fax:{TOKEN}/forward/18c2f"), TOKEN),
             Some((Respond::Forward, "18c2f".into()))
         );
         for other in [
-            "fax:delete/m1",
-            "fax:reply/",
-            "fax:reply/a b",
-            "fax:reply/../x",
-            "https://example.com/reply/m1",
+            format!("fax:{TOKEN}/delete/m1"),
+            format!("fax:{TOKEN}/reply/"),
+            format!("fax:{TOKEN}/reply/a b"),
+            format!("fax:{TOKEN}/reply/../x"),
+            // No token, a guessed token, an empty token.
+            "fax:reply/m1".into(),
+            format!("fax:{}/reply/m1", "0".repeat(32)),
+            "fax:/reply/m1".into(),
+            format!("fax-attachment:{TOKEN}/open/m1/1"),
+            "https://example.com/reply/m1".into(),
         ] {
-            assert_eq!(parse_link(other), None, "{other}");
+            assert_eq!(parse_link(&other, TOKEN), None, "{other}");
         }
+        // A page without a token takes no link.
+        assert_eq!(parse_link("fax:/reply/m1", ""), None);
+    }
+
+    /// Each `fax:` URL in `page`, from an attribute or a refresh.
+    fn fax_urls(page: &str) -> Vec<String> {
+        page.match_indices("fax:")
+            .map(|(start, _)| {
+                page[start..]
+                    .split(['"', '\'', ' ', '>', '<', ';'])
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_link_in_the_mail_cannot_answer_or_forward() {
+        let hostile = "<a href=\"fax:reply-all/m\">a</a>\
+            <a href=\"fax:0000000000000000/forward/m\">b</a>\
+            <meta http-equiv=\"refresh\" content=\"0; url=fax:forward/m\">\
+            <form action=\"fax:reply/m\"><button>c</button></form>\
+            </template></div></div><header><nav class=\"answer\">\
+            <a href=\"fax:/reply-all/m\">d</a></nav></header>";
+        let message = Message {
+            id: "m".into(),
+            from_name: "Ann".into(),
+            from_email: "ann@example.com".into(),
+            to: String::new(),
+            cc: String::new(),
+            subject: "Plan".into(),
+            date: 0,
+            snippet: String::new(),
+            body: String::new(),
+            html: Some(hostile.into()),
+            unread: false,
+            label_ids: Vec::new(),
+            rfc_id: String::new(),
+            references: String::new(),
+            reply_to: String::new(),
+            attachments: Vec::new(),
+            has_attachment: false,
+        };
+        let thread = Thread {
+            id: "t".into(),
+            messages: vec![message],
+        };
+        let inline = HashMap::new();
+        let page = Page {
+            token: TOKEN,
+            inline: &inline,
+        };
+        let page = document(&thread, false, |_| String::new(), &page);
+        let urls = fax_urls(&page);
+        let taken: Vec<_> = urls.iter().filter_map(|url| parse_link(url, TOKEN)).collect();
+        // Only the three controls of the header of the page.
+        assert_eq!(
+            taken,
+            [
+                (Respond::Reply, "m".to_string()),
+                (Respond::ReplyAll, "m".to_string()),
+                (Respond::Forward, "m".to_string()),
+            ],
+            "{urls:?}"
+        );
+        assert_eq!(urls.len(), 3 + 5, "{urls:?}");
     }
 }

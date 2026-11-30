@@ -203,9 +203,11 @@ pub fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The links of a message header. The app takes a `fax:` link, see
-/// `ui::respond::parse_link`. The paths are the Lucide icons.
-fn answer_links(id: &str) -> String {
+/// The links of a message header: `fax:<token>/<kind>/<message id>`. As
+/// with the attachment rows, only the links of this page have the token, so
+/// a link or a refresh in the mail cannot open a composer. The app takes the
+/// link with `ui::respond::parse_link`. The paths are the Lucide icons.
+fn answer_links(id: &str, token: &str) -> String {
     const LINKS: [(&str, &str, &str); 3] = [
         (
             "reply",
@@ -227,7 +229,8 @@ fn answer_links(id: &str) -> String {
         .iter()
         .map(|(kind, title, paths)| {
             format!(
-                "<a href=\"fax:{kind}/{}\" title=\"{title}\"><svg viewBox=\"0 0 24 24\">{paths}</svg></a>",
+                "<a href=\"fax:{}/{kind}/{}\" title=\"{title}\"><svg viewBox=\"0 0 24 24\">{paths}</svg></a>",
+                escape(token),
                 escape(id)
             )
         })
@@ -259,7 +262,7 @@ fn message(message: &Message, date: &str, page: &Page) -> String {
         escape(name),
         escape(&message.from_email),
         escape(date),
-        answer_links(&message.id),
+        answer_links(&message.id, page.token),
         files(message, page.token),
     )
 }
@@ -325,8 +328,8 @@ mod tests {
         assert!(page.contains("<div class=\"name\">Ann &lt;b&gt;Lee&lt;/b&gt;</div>"));
         assert!(page.contains("<div class=\"date\">day 7</div>"));
         assert!(page.contains("<div class=\"avatar\">A</div>"));
-        assert!(page.contains("<a href=\"fax:reply-all/m\" title=\"Reply all\">"));
-        assert!(page.contains("<a href=\"fax:forward/m\" title=\"Forward\">"));
+        assert!(page.contains(&format!("<a href=\"fax:{TOKEN}/reply-all/m\" title=\"Reply all\">")));
+        assert!(page.contains(&format!("<a href=\"fax:{TOKEN}/forward/m\" title=\"Forward\">")));
     }
 
     #[test]

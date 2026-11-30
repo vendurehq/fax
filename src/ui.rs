@@ -3665,6 +3665,40 @@ mod tests {
         cx.read(|cx| fax.read(cx).outbox.clone())
     }
 
+    /// A click on a link of the mail view.
+    fn answer_link(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, fax: &gpui_kit::Entity<Fax>, url: String) {
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.mail_link(&url, window, cx))
+        })
+        .unwrap();
+    }
+
+    /// The link of a control of a message header: `path` is `<kind>/<id>`.
+    fn page_link(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>, path: &str) -> String {
+        cx.read(|cx| format!("fax:{}/{path}", fax.read(cx).files.token))
+    }
+
+    #[gpui_kit::test]
+    fn only_the_controls_of_the_page_open_a_composer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let composer = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).compose.is_some());
+        let old = page_link(cx, &fax, "forward/a-1");
+        // A link or a refresh of the mail does not know the token.
+        answer_link(cx, window, &fax, "fax:forward/a-1".into());
+        answer_link(cx, window, &fax, format!("fax:{}/forward/a-1", "0".repeat(32)));
+        answer_link(cx, window, &fax, "fax:/forward/a-1".into());
+        assert!(!composer(cx));
+        // A new page has a new token, and the old one does nothing.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.load_mail(cx)));
+        answer_link(cx, window, &fax, old);
+        assert!(!composer(cx));
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        assert!(composer(cx));
+    }
+
     #[gpui_kit::test]
     fn a_reply_quotes_the_newest_message(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
@@ -3704,10 +3738,8 @@ mod tests {
         conversation(cx, &fax);
         open(cx, window, "a");
         // The control of the first message.
-        cx.update_window(window, |_, window, cx| {
-            fax.update(cx, |fax, cx| fax.mail_link("fax:reply-all/a-1", window, cx))
-        })
-        .unwrap();
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
         let (to, cc, subject) = cx.read(|cx| {
             let composer = fax.read(cx).compose.as_ref().unwrap().view.read(cx);
             composer.recipients(cx)
@@ -3788,8 +3820,9 @@ mod tests {
         let (window, fax) = inbox(cx, true);
         conversation(cx, &fax);
         open(cx, window, "a");
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
         cx.update_window(window, |_, window, cx| {
-            fax.update(cx, |fax, cx| fax.mail_link("fax:forward/a-1", window, cx));
             window.render_frame(cx);
             assert!(
                 window
