@@ -317,9 +317,29 @@ fn address(from: &str) -> String {
     inner.trim().to_lowercase()
 }
 
+/// Domains of public mail providers. Anyone can have an address there, so for
+/// these domains only the exact address is a known sender.
+const PUBLIC_MAIL: [&str; 14] = [
+    "gmail.com",
+    "googlemail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "yahoo.com",
+    "icloud.com",
+    "me.com",
+    "proton.me",
+    "protonmail.com",
+    "gmx.de",
+    "gmx.net",
+    "web.de",
+    "aol.com",
+];
+
 /// The sender is the sender of an example that matches, by address or by domain.
-/// Fax checks the address of the `From` header only. A mail can forge this header,
-/// so the action log and its Undo are the second barrier.
+/// A domain of a public mail provider must match by address. Fax checks the
+/// address of the `From` header only. A mail can forge this header, so the action
+/// log and its Undo are the second barrier.
 pub fn known_sender(filter: &SmartFilter, texts: &Texts, from: &str) -> bool {
     let from = address(from);
     let Some((_, domain)) = from.rsplit_once('@').filter(|(_, d)| !d.is_empty()) else {
@@ -331,7 +351,11 @@ pub fn known_sender(filter: &SmartFilter, texts: &Texts, from: &str) -> bool {
         .filter(|e| e.matches)
         .filter_map(|e| texts.get(&e.message_id))
         .map(|text| address(&text.from))
-        .any(|known| known == from || known.rsplit_once('@').is_some_and(|(_, d)| d == domain))
+        .any(|known| {
+            known == from
+                || (!PUBLIC_MAIL.contains(&domain)
+                    && known.rsplit_once('@').is_some_and(|(_, d)| d == domain))
+        })
 }
 
 /// The acts that change a thread whose labels `has` gives. `Show` and the acts
@@ -676,6 +700,30 @@ mod tests {
         assert!(!known_sender(&filter, &texts, "events@meetup.example.com"));
         // An example without its text gives no sender.
         assert!(!known_sender(&filters()[0], &Texts::new(), "events@meetup.example.com"));
+    }
+
+    #[test]
+    fn a_public_mail_domain_needs_the_exact_address() {
+        let friend = mail("f1-1", "Sam <sam@gmail.com>", "Dinner", "See you.");
+        let texts = Texts::from([("f1-1".to_string(), ExampleText::of(&friend))]);
+        let mut filter = SmartFilter::new(2, "Sam", "Mail from Sam.");
+        filter.add_example(Example {
+            thread_id: "f1".into(),
+            message_id: "f1-1".into(),
+            matches: true,
+        });
+        assert!(known_sender(&filter, &texts, "sam@gmail.com"));
+        assert!(known_sender(&filter, &texts, "SAM@GMAIL.COM"));
+        // Anyone can have an address at a public mail provider.
+        assert!(!known_sender(&filter, &texts, "attacker@gmail.com"));
+        for domain in PUBLIC_MAIL {
+            let texts = Texts::from([(
+                "f1-1".to_string(),
+                ExampleText::of(&mail("f1-1", &format!("sam@{domain}"), "Hi", "")),
+            )]);
+            assert!(!known_sender(&filter, &texts, &format!("other@{domain}")), "{domain}");
+            assert!(known_sender(&filter, &texts, &format!("sam@{domain}")), "{domain}");
+        }
     }
 
     #[test]
