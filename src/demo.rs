@@ -40,7 +40,7 @@ pub const SIGNATURE: &str = r#"<div dir="ltr"><table cellpadding="0" cellspacing
 </table></div>"#;
 
 pub struct Fixture {
-    /// The threads of the inbox, of Trash and of Spam.
+    /// The threads of the inbox, archived threads, and those of Trash and of Spam.
     pub threads: Vec<Thread>,
     pub triage: HashMap<String, Triage>,
     /// The Gmail labels, with the `Fax/*` labels and the user's own labels.
@@ -237,6 +237,36 @@ const SALE: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;text-al
 <p style="color:#5a4632">Jackets, boots and wool layers. Until Sunday.</p>
 <a href="https://example.com/sale" style="display:inline-block;margin-top:12px;background:#2f2418;color:#fff;padding:10px 24px;border-radius:999px;text-decoration:none">Shop the sale</a>
 </div>"#;
+
+/// `count` older inbox threads, newest first, older than each thread of `fixture`.
+/// They fill the pages after the first one.
+pub fn older(count: usize) -> Vec<Thread> {
+    const SENDERS: [(&str, &str); 4] = [
+        ("Marco Anand", "marco.anand@example.com"),
+        ("Anna Lindqvist", "anna.lindqvist@example.com"),
+        ("Andrés Molina", "andres.molina@example.com"),
+        ("Team updates", "team@example.com"),
+    ];
+    const SUBJECTS: [&str; 4] = [
+        "Weekly report",
+        "Notes from the design review",
+        "Question about the timeline",
+        "Team update",
+    ];
+    (0..count)
+        .map(|n| {
+            let body = "An older message of the inbox.";
+            let date = at(30 + n as i64, 10, 0);
+            let mut older = thread(
+                &format!("older-{n}"),
+                &[],
+                vec![mail(SENDERS[n % 4], SUBJECTS[n % 4], date, body)],
+            );
+            older.messages[0].subject = format!("{} {}", SUBJECTS[n % 4], count - n);
+            older
+        })
+        .collect()
+}
 
 pub fn fixture() -> Fixture {
     let mut threads = vec![
@@ -438,6 +468,39 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
             )],
         ),
     ];
+    // Archived threads. All Mail, a search and their labels show them, the inbox does not.
+    for (id, labels, from, subject, days, body) in [
+        (
+            "offsite",
+            &[][..],
+            ("Theo Brandt", "theo.brandt@example.com"),
+            "Offsite venue: two options",
+            9,
+            "The boathouse or the old library. Both have room for twenty people.",
+        ),
+        (
+            "kickoff",
+            &["L-clients"][..],
+            MAYA,
+            "Notes from the Halden kickoff",
+            12,
+            "The notes and the open points of the kickoff are in the shared folder.",
+        ),
+        (
+            "lisbon",
+            &["L-travel"][..],
+            ("Skyline Air", "trips@example.com"),
+            "Your receipt for the trip to Lisbon",
+            20,
+            "Flight SK 214 and SK 215, two seats. Total: 312.40 EUR.",
+        ),
+    ] {
+        let mut archived = thread(id, labels, vec![mail(from, subject, at(days, 11, 30), body)]);
+        for message in &mut archived.messages {
+            message.label_ids.retain(|label| label != "INBOX");
+        }
+        threads.push(archived);
+    }
     // Trash and Spam. The inbox does not show them.
     for (id, label, from, subject, days, body) in [
         (
