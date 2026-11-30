@@ -530,6 +530,51 @@ pub const SCENES: &[Scene] = &[
         name: "smart-not-this",
         steps: &[Filters, Filter(1), Open("club"), Press("n")],
     },
+    // Labels and filters.
+    Scene {
+        name: "label-create",
+        steps: &[Open("contract"), Press("l"), Type("Pending review")],
+    },
+    Scene {
+        name: "label-created",
+        steps: &[Open("contract"), Press("l"), Type("Pending review"), Press("enter")],
+    },
+    Scene {
+        name: "label-new",
+        steps: &[Press("shift-l"), Type("Clients/Acme")],
+    },
+    Scene {
+        name: "label-taken",
+        steps: &[Press("shift-l"), Type("clients"), Press("enter")],
+    },
+    Scene {
+        name: "label-nested",
+        steps: &[
+            Press("shift-l"),
+            Type("Clients/Acme"),
+            Press("enter"),
+            Press("shift-l"),
+            Type("Clients/Acme/2026"),
+            Press("enter"),
+            View("L-clients"),
+        ],
+    },
+    Scene {
+        name: "label-rename",
+        steps: &[View("L-clients"), Press("shift-r")],
+    },
+    Scene {
+        name: "label-delete",
+        steps: &[View("L-clients"), Press("shift-d")],
+    },
+    Scene {
+        name: "label-deleted",
+        steps: &[View("L-clients"), Press("shift-d"), Press("enter")],
+    },
+    Scene {
+        name: "filters",
+        steps: &[Press("shift-f")],
+    },
 ];
 
 /// Put the caret after the name in the signature.
@@ -1403,7 +1448,7 @@ fn play(
         Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
         AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
         Filters => this.update(cx, |fax, cx| {
-            fax.demo_filters();
+            fax.demo_smart_filters();
             cx.notify();
         })?,
         Filter(id) => this.update(cx, |fax, cx| fax.set_view(super::View::Smart(*id), cx))?,

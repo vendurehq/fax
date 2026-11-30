@@ -92,6 +92,15 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `smart-new` | A new smart filter from an open thread, with a name typed |
 | `smart-editor` | The editor of "Trips" (`⇧M`): description, example, mode and label |
 | `smart-not-this` | "Not this" (`n`) on a wrong match of "Trips": the thread leaves, and the notice with Undo |
+| `label-create` | The label picker with a name that no label has: the row "Create label" |
+| `label-created` | That label after Enter: on the thread, in the sidebar, and the notice with Undo |
+| `label-new` | The dialog for a new label (`⇧L`) with a nested name and the colors |
+| `label-taken` | The dialog for a new label with the name of a label that exists, and the error |
+| `label-nested` | Two nested labels below "Clients" in the sidebar, with "Clients" open and its controls |
+| `label-rename` | The dialog to rename the open label (`⇧R`), with its color chosen |
+| `label-delete` | The dialog that asks before it deletes the open label (`⇧D`) |
+| `label-deleted` | The inbox after the delete of the open label, with the notice |
+| `filters` | The Filters dialog (`⇧F`) with the filters of the fixture |
 
 `cargo run -- --scenes` lists them.
 

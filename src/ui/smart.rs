@@ -623,7 +623,7 @@ impl Fax {
     }
 
     /// Demo mode: put in the filters of the fixture.
-    pub(super) fn demo_filters(&mut self) {
+    pub(super) fn demo_smart_filters(&mut self) {
         self.smart.store.filters = crate::demo::smart_filters();
         self.load_examples_now();
         self.demo_answers();
