@@ -559,7 +559,9 @@ pub const SCENES: &[Scene] = &[
         name: "setup-filled",
         steps: &[
             Setup,
-            Type("123456789012-demo.apps.googleusercontent.com"),
+            // Not the suffix of a Google client ID. The release workflow stops
+            // when the binary contains that suffix.
+            Type("123456789012-demo.apps.example.com"),
             Press("tab"),
             Type("demo-secret"),
         ],
