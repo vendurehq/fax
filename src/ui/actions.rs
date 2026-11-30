@@ -571,6 +571,8 @@ mod tests {
             rfc_id: String::new(),
             references: String::new(),
             reply_to: String::new(),
+            cc: String::new(),
+            attachment_names: Vec::new(),
         };
         Thread {
             id: "t".into(),

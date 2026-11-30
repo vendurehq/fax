@@ -28,9 +28,10 @@ const REFRESH_PAGES: usize = 20;
 /// with `format=metadata` costs 20, so this is 3,000 units per minute.
 const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
 /// The headers that the list and the thread header show.
-const LIST_HEADERS: [&str; 6] = [
+const LIST_HEADERS: [&str; 7] = [
     "From",
     "To",
+    "Cc",
     "Subject",
     "Message-ID",
     "References",
@@ -68,6 +69,8 @@ pub struct Message {
     pub from_name: String,
     pub from_email: String,
     pub to: String,
+    /// The raw `Cc` header, as `to`.
+    pub cc: String,
     pub subject: String,
     /// Milliseconds since the Unix epoch.
     pub date: i64,
@@ -81,6 +84,8 @@ pub struct Message {
     pub rfc_id: String,
     pub references: String,
     pub reply_to: String,
+    /// The file names of the attachments. Read it with `reply::attachment_names`.
+    pub attachment_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,6 +230,8 @@ struct Part {
     #[serde(default)]
     mime_type: String,
     #[serde(default)]
+    filename: String,
+    #[serde(default)]
     headers: Vec<Header>,
     #[serde(default)]
     body: PartBody,
@@ -252,6 +259,16 @@ impl Part {
             return URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')).ok();
         }
         self.parts.iter().find_map(|part| part.find(mime_type))
+    }
+
+    /// The file names of the parts that have one.
+    fn file_names(&self, out: &mut Vec<String>) {
+        if !self.filename.is_empty() {
+            out.push(self.filename.clone());
+        }
+        for part in &self.parts {
+            part.file_names(out);
+        }
     }
 
     fn text(&self) -> String {
@@ -314,10 +331,13 @@ fn parse_message(message: RawMessage) -> Message {
             .unwrap_or_default()
     };
     let (from_name, from_email) = parse_address(&header("From"));
+    let mut attachment_names = Vec::new();
+    message.payload.file_names(&mut attachment_names);
     Message {
         from_name,
         from_email,
         to: header("To"),
+        cc: header("Cc"),
         subject: header("Subject"),
         date: message.internal_date.parse().unwrap_or_default(),
         snippet: unescape(&message.snippet),
@@ -330,6 +350,7 @@ fn parse_message(message: RawMessage) -> Message {
         rfc_id: header("Message-ID"),
         references: header("References"),
         reply_to: header("Reply-To"),
+        attachment_names,
         label_ids: message.label_ids,
         id: message.id,
     }
@@ -434,7 +455,8 @@ pub struct Draft<'a> {
     /// Plain text. It is the fallback part when `html` is set.
     pub body: &'a str,
     pub html: Option<&'a str>,
-    /// The message that this draft answers.
+    /// The message that this draft answers or forwards. It gives
+    /// `In-Reply-To` and `References`.
     pub reply_to: Option<&'a Message>,
 }
 
@@ -1275,6 +1297,7 @@ mod tests {
                     "headers": [
                         {"name": "From", "value": "\"Lee, Ann\" <ann@example.com>"},
                         {"name": "To", "value": "me@example.com"},
+                        {"name": "Cc", "value": "Bob <bob@example.com>"},
                         {"name": "Subject", "value": "Contract"},
                         {"name": "Message-ID", "value": "<abc@example.com>"},
                         {"name": "References", "value": "<old@example.com>"},
@@ -1284,6 +1307,30 @@ mod tests {
                 "sizeEstimate": 4096
             }]
         })
+    }
+
+    #[test]
+    fn asks_for_the_headers_of_a_reply() {
+        for name in ["To", "Cc", "Reply-To", "Message-ID", "References"] {
+            assert!(LIST_HEADERS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn reads_the_file_names_of_the_attachments() {
+        let raw: RawMessage = serde_json::from_value(json!({
+            "id": "m1",
+            "payload": {
+                "mimeType": "multipart/mixed",
+                "parts": [
+                    {"mimeType": "text/plain", "filename": "", "body": {"data": b64("Hi")}},
+                    {"mimeType": "application/pdf", "filename": "contract.pdf",
+                     "body": {"attachmentId": "a1"}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(parse_message(raw).attachment_names, ["contract.pdf"]);
     }
 
     #[test]
@@ -1299,6 +1346,7 @@ mod tests {
         assert_eq!(message.rfc_id, "<abc@example.com>");
         assert_eq!(message.references, "<old@example.com>");
         assert_eq!(message.reply_to, "team@example.com");
+        assert_eq!(message.cc, "Bob <bob@example.com>");
         assert_eq!(message.snippet, "Can you sign & return it?");
         assert_eq!(message.date, 1_700_000_000_000);
         assert!(message.unread);
