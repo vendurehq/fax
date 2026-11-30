@@ -103,6 +103,9 @@ pub enum Step {
     JevOff,
     /// Import a setup file with this text.
     SetupFile(&'static str),
+    /// Make the window 1720 × 900 points, so that the detail pane is wider
+    /// than the mail column.
+    Wide,
 }
 
 /// The signature that `Sends` expects.
@@ -160,6 +163,14 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "thread-text",
         steps: &[Open("contract")],
+    },
+    Scene {
+        name: "thread-group",
+        steps: &[Open("standup")],
+    },
+    Scene {
+        name: "thread-wide",
+        steps: &[Wide, Open("weekly"), Press("r"), Type("Thanks, I will read it tonight.")],
     },
     Scene {
         name: "compose-empty",
@@ -1815,6 +1826,7 @@ fn play(
             cx.notify();
         })?,
         SetupFile(text) => this.update(cx, |fax, cx| fax.import_text(text, window, cx))?,
+        Wide => window.resize(size(px(1720.), px(900.))),
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

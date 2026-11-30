@@ -340,7 +340,8 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
             "standup",
             &[],
             vec![mail(
-                ("Priya Nair", "priya.nair@example.com"),
+                // As Google Groups writes the sender of a group mail.
+                ("'Priya Nair' via Design Team", "design-team@example.com"),
                 "Can you lead the standup on Monday?",
                 at(0, 7, 30),
                 "I am at the dentist on Monday morning. Could you lead the standup? The notes are in the usual doc.",
