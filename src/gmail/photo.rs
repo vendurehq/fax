@@ -195,6 +195,7 @@ mod tests {
         let config = Config {
             google_client_id: "client".into(),
             google_client_secret: "secret".into(),
+            client_from: crate::config::KeySource::Keychain,
             typesafe_api_key: None,
             jev_key_from: None,
         };

@@ -115,6 +115,8 @@ pub enum Step {
     Release,
     /// Start as after a quit while this many messages were in the hold.
     Unsent(usize),
+    /// Import a setup file with this text.
+    SetupFile(&'static str),
     /// Make the window 1720 × 900 points, so that the detail pane is wider
     /// than the mail column.
     Wide,
@@ -699,6 +701,31 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "jev-key-saved",
         steps: &[Open("contract"), Press("cmd-,")],
+    },
+    // The setup file. In demo mode, `⌘O` reads no file and shows the setup file of
+    // demo mode, and an export or an import saves nothing.
+    Scene {
+        name: "setup-file-settings",
+        steps: &[Open("contract"), Press("cmd-,")],
+    },
+    Scene {
+        name: "setup-file-export",
+        steps: &[Open("contract"), Press("cmd-,"), Press("cmd-s")],
+    },
+    Scene {
+        name: "setup-file-import",
+        steps: &[Open("contract"), Press("cmd-,"), Press("cmd-o")],
+    },
+    Scene {
+        name: "setup-file-import-setup",
+        steps: &[Setup, Press("cmd-o")],
+    },
+    Scene {
+        name: "setup-file-error",
+        steps: &[
+            Setup,
+            SetupFile(r#"{ "version": 1, "jev_key": "ts_demo_0000", "refresh_token": "demo" }"#),
+        ],
     },
     // Updates. Demo mode sends no request: a check offers the next minor version.
     Scene {
@@ -2154,6 +2181,7 @@ fn play(
             }
             fax.unsent_at_start(cx);
         })?,
+        SetupFile(text) => this.update(cx, |fax, cx| fax.import_text(text, window, cx))?,
         Wide => window.resize(size(px(1720.), px(900.))),
         Clock(seconds) => this.update(cx, |fax, cx| fax.demo_clock(*seconds, cx))?,
         Scheduled => this.update(cx, |fax, cx| fax.demo_scheduled(cx))?,
