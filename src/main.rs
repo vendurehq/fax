@@ -18,6 +18,7 @@ mod reply;
 mod signature;
 mod smart;
 mod smart_log;
+mod smart_suggest;
 mod store;
 mod theme;
 mod ui;

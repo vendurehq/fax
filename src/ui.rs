@@ -2143,6 +2143,10 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && modifiers.shift && key == "d" && self.smart.editor.is_some() {
+            self.suggest_description(window, cx);
+            return cx.stop_propagation();
+        }
         if modifiers.platform && key == "," && self.gmail.is_some() {
             return self.open_jev(window, cx);
         }
@@ -5424,6 +5428,39 @@ mod tests {
             // The thread gets the label only when the filter is on and saved.
             assert!(!fax.threads.iter().any(|t| t.has_label(&label.id)));
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_filter_gets_a_suggested_description_and_cmd_shift_d_suggests_again(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "m");
+        press(cx, window, "enter");
+        let read = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let fax = fax.read(cx);
+                let thread = fax.threads.iter().find(|t| t.id == "b").unwrap();
+                let text = crate::smart::ExampleText::of(thread.last());
+                let category = fax.triage.get("b").map(|t| t.category.name());
+                let expected = crate::smart_suggest::suggest(&[&text], category).unwrap();
+                let editor = fax.smart.editor.as_ref().unwrap();
+                (expected, editor.description.read(cx).value().to_string())
+            })
+        };
+        let (expected, value) = read(cx);
+        assert_eq!(value, expected);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let description = fax.smart.editor.as_ref().unwrap().description.clone();
+                description.update(cx, |d, cx| d.set_value("", window, cx));
+            })
+        })
+        .unwrap();
+        assert_eq!(read(cx).1, "");
+        press(cx, window, "cmd-shift-d");
+        assert_eq!(read(cx).1, expected);
     }
 
     #[gpui_kit::test]

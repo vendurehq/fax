@@ -133,6 +133,7 @@ A thread that needs no action gets the Gmail label `Fax/<Category>`. A thread th
 A smart filter is a kind of mail that you describe in plain words, such as "Bookings, flights and check-in for my trips". Jev finds it in the 50 newest inbox threads, and the sidebar shows a view for each filter under "Smart filters".
 
 - **New filter.** Press `m` on an open thread ("More like this") and pick "New smart filter…", or click `+` in the sidebar. Give a name and a description. The thread becomes the first example.
+- **Suggested description.** A new filter starts with a description that Fax makes from local rules over the examples: the sender or the domain that they share, the Jev category that they share, and the words that their subjects share. No model and no request make it. In the editor, **Suggest** or `⌘⇧D` makes it again from the current examples. The suggestion takes only an address and words of letters and digits from the mail. Read it and change it before you save, because Jev reads the description as your words.
 - **Examples.** `m` on a thread adds it to a filter as an example that matches. `n` in the view of a filter ("Not this") adds the open thread as an example that does not match, and takes it out of the view. A filter has at most 6 examples. Fax keeps only the ids of the examples on disk, not their text. It loads the text of each example from Gmail once in each session (`messages.get`, 60 units each, as background work): at most 8 filters × 6 examples, 2,880 units.
 - **Modes.** A new filter is in *Preview*: its view shows the matches, with the probability of Jev, and Fax changes nothing in Gmail. *On* does the actions of the filter. *Off* stops it. `⇧M` in the view of a filter opens its editor.
 - **Label.** A filter that is on can add one of your Gmail labels to its matches (`threads.modify`, 10 units). Gmail web and the phone see the label. If no label has the name of the filter, the editor shows a chip that makes a label with that name (`labels.create`, 5 units) and chooses it. When you turn a filter on, Fax labels its current matches once. "Not this" on a thread that the filter labelled removes the label, with Undo.
@@ -301,6 +302,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `n` | Not this: in the view of a smart filter, the open thread does not match |
 | `⇧M` | Edit the smart filter of the open view |
 | `⇧H` | Show what the smart filters did, with Undo |
+| `⌘⇧D` | In the smart filter editor, suggest a description from the examples |
 | `⇧L` | New label |
 | `⇧R` / `⇧D` | Rename or delete the label of the open view |
 | `⇧F` | Filters |

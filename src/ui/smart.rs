@@ -430,6 +430,8 @@ impl Fax {
             let (n, d) = (filter.name.clone(), filter.description.clone());
             name.update(cx, |input, cx| input.set_value(n, window, cx));
             description.update(cx, |input, cx| input.set_value(d, window, cx));
+        } else if let Some(text) = self.suggestion(&examples) {
+            description.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         let save =
             |this: &mut Fax, event: &InputEvent, window: &mut Window, cx: &mut Context<Fax>| {
@@ -473,6 +475,44 @@ impl Fax {
             confirm_delete: false,
             _events: events,
         });
+        cx.notify();
+    }
+
+    /// A description from local rules over the matching examples: their sender, their
+    /// Jev category and their subject words. See `crate::smart_suggest`.
+    fn suggestion(&self, examples: &[Example]) -> Option<String> {
+        let matching: Vec<&Example> = examples.iter().filter(|e| e.matches).collect();
+        let texts: Vec<ExampleText> = matching
+            .iter()
+            .filter_map(|e| {
+                self.smart.texts.get(&e.message_id).cloned().or_else(|| {
+                    let thread = self.threads.iter().find(|t| t.id == e.thread_id)?;
+                    let message = thread.messages.iter().find(|m| m.id == e.message_id)?;
+                    Some(ExampleText::of(message))
+                })
+            })
+            .collect();
+        let categories: Vec<&str> = matching
+            .iter()
+            .filter_map(|e| self.triage.get(&e.thread_id).map(|t| t.category.name()))
+            .collect();
+        let category = categories
+            .first()
+            .copied()
+            .filter(|c| categories.len() == matching.len() && categories.iter().all(|x| x == c));
+        crate::smart_suggest::suggest(&texts.iter().collect::<Vec<_>>(), category)
+    }
+
+    /// `⌘⇧D` in the editor: put the suggested description into the field.
+    pub(super) fn suggest_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.smart.editor else {
+            return;
+        };
+        let Some(text) = self.suggestion(&editor.examples) else {
+            return;
+        };
+        let description = editor.description.clone();
+        description.update(cx, |input, cx| input.set_value(text, window, cx));
         cx.notify();
     }
 
@@ -1148,13 +1188,50 @@ impl Fax {
             ))
             .child(field(
                 "What mail is it? Jev reads this.",
-                boxed(
-                    Textarea::new(&editor.description)
-                        .appearance(false)
-                        .text_size(theme::TEXT_SMALL)
-                        .into_any_element(),
-                    px(0.),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(boxed(
+                        Textarea::new(&editor.description)
+                            .appearance(false)
+                            .text_size(theme::TEXT_SMALL)
+                            .into_any_element(),
+                        px(0.),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(theme::TEXT_MINI)
+                            .text_color(p.text_tertiary)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child("Fax can suggest a description from the examples."),
+                            )
+                            .child(
+                                div()
+                                    .id("smart-suggest")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .h_6()
+                                    .px_2()
+                                    .rounded(theme::RADIUS_6)
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.suggest_description(window, cx)
+                                    }))
+                                    .child(icon("sparkles", p.text_tertiary))
+                                    .child("Suggest"),
+                            )
+                            .child(kbd("⌘⇧D", p)),
+                    )
+                    .into_any_element(),
             ))
             .child(field(
                 "Examples",

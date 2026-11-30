@@ -308,7 +308,7 @@ pub fn decide(filter: &SmartFilter, probability: Option<f64>, may_hide: bool) ->
 }
 
 /// The address of a `From` value, in lower case.
-fn address(from: &str) -> String {
+pub fn address(from: &str) -> String {
     let from = from.trim();
     let inner = match (from.rfind('<'), from.rfind('>')) {
         (Some(start), Some(end)) if start < end => &from[start + 1..end],
@@ -319,7 +319,7 @@ fn address(from: &str) -> String {
 
 /// Domains of public mail providers. Anyone can have an address there, so for
 /// these domains only the exact address is a known sender.
-const PUBLIC_MAIL: [&str; 14] = [
+pub const PUBLIC_MAIL: [&str; 14] = [
     "gmail.com",
     "googlemail.com",
     "outlook.com",
