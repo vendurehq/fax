@@ -683,7 +683,7 @@ impl Composer {
                                 .h(CHIP_HEIGHT)
                                 .line_height(CHIP_HEIGHT)
                                 .text_size(theme::TEXT_SMALL)
-                                .when(state.invalid, |input| input.text_color(p.red))
+                                .when(state.invalid, |input| input.text_color(p.destructive_text))
                                 // A single-line input drops line breaks, so a
                                 // pasted list of lines becomes a list with commas.
                                 .on_paste(move |item, window, cx| {
@@ -718,11 +718,9 @@ impl Composer {
                 .max_w(px(440.))
                 .p(px(4.))
                 .occlude()
-                .rounded(theme::RADIUS_8)
-                .border_1()
-                .border_color(p.border_strong)
+                .rounded(theme::RADIUS_12)
                 .bg(p.menu)
-                .shadow_lg()
+                .shadow(p.overlay_shadow())
                 .children(popup.items.iter().enumerate().map(|(index, recipient)| {
                     div()
                         .id(("compose-suggestion", index))
@@ -790,9 +788,10 @@ impl Composer {
                 )
                 .child(
                     footer_button("compose-discard", "Discard")
-                        .bg(p.red)
-                        .border_color(p.red)
-                        .text_color(gpui_kit::white())
+                        .bg(p.destructive)
+                        .border_color(p.destructive)
+                        .shadow(p.control_shadow())
+                        .text_color(p.destructive_foreground)
                         .cursor_pointer()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Close)))
                         .test_support(),
@@ -818,16 +817,19 @@ impl Composer {
                     .map(|button| {
                         if ready {
                             button
-                                .bg(p.brand)
-                                .border_color(p.brand)
-                                .text_color(gpui_kit::white())
+                                .bg(p.primary)
+                                .border_color(p.primary)
+                                .shadow(p.control_shadow())
+                                .text_color(p.primary_text)
                                 .cursor_pointer()
-                                .hover(|style| style.bg(p.accent).border_color(p.accent))
+                                .hover(|style| style.bg(p.primary_hover).border_color(p.primary_hover))
                         } else {
+                            // A disabled button is the button at half opacity.
                             button
-                                .bg(p.hover)
-                                .border_color(p.border)
-                                .text_color(p.text_tertiary)
+                                .bg(p.primary)
+                                .border_color(p.primary)
+                                .text_color(p.primary_text)
+                                .opacity(0.5)
                         }
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
@@ -903,7 +905,7 @@ impl Render for Composer {
             .justify_center()
             .pt(px(96.))
             .pb(px(48.))
-            .bg(p.overlay)
+            .bg(p.scrim)
             .font_family(theme::FONT)
             .text_size(theme::TEXT_SMALL)
             .text_color(p.text)
@@ -919,10 +921,8 @@ impl Render for Composer {
                     .h(px(640.))
                     .max_h_full()
                     .rounded(theme::RADIUS_12)
-                    .border_1()
-                    .border_color(p.border_strong)
                     .bg(p.elevated)
-                    .shadow_lg()
+                    .shadow(p.overlay_shadow())
                     .overflow_hidden()
                     .child(header)
                     .child(body)
