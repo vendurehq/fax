@@ -28,7 +28,7 @@ const STEPS: [&str; 6] = [
     "Enable the Gmail API.",
     "Configure the OAuth consent screen. Use Internal for a Google Workspace organization. \
      Use External in testing for a personal account, and add your address as a test user.",
-    "Add the scopes gmail.modify and gmail.settings.basic to the consent screen.",
+    "Add the scopes gmail.modify, gmail.settings.basic and userinfo.profile to the consent screen.",
     "Create an OAuth client ID of type Desktop app.",
     "Paste its client ID and client secret here.",
 ];
@@ -409,6 +409,7 @@ mod tests {
             "test user",
             "gmail.modify",
             "gmail.settings.basic",
+            "userinfo.profile",
             "Desktop app",
         ] {
             assert!(text.contains(part), "{part}");

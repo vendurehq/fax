@@ -18,7 +18,9 @@ use crate::net;
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Read, label, archive and send. It does not permit permanent deletion.
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+/// `userinfo.profile` gives the photo of the account.
+const SCOPE: &str =
+    "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/userinfo.profile";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The keychain entry of the refresh token. A test build has none, so that no test
