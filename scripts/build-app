@@ -1,0 +1,97 @@
+#!/bin/sh
+# Build Fax.app: a release binary in an app bundle, signed. See README.md.
+#
+#   scripts/build-app [--out <dir>]
+#
+# The default <dir> is dist/ in the repository. Variables:
+#
+#   FAX_GOOGLE_CLIENT_ID, FAX_GOOGLE_CLIENT_SECRET
+#       The Google OAuth client that the build carries. Without them, the
+#       app shows the setup screen at the first start.
+#   FAX_BUNDLE_ID       The bundle identifier. Default: io.vendure.fax.
+#   FAX_VERSION         The version in Info.plist. Default: the version in Cargo.toml.
+#   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain.
+#                       Without it, the script signs ad hoc.
+#   FAX_NOTARY_PROFILE  A keychain profile of `xcrun notarytool store-credentials`.
+#                       With it and FAX_SIGN_IDENTITY, the script notarizes the app
+#                       and staples the ticket.
+#
+# The script never prints the values of the Google client. It prints "set" or
+# "not set".
+
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="$root/dist"
+while [ $# -gt 0 ]; do
+    case $1 in
+        --out) shift; out=$1 ;;
+        *) echo "usage: scripts/build-app [--out <dir>]" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+bundle_id=${FAX_BUNDLE_ID:-io.vendure.fax}
+version=${FAX_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)}
+state() { if [ -n "$(printenv "$1" || true)" ]; then echo set; else echo "not set"; fi; }
+echo "FAX_GOOGLE_CLIENT_ID: $(state FAX_GOOGLE_CLIENT_ID)"
+echo "FAX_GOOGLE_CLIENT_SECRET: $(state FAX_GOOGLE_CLIENT_SECRET)"
+if [ "$(state FAX_GOOGLE_CLIENT_ID)" != "$(state FAX_GOOGLE_CLIENT_SECRET)" ]; then
+    echo "Set both FAX_GOOGLE_CLIENT_ID and FAX_GOOGLE_CLIENT_SECRET, or neither." >&2
+    exit 1
+fi
+echo "Bundle id: $bundle_id, version $version"
+
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release --locked --manifest-path "$root/Cargo.toml"
+
+app="$out/Fax.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$root/target/release/fax-mail" "$app/Contents/MacOS/Fax"
+cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
+icon_key=""
+if [ -f "$root/assets/Fax.icns" ]; then
+    cp "$root/assets/Fax.icns" "$app/Contents/Resources/Fax.icns"
+    icon_key="<key>CFBundleIconFile</key><string>Fax</string>"
+fi
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Fax</string>
+    <key>CFBundleExecutable</key><string>Fax</string>
+    <key>CFBundleIdentifier</key><string>$bundle_id</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>Fax</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    $icon_key
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>Copyright Vendure GmbH. Apache License 2.0.</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$app/Contents/Info.plist"
+
+if [ -n "${FAX_SIGN_IDENTITY:-}" ]; then
+    codesign --force --options runtime --timestamp --sign "$FAX_SIGN_IDENTITY" "$app"
+else
+    echo "FAX_SIGN_IDENTITY: not set. Ad hoc signature."
+    codesign --force --sign - "$app"
+fi
+codesign --verify --strict --verbose=2 "$app"
+
+if [ -n "${FAX_SIGN_IDENTITY:-}" ] && [ -n "${FAX_NOTARY_PROFILE:-}" ]; then
+    zip="$out/Fax.zip"
+    rm -f "$zip"
+    ditto -c -k --keepParent "$app" "$zip"
+    xcrun notarytool submit "$zip" --keychain-profile "$FAX_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$app"
+    rm -f "$zip"
+fi
+echo "$app"

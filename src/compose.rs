@@ -1242,33 +1242,33 @@ mod tests {
     #[test]
     fn reads_and_writes_addresses() {
         assert_eq!(
-            split_addresses("a@x.io, \"Lee, Ann\" <ann@x.io>; <b,c@x.io>\nrest"),
-            ["a@x.io", " \"Lee, Ann\" <ann@x.io>", " <b,c@x.io>", "rest"]
+            split_addresses("a@example.com, \"Lee, Ann\" <ann@example.com>; <b,c@example.com>\nrest"),
+            ["a@example.com", " \"Lee, Ann\" <ann@example.com>", " <b,c@example.com>", "rest"]
         );
-        assert_eq!(parse_address(" a@x.io "), Some(recipient("", "a@x.io")));
+        assert_eq!(parse_address(" a@example.com "), Some(recipient("", "a@example.com")));
         assert_eq!(
-            parse_address("Ann Lee <ann@x.io>"),
-            Some(recipient("Ann Lee", "ann@x.io"))
+            parse_address("Ann Lee <ann@example.com>"),
+            Some(recipient("Ann Lee", "ann@example.com"))
         );
         assert_eq!(
-            parse_address("\"Lee, Ann\" <ann@x.io>"),
-            Some(recipient("Lee, Ann", "ann@x.io"))
+            parse_address("\"Lee, Ann\" <ann@example.com>"),
+            Some(recipient("Lee, Ann", "ann@example.com"))
         );
         for bad in [
             "ann",
             "ann@x",
-            "a b@x.io",
-            "a@x.io.",
+            "a b@example.com",
+            "a@example.com.",
             "Ann <ann>",
-            "a@@x.io",
+            "a@@example.com",
         ] {
             assert_eq!(parse_address(bad), None, "{bad}");
         }
-        assert_eq!(address(&recipient("", "a@x.io")), "a@x.io");
-        assert_eq!(address(&recipient("Ann Lee", "a@x.io")), "Ann Lee <a@x.io>");
+        assert_eq!(address(&recipient("", "a@example.com")), "a@example.com");
+        assert_eq!(address(&recipient("Ann Lee", "a@example.com")), "Ann Lee <a@example.com>");
         assert_eq!(
-            address(&recipient("Lee, \"Ann\"", "a@x.io")),
-            "\"Lee, \\\"Ann\\\"\" <a@x.io>"
+            address(&recipient("Lee, \"Ann\"", "a@example.com")),
+            "\"Lee, \\\"Ann\\\"\" <a@example.com>"
         );
     }
 
@@ -1332,10 +1332,10 @@ mod tests {
         assert!(to_chips(cx).is_empty());
 
         // A list of addresses becomes several chips.
-        input(cx, window, "a@x.io; \"Lee, Bo\" <bo@y.io>, ");
+        input(cx, window, "a@example.com; \"Lee, Bo\" <bo@example.org>, ");
         assert_eq!(
             to_chips(cx),
-            [recipient("", "a@x.io"), recipient("Lee, Bo", "bo@y.io")]
+            [recipient("", "a@example.com"), recipient("Lee, Bo", "bo@example.org")]
         );
 
         // Arrow keys move through the suggestions and Enter accepts one.
@@ -1410,19 +1410,19 @@ mod tests {
         assert!(shown(cx, window, "compose-show-bcc"));
         click(cx, window, "compose-show-cc");
         assert!(cx.read(|cx| composer.read(cx).fields[1].shown));
-        input(cx, window, "Cc Person <cc@x.io>,");
+        input(cx, window, "Cc Person <cc@example.com>,");
         press(cx, window, "cmd-shift-b");
         assert!(cx.read(|cx| composer.read(cx).fields[2].shown));
         assert!(!shown(cx, window, "compose-show-bcc"));
-        input(cx, window, "bcc@x.io");
+        input(cx, window, "bcc@example.com");
 
         press(cx, window, "cmd-enter");
         assert_eq!(
             *events.borrow(),
             [ComposerEvent::Send(Outgoing {
                 to: vec!["Ann Lee <ann@example.com>".into()],
-                cc: vec!["Cc Person <cc@x.io>".into()],
-                bcc: vec!["bcc@x.io".into()],
+                cc: vec!["Cc Person <cc@example.com>".into()],
+                bcc: vec!["bcc@example.com".into()],
                 subject: "Hello".into(),
                 text: "Hi there\n\n-- \nAnn Lee".into(),
                 html: "<p style=\"margin:0 0 12px\">Hi there</p><br><div><p>Ann Lee</p></div>"

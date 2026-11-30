@@ -131,7 +131,14 @@ fn main() {
                 .ok()
                 .and_then(|_| oauth::stored_refresh_token());
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::Fax::new(config, refresh_token, window, cx))
+                cx.new(|cx| {
+                    let setup = config.is_err();
+                    let mut fax = ui::Fax::new(config, refresh_token, window, cx);
+                    if setup {
+                        fax.open_setup(window, cx);
+                    }
+                    fax
+                })
             })
             .expect("the window opens");
         }

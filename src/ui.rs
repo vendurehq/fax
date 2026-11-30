@@ -41,6 +41,7 @@ mod respond;
 pub mod scenes;
 mod search;
 mod select;
+mod setup;
 
 use actions::{Kind, Tip};
 
@@ -313,6 +314,8 @@ pub struct Fax {
     label_edit: Option<label_edit::Dialog>,
     filter_list: Option<filter_list::FilterList>,
     search: search::Search,
+    /// The setup screen and the Jev dialog.
+    setup: setup::Setup,
     /// The attachments of the open thread.
     files: files::Files,
     /// Demo mode: all fixture threads. A view shows those that have its label.
@@ -398,6 +401,7 @@ impl Fax {
             label_edit: None,
             filter_list: None,
             search: search::Search::default(),
+            setup: setup::Setup::default(),
             files: files::Files::default(),
             fixture: None,
             hovered: None,
@@ -2074,6 +2078,9 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && key == "," && self.gmail.is_some() {
+            return self.open_jev(window, cx);
+        }
         if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() {
             self.select_all(cx);
             return cx.stop_propagation();
@@ -2150,6 +2157,9 @@ impl Fax {
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.setup.jev_is_open() {
+            return self.close_jev(window, cx);
+        }
         if self.label_edit.is_some() {
             return self.close_label_dialog(window, cx);
         }
@@ -2603,6 +2613,16 @@ impl Fax {
     }
 
     fn render_welcome(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let status = div().text_color(p.text_tertiary).child(self.status.clone());
+        if let Err(problem) = &self.config {
+            return div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Drag)
+                .child(self.render_setup(problem, p, cx).child(status));
+        }
         let column = div()
             .flex()
             .flex_col()
@@ -2625,39 +2645,14 @@ impl Fax {
                     .font_weight(theme::WEIGHT_MEDIUM)
                     .child("Sign in to Fax"),
             );
-        let column = match &self.config {
-            Ok(_) => column.child(
-                primary_button("sign-in", "Continue with Google", p)
-                    .h_10()
-                    .w(px(280.))
-                    .justify_center()
-                    .rounded(theme::RADIUS_8)
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
-            ),
-            Err(problem) => column
-                .child(
-                    div()
-                        .text_center()
-                        .text_color(p.text_tertiary)
-                        .child(format!("{problem}, then start Fax again.")),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .p_3()
-                        .rounded(theme::RADIUS_8)
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.panel)
-                        .font_family(theme::MONO)
-                        .font_features(theme::mono_features())
-                        .text_size(theme::TEXT_MINI)
-                        .text_color(p.text_secondary)
-                        .child(
-                            "{\n  \"google_client_id\": \"…\",\n  \"google_client_secret\": \"…\",\n  \"typesafe_api_key\": \"…\"\n}",
-                        ),
-                ),
-        };
+        let column = column.child(
+            primary_button("sign-in", "Continue with Google", p)
+                .h_10()
+                .w(px(280.))
+                .justify_center()
+                .rounded(theme::RADIUS_8)
+                .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
+        );
         div()
             .flex()
             .flex_col()
@@ -2665,7 +2660,7 @@ impl Fax {
             .items_center()
             .justify_center()
             .window_control_area(WindowControlArea::Drag)
-            .child(column.child(div().text_color(p.text_tertiary).child(self.status.clone())))
+            .child(column.child(status))
     }
 
     /// The icon of the active view is the brand mark.
@@ -2723,11 +2718,11 @@ impl Fax {
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let account = self.me.split('@').next().unwrap_or_default().to_string();
         let status = if !self.queued.is_empty() {
-            format!("Jev sorts {} threads…", self.queued.len()).into()
-        } else if matches!(&self.config, Ok(config) if config.typesafe_api_key.is_none()) {
-            "Add typesafe_api_key to sort mail".into()
+            format!("Jev sorts {} threads…", self.queued.len()).into_any_element()
+        } else if self.jev_key().is_none() {
+            self.render_jev_off(p, cx).into_any_element()
         } else {
-            self.status.clone()
+            self.status.clone().into_any_element()
         };
         div()
             .flex()
@@ -2830,6 +2825,12 @@ impl Fax {
                             .text_color(p.text_tertiary)
                             .child(status),
                     )
+                    .child(with_tip(
+                        icon_button("jev-key", "key-round", p)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_jev(window, cx))),
+                        "Jev key",
+                        "⌘,",
+                    ))
                     .child(with_tip(
                         icon_button("filters-open", "funnel", p).on_click(
                             cx.listener(|this, _, window, cx| this.open_filters(window, cx)),
@@ -3342,6 +3343,7 @@ impl Render for Fax {
                 && self.compose.is_none()
                 && self.picker.is_none()
                 && self.files.picker.is_none()
+                && !self.setup.jev_is_open()
                 && self.label_edit.is_none()
                 && self.filter_list.is_none()
                 && self.selection.is_empty();
@@ -3388,6 +3390,7 @@ impl Render for Fax {
             .children(self.render_notice(p, cx))
             .children(self.render_labels(p, cx))
             .children(self.render_files(p, cx))
+            .children(self.render_jev(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
@@ -3457,6 +3460,7 @@ mod tests {
             google_client_id: "id".into(),
             google_client_secret: "secret".into(),
             typesafe_api_key: None,
+            jev_key_from: None,
         }
     }
 
@@ -5622,5 +5626,84 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    // ---- setup and Jev key ----
+
+    fn jev_key(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<crate::config::KeySource> {
+        cx.update(|cx| fax.read(cx).jev_key())
+    }
+
+    #[gpui_kit::test]
+    fn cmd_comma_adds_and_removes_the_jev_key_in_demo_mode(cx: &mut TestAppContext) {
+        use crate::config::KeySource;
+        let (window, fax) = inbox(cx, true);
+        assert_eq!(jev_key(cx, &fax), None);
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| window.input("ts_demo_0000", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        assert_eq!(jev_key(cx, &fax), Some(KeySource::Keychain));
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.setup.jev_is_open());
+            assert_eq!(fax.status, "Jev key saved");
+        });
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("jev-remove", cx)
+        })
+            .unwrap();
+        assert_eq!(jev_key(cx, &fax), None);
+        press(cx, window, "cmd-,");
+        press(cx, window, "escape");
+        cx.update(|cx| assert!(!fax.read(cx).setup.jev_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn a_test_build_keeps_the_jev_key_out_of_the_keychain(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| window.input("ts_demo_0000", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        assert_eq!(jev_key(cx, &fax), None);
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.status.starts_with("Key not saved"), "{}", fax.status);
+            assert!(fax.setup.jev_is_open());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_setup_screen_saves_no_file_in_a_test_build(cx: &mut TestAppContext) {
+        let (window, fax) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut fax = Fax::new(Err("No Google OAuth client".into()), None, window, cx);
+                    fax.open_setup(window, cx);
+                    fax
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("123-abc.apps.googleusercontent.com", cx);
+        })
+        .unwrap();
+        press(cx, window, "tab");
+        cx.update_window(window, |_, window, cx| window.input("demo-secret", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.config.is_err());
+            assert!(fax.status.starts_with("Not saved: A test build"), "{}", fax.status);
+        });
     }
 }
