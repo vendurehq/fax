@@ -120,6 +120,26 @@ pub fn open_raw(reference: DraftRef, raw: &str) -> Opened {
     }
 }
 
+/// The raw message of a draft without the `X-Fax-Draft` header, for a send of the
+/// draft as it is. The header is for the drafts of Fax only.
+pub fn without_marker(raw: &str) -> String {
+    let (head, rest) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+    let mut kept = Vec::new();
+    let mut marker = false;
+    for line in head.split("\r\n") {
+        // A line that starts with a space or a tab continues the header above it.
+        if !line.starts_with([' ', '\t']) {
+            marker = line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case(MARKER));
+        }
+        if !marker {
+            kept.push(line);
+        }
+    }
+    format!("{}\r\n\r\n{rest}", kept.join("\r\n"))
+}
+
 /// The JSON of a draft for `create`, `update` and `send`, without its message.
 fn body(id: Option<&str>, thread_id: Option<&str>) -> Value {
     let mut message = json!({});
@@ -270,6 +290,44 @@ impl Gmail {
         Ok(None)
     }
 
+    /// The draft `id` with its raw message (60 units). `None` when Gmail has no such
+    /// draft: it was sent or deleted.
+    pub fn raw_draft(&self, id: &str) -> Result<Option<(DraftRef, String)>> {
+        let got: Result<Value> = self.get(DRAFT_GET_FULL, &format!("/drafts/{id}"), &[("format", "raw")]);
+        let draft = match got {
+            Ok(draft) => draft,
+            Err(error) if not_found(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let reference = parse_ref(&draft).ok_or_else(|| anyhow::anyhow!("draft without id"))?;
+        let raw = draft["message"]["raw"]
+            .as_str()
+            .and_then(super::decode_data)
+            .ok_or_else(|| anyhow::anyhow!("draft without a raw message"))?;
+        Ok(Some((reference, String::from_utf8_lossy(&raw).into_owned())))
+    }
+
+    /// `drafts.send` (100 units) of the draft `id` with the raw message `raw`, as an
+    /// upload. A send of a draft with its `id` only is not in the API reference, so
+    /// the message goes with it.
+    pub fn send_raw_draft(&self, id: &str, raw: &str, thread_id: Option<&str>) -> Result<()> {
+        if raw.contains(super::UPLOAD) {
+            anyhow::bail!("The message cannot go as an upload");
+        }
+        if raw.len() > super::MAX_MESSAGE {
+            anyhow::bail!("The message is too large for Gmail");
+        }
+        let metadata = body(Some(id), thread_id);
+        let body = format!(
+            "--{upload}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
+             --{upload}\r\nContent-Type: message/rfc822\r\n\r\n{raw}\r\n--{upload}--\r\n",
+            upload = super::UPLOAD
+        );
+        self.upload::<Value>(Call::now(DRAFT_SEND), false, "/drafts/send", body.into_bytes())
+            .map(|_| ())
+            .map_err(may_have_sent)
+    }
+
     /// The number of drafts, from the label `DRAFT` (1 unit).
     pub fn draft_count(&self) -> Result<usize> {
         let label: Value = self.get_with(
@@ -316,6 +374,16 @@ mod tests {
             body(Some("r1"), Some("t1")),
             json!({"id": "r1", "message": {"threadId": "t1"}})
         );
+    }
+
+    #[test]
+    fn a_scheduled_send_has_no_marker_header() {
+        let raw = "From: me@example.com\r\nx-fax-draft: v=1; token=abc;\r\n kind=reply\r\nSubject: Hi\r\n\r\nBody\r\nX-Fax-Draft: text of the body\r\n";
+        assert_eq!(
+            without_marker(raw),
+            "From: me@example.com\r\nSubject: Hi\r\n\r\nBody\r\nX-Fax-Draft: text of the body\r\n"
+        );
+        assert_eq!(without_marker("Subject: Hi\r\n\r\n"), "Subject: Hi\r\n\r\n");
     }
 
     #[test]

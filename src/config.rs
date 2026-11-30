@@ -44,6 +44,8 @@ struct File {
     typesafe_api_key: Option<String>,
     /// `false` turns the automatic update check off.
     check_for_updates: Option<bool>,
+    /// The Undo Send hold in seconds. 0 is off. See `crate::hold`.
+    undo_send_seconds: Option<u64>,
 }
 
 /// A secret in the keychain. Tests use a fake, so that no test reaches the
@@ -247,6 +249,21 @@ pub fn save_update_check(on: bool) -> Result<()> {
     write_fields(&path(), &[("check_for_updates", Some(on.into()))])
 }
 
+/// The Undo Send hold in seconds, from `config.json`. A test build reads no file
+/// of the user and gets the default.
+pub fn undo_send_seconds() -> u64 {
+    let value = if cfg!(test) { None } else { read(&path()).undo_send_seconds };
+    crate::hold::seconds(value)
+}
+
+/// Save the Undo Send hold in `config.json`. A test build writes no file of the user.
+pub fn save_undo_send(seconds: u64) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("undo_send_seconds", Some(seconds.into()))])
+}
+
 /// Write the client id, and remove a client secret of an older version.
 fn write_client(path: &Path, id: &str) -> Result<()> {
     write_fields(
@@ -341,6 +358,7 @@ mod tests {
             google_client_secret: secret.map(Into::into),
             typesafe_api_key: key.map(Into::into),
             check_for_updates: None,
+            undo_send_seconds: None,
         }
     }
 
@@ -499,7 +517,7 @@ mod tests {
     }
 
     const OLD: &str = r#"{ "google_client_id": "file-id", "google_client_secret": "file-secret",
-        "typesafe_api_key": "file-key", "check_for_updates": false }"#;
+        "typesafe_api_key": "file-key", "check_for_updates": false, "undo_send_seconds": 20 }"#;
 
     #[test]
     fn the_client_is_saved_for_the_user_only_and_keeps_the_other_fields() {
@@ -518,6 +536,7 @@ mod tests {
         assert_eq!(config.client_from, KeySource::Keychain);
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(read(&path).check_for_updates, Some(false));
+        assert_eq!(read(&path).undo_send_seconds, Some(20));
         assert_eq!(mode(&path), 0o600);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -569,6 +588,7 @@ mod tests {
         assert_eq!(after.client_from, KeySource::Keychain);
         assert_eq!(after.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(read(&path).check_for_updates, Some(false));
+        assert_eq!(read(&path).undo_send_seconds, Some(20));
 
         // A second start changes nothing.
         let unchanged = std::fs::read_to_string(&path).unwrap();
@@ -626,7 +646,15 @@ mod tests {
         let (dir, path) = temp_config();
         let keychain = Fake::default();
         save_client_to(&path, &keychain, "file-id", "file-secret").unwrap();
-        write_fields(&path, &[("typesafe_api_key", Some("file-key".into()))]).unwrap();
+        write_fields(
+            &path,
+            &[
+                ("typesafe_api_key", Some("file-key".into())),
+                ("check_for_updates", Some(false.into())),
+                ("undo_send_seconds", Some(20.into())),
+            ],
+        )
+        .unwrap();
 
         let refused = Fake { fail: true, ..Fake::default() };
         *refused.value.borrow_mut() = Some("file-secret".into());
@@ -637,6 +665,8 @@ mod tests {
         assert_eq!(keychain.get(), None);
         assert_eq!(loaded(&path, &keychain).err().unwrap(), "No Google OAuth client");
         assert_eq!(read(&path).typesafe_api_key.as_deref(), Some("file-key"));
+        assert_eq!(read(&path).check_for_updates, Some(false));
+        assert_eq!(read(&path).undo_send_seconds, Some(20));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -667,9 +697,26 @@ mod tests {
     }
 
     #[test]
+    fn the_undo_send_setting_keeps_the_other_fields() {
+        let (dir, path) = temp_config();
+        let keychain = Fake::default();
+        assert_eq!(read(&path).undo_send_seconds, None);
+        save_client_to(&path, &keychain, "id", "secret").unwrap();
+        write_fields(&path, &[("undo_send_seconds", Some(0.into()))]).unwrap();
+        assert_eq!(read(&path).undo_send_seconds, Some(0));
+        assert_eq!(crate::hold::seconds(read(&path).undo_send_seconds), 0);
+        assert_eq!(client(&loaded(&path, &keychain)), pair("id", "secret"));
+        std::fs::write(&path, r#"{ "undo_send_seconds": "ten" }"#).unwrap();
+        assert_eq!(read(&path).undo_send_seconds, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_test_build_writes_no_user_file_and_has_no_keychain() {
         assert!(save_update_check(false).is_err());
         assert!(checks_updates());
+        assert!(save_undo_send(30).is_err());
+        assert_eq!(undo_send_seconds(), 10);
         assert!(save_client("id", "secret").is_err());
         assert!(remove_client().is_err());
         assert!(keychain().is_err());

@@ -36,16 +36,20 @@ mod bulk;
 mod drafts;
 mod files;
 mod filter_list;
+pub(crate) mod from;
 mod label_edit;
 mod labels;
+pub(crate) mod later;
 mod respond;
 pub mod scenes;
+mod scheduled;
 mod search;
 mod select;
 mod smart;
 mod smart_log;
 mod setup;
 mod setup_file;
+mod undo_send;
 mod update;
 
 use actions::{Kind, Tip};
@@ -101,6 +105,8 @@ enum View {
     Search(String),
     /// The matches of a smart filter in the first page of the inbox, by filter id.
     Smart(u32),
+    /// The messages that Fax sends later. See `scheduled`.
+    Scheduled,
 }
 
 impl View {
@@ -302,6 +308,12 @@ pub struct Fax {
     contacts: Rc<OnceCell<Contacts>>,
     /// The default Gmail signature.
     signature: Option<Signature>,
+    /// The send-as addresses of the account.
+    aliases: Vec<crate::gmail::Alias>,
+    /// The From address that the user chose in the reply box of the open thread.
+    reply_from: Option<String>,
+    /// The open list of the From addresses of the reply box.
+    reply_picker: Option<from::Picker>,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -337,6 +349,7 @@ pub struct Fax {
     /// Demo mode: the messages that the app would send. See `record`.
     outbox: Vec<String>,
     drafts: drafts::Drafts,
+    scheduled: scheduled::Scheduled,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -352,10 +365,12 @@ impl Fax {
             cx.subscribe_in(&reply, window, |this, _, event: &EditorEvent, window, cx| {
                 match event {
                     EditorEvent::Send => this.send_reply(cx),
+                    EditorEvent::Later => this.open_reply_later(window, cx),
                     EditorEvent::Escape => this.escape(window, cx),
                     EditorEvent::Output(parts) => {
+                        let at = this.scheduled.reply_at.take();
                         if let Some((reply, thread)) = this.take_reply(parts.clone(), window, cx) {
-                            this.send_reply_box(reply, thread, cx);
+                            this.send_reply_box(reply, thread, at, cx);
                         }
                     }
                     EditorEvent::Snapshot(parts) => this.reply_snapshot(parts.clone(), cx),
@@ -404,6 +419,9 @@ impl Fax {
             compose: None,
             contacts: Rc::default(),
             signature: None,
+            aliases: Vec::new(),
+            reply_from: None,
+            reply_picker: None,
             web: None,
             images: false,
             removed: Arc::default(),
@@ -424,6 +442,7 @@ impl Fax {
             hovered: None,
             outbox: Vec::new(),
             drafts: drafts::Drafts::default(),
+            scheduled: scheduled::Scheduled::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -475,19 +494,23 @@ impl Fax {
             self.contacts.set(saved).ok();
         }
         self.sync(cx);
-        self.load_signature(gmail, cx);
+        self.load_aliases(gmail, cx);
+        self.drafts.undo_send = crate::config::undo_send_seconds();
+        self.drafts.held = crate::hold::Records::load();
+        self.unsent_at_start(cx);
+        self.load_schedule(cx);
     }
 
-    /// Load the signature. It is cheap and only helps the composer, so it
-    /// loads apart from the sync.
-    fn load_signature(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
+    /// Load the send-as addresses and their signatures. It is cheap and only helps
+    /// the composer, so it loads apart from the sync.
+    fn load_aliases(&mut self, gmail: Arc<Gmail>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { gmail.signature() })
+                .spawn(async move { gmail.aliases() })
                 .await;
             this.update(cx, |this, cx| match result {
-                Ok(signature) => this.set_signature(signature, cx),
+                Ok(aliases) => this.set_aliases(aliases, cx),
                 Err(error) => this.set_status(format!("No signature: {error}"), cx),
             })
             .ok();
@@ -554,6 +577,7 @@ impl Fax {
                 .view
                 .update(cx, |composer, cx| composer.set_signature(signature, cx));
         }
+        let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.set_signature(signature, cx));
     }
@@ -572,7 +596,10 @@ impl Fax {
         self.smart = smart::Smart::default();
         self.gmail = None;
         self.clear_drafts();
+        self.clear_schedule();
         self.me.clear();
+        self.aliases.clear();
+        self.reply_from = None;
         self.user_labels.clear();
         self.view = View::Inbox;
         self.loaded = INBOX.into();
@@ -1366,6 +1393,9 @@ impl Fax {
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
         self.selection.clear();
+        if self.view == View::Scheduled {
+            self.load_summaries(cx);
+        }
         if self.view.source() != self.loaded {
             self.open_source(cx);
         }
@@ -1385,6 +1415,7 @@ impl Fax {
             View::All => "All Mail".into(),
             View::Search(query) => format!("Search: {query}").into(),
             View::Smart(id) => self.filter_name(*id),
+            View::Scheduled => "Scheduled".into(),
             View::Label(id) => SYSTEM_VIEWS
                 .iter()
                 .find(|(system, ..)| system == id)
@@ -1601,6 +1632,9 @@ impl Fax {
     // ---- list ----
 
     fn rows(&self) -> Vec<Row> {
+        if self.view == View::Scheduled {
+            return Vec::new();
+        }
         let data: HashMap<&str, usize> = self
             .threads
             .iter()
@@ -1663,7 +1697,7 @@ impl Fax {
                 });
                 vec![(Group::Smart(id), matches)]
             }
-            View::Label(_) | View::All | View::Search(_) => unreachable!("handled above"),
+            View::Label(_) | View::All | View::Search(_) | View::Scheduled => unreachable!("handled above"),
         };
         let mut rows = Vec::new();
         for (group, threads) in groups {
@@ -1680,6 +1714,9 @@ impl Fax {
     fn count(&self, view: &View) -> usize {
         if *view == drafts::view() {
             return self.drafts.count;
+        }
+        if *view == View::Scheduled {
+            return self.scheduled.schedule.entries().len();
         }
         if self.loaded != INBOX {
             return 0;
@@ -1703,7 +1740,7 @@ impl Fax {
         self.threads
             .iter()
             .filter(|thread| match (view, self.triage.get(&thread.id)) {
-                (View::Label(_) | View::All | View::Search(_) | View::Inbox | View::Smart(_), _) => {
+                (View::Label(_) | View::All | View::Search(_) | View::Inbox | View::Smart(_) | View::Scheduled, _) => {
                     false
                 }
                 (View::Action, Some(triage)) => triage.needs_action(),
@@ -1729,7 +1766,9 @@ impl Fax {
         self.close_reply(cx);
         self.selected = Some(id.to_string());
         self.images = false;
-        let signature = self.signature.clone();
+        self.reply_from = None;
+        self.reply_picker = None;
+        let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.reply_files = attach::FileList::default();
@@ -1980,14 +2019,16 @@ impl Fax {
             return None;
         };
         let quote = self.reply.read(cx).quote().cloned();
+        let files = self.reply_files.take();
         let reply = drafts::reply_message(
             thread.last(),
             &self.my_addresses(),
+            self.reply_alias(thread.last()),
             parts,
             quote.as_ref(),
-            self.reply_files.take(),
+            files,
         );
-        let signature = self.signature.clone();
+        let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.focus.focus(window, cx);
@@ -2018,8 +2059,10 @@ impl Fax {
         });
         let signature = self.signature.clone();
         let demo = self.fixture.is_some();
+        let aliases = self.aliases.clone();
         let view = cx.new(|cx| {
             let mut composer = Composer::new(suggest, signature, window, cx);
+            composer.set_aliases(aliases, cx);
             if demo {
                 composer.set_demo();
             }
@@ -2027,7 +2070,11 @@ impl Fax {
         });
         let events = cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
             ComposerEvent::Send(message) => {
-                this.send_composed(view.clone(), message.clone(), window, cx)
+                this.send_composed(view.clone(), message.clone(), None, window, cx)
+            }
+            ComposerEvent::Later => this.open_composer_later(window, cx),
+            ComposerEvent::Schedule(message, at) => {
+                this.send_composed(view.clone(), message.clone(), Some(*at), window, cx)
             }
             ComposerEvent::Close => this.close_composer(cx),
             ComposerEvent::Changed => this.composer_changed(cx),
@@ -2062,7 +2109,8 @@ impl Fax {
         &mut self,
         view: Entity<Composer>,
         message: Outgoing,
-        _: &mut Window,
+        at: Option<i64>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(compose) = self.compose.as_mut().filter(|compose| compose.view == view) else {
@@ -2072,7 +2120,11 @@ impl Fax {
             return;
         }
         compose.sending = true;
-        self.send_composer(message, cx);
+        self.send_composer(message, at, cx);
+        // Undo Send and Send later close the composer at once.
+        if self.compose.is_none() {
+            self.focus.focus(window, cx);
+        }
     }
 
     // ---- keyboard ----
@@ -2091,6 +2143,10 @@ impl Fax {
         }
         if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() {
             return self.attach_to_reply(window, cx);
+        }
+        if modifiers.platform && modifiers.shift && key == "f" && self.compose.is_none() && self.selected.is_some() {
+            self.toggle_reply_from(window, cx);
+            return cx.stop_propagation();
         }
         if key == "escape" {
             return self.escape(window, cx);
@@ -2118,6 +2174,13 @@ impl Fax {
             }
             return cx.stop_propagation();
         }
+        if self.scheduled_key(key, window, cx) {
+            return cx.stop_propagation();
+        }
+        // The Scheduled view shows no thread, so the keys of a thread do nothing.
+        if self.view == View::Scheduled && !matches!((key, modifiers.shift), ("c" | "/" | "z", false)) {
+            return;
+        }
         // In the Drafts view, `#` discards the drafts and Enter opens the draft.
         if self.view == drafts::view() && key == "#" && !modifiers.shift {
             let threads = if self.selection.is_empty() {
@@ -2137,6 +2200,9 @@ impl Fax {
         }
         if self.smart.log_view.is_some() {
             self.log_key(key, cx);
+            return cx.stop_propagation();
+        }
+        if !modifiers.shift && self.reopen_key(key, window, cx) {
             return cx.stop_propagation();
         }
         if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
@@ -2209,6 +2275,9 @@ impl Fax {
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_later(window, cx) {
+            return;
+        }
         if self.discard_asked() {
             return self.cancel_discard(cx);
         }
@@ -2421,7 +2490,7 @@ fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> 
 
 // ---- rendering ----
 
-fn icon(name: &str, color: Hsla) -> Icon {
+pub(crate) fn icon(name: &str, color: Hsla) -> Icon {
     Icon::empty()
         .path(format!("icons/{name}.svg"))
         .size_4()
@@ -2939,14 +3008,17 @@ impl Fax {
                     .child(self.nav_item(View::Action, group_icon(Group::Action, p), p, cx))
                     .child(self.nav_item(View::Rest, group_icon(Group::Rest, p), p, cx))
                     .child(div().flex_none().h_2())
-                    .children(SYSTEM_VIEWS.iter().map(|(id, _, icon_name)| {
-                        self.nav_item(
+                    .children(SYSTEM_VIEWS.iter().enumerate().flat_map(|(index, (id, _, icon_name))| {
+                        let item = self.nav_item(
                             View::Label(id.to_string()),
                             icon(icon_name, self.nav_icon_color(&View::Label(id.to_string()), p))
                                 .into_any_element(),
                             p,
                             cx,
-                        )
+                        );
+                        // Scheduled comes after Drafts.
+                        let scheduled = (index == 1).then(|| self.render_scheduled_nav(p, cx)).flatten();
+                        std::iter::once(item).chain(scheduled)
                     }))
                     .child(self.nav_item(
                         View::All,
@@ -3286,6 +3358,9 @@ impl Fax {
                     ),
             )
             .children(self.render_smart_banner(p, cx));
+        if self.view == View::Scheduled {
+            return self.render_scheduled_list(column, p, cx);
+        }
         // A row without data shows as a loading row. Before the list arrives, an empty
         // view shows loading rows too, and so does the end of the list while its next
         // page is listed.
@@ -3324,10 +3399,27 @@ impl Fax {
         if let Some(panel) = self.render_selection(p, cx) {
             return pane.child(panel);
         }
+        if self.view == View::Scheduled {
+            return pane.child(self.render_scheduled_detail(p, cx));
+        }
         let Some(thread) = self.selected_thread() else {
             return pane.child(empty_state("mail", "No conversation selected", p));
         };
         let last = thread.last();
+        let reply_from_list = self.reply_picker.as_ref().map(|picker| {
+            div().flex().px(px(10.)).pb(px(4.)).child(
+                from::list(
+                    "reply-from-list",
+                    &self.aliases,
+                    picker,
+                    p,
+                    cx,
+                    Self::pick_reply_from,
+                    Self::reply_from_key,
+                )
+                .test_support(),
+            )
+        });
         let reply_height = self
             .reply
             .read(cx)
@@ -3507,6 +3599,26 @@ impl Fax {
                                             }),
                                         ),
                                     )
+                                    .children(
+                                        self.reply_from_alias()
+                                            .filter(|_| self.aliases.len() > 1)
+                                            .map(|alias| {
+                                                div()
+                                                    .flex()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(div().text_color(p.text_tertiary).child("From"))
+                                                    .child(
+                                                        from::button("reply-from", alias, p)
+                                                            .min_w_0()
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.toggle_reply_from(window, cx)
+                                                            }))
+                                                            .test_support(),
+                                                    )
+                                            }),
+                                    )
                                     .child(div().flex_1())
                                     .children(self.reply_saved().map(|saved| {
                                         div()
@@ -3517,6 +3629,23 @@ impl Fax {
                                     }))
                                     .child(
                                         div()
+                                            .id("reply-later")
+                                            .flex()
+                                            .items_center()
+                                            .h_7()
+                                            .px_2()
+                                            .rounded(theme::RADIUS_6)
+                                            .text_color(p.text_secondary)
+                                            .font_weight(theme::WEIGHT_MEDIUM)
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(p.hover).text_color(p.text))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_reply_later(window, cx)
+                                            }))
+                                            .child("Send later"),
+                                    )
+                                    .child(
+                                        div()
                                             .text_size(theme::TEXT_MINI)
                                             .text_color(p.text_tertiary)
                                             .child("⌘↵"),
@@ -3524,7 +3653,8 @@ impl Fax {
                                     .child(primary_button("send-reply", "Reply", p).on_click(
                                         cx.listener(|this, _, _, cx| this.send_reply(cx)),
                                     )),
-                            ),
+                            )
+                            .children(reply_from_list),
                     ),
                 )),
         )
@@ -3550,6 +3680,8 @@ impl Render for Fax {
                 && !self.setup_file_is_open()
                 && self.label_edit.is_none()
                 && self.filter_list.is_none()
+                && !self.scheduled.covers()
+                && self.view != View::Scheduled
                 && self.selection.is_empty();
         if let Some(web) = &self.web {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
@@ -3605,6 +3737,8 @@ impl Render for Fax {
             .children(self.render_setup_file(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))
+            .children(self.render_late(p, cx))
+            .children(self.render_later(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
@@ -4399,6 +4533,55 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_reply_goes_from_the_address_that_got_the_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let alias = |email: &str, signature: &str| crate::gmail::Alias {
+            email: email.into(),
+            name: "Ann Lee".into(),
+            reply_to: (email == "team@example.com").then(|| "help@example.com".into()),
+            signature: Some(signature.into()),
+            default: email == "me@example.com",
+            primary: email == "me@example.com",
+        };
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.threads[1].messages[0].to = "Team <team@example.com>".into();
+                fax.set_aliases(vec![alias("me@example.com", "<p>Me</p>"), alias("team@example.com", "<p>Team</p>")], cx);
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
+        assert_eq!(reply.reply_address, None);
+        assert!(reply.html.contains("<p>Me</p>"));
+
+        open(cx, window, "b");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <team@example.com>"));
+        assert_eq!(reply.reply_address.as_deref(), Some("help@example.com"));
+        assert!(reply.html.contains("<p>Team</p>") && !reply.html.contains("<p>Me</p>"));
+        // The aliases are addresses of the user.
+        assert_eq!(reply.to, ["Ann Lee <ann@example.com>"]);
+
+        // The key opens the list of the reply box. The choice changes the signature.
+        press(cx, window, "r");
+        press(cx, window, "cmd-shift-f");
+        assert!(cx.read(|cx| fax.read(cx).reply_picker.is_some()));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| fax.read(cx).reply_picker.is_none()));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
+        assert!(reply.html.contains("<p>Me</p>") && !reply.html.contains("<p>Team</p>"));
+    }
+
+    #[gpui_kit::test]
     fn a_reply_has_the_signature_until_the_user_removes_it(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
         cx.update(|cx| {
@@ -4424,6 +4607,8 @@ mod tests {
         assert_eq!(
             reply,
             compose::Outgoing {
+                from: None,
+                reply_address: None,
                 to: vec!["Ann Lee <ann@example.com>".into()],
                 cc: vec![],
                 bcc: vec![],
@@ -6322,6 +6507,244 @@ mod tests {
         let after = demo_drafts(cx, &fax);
         assert_eq!(after[0].0.message_id, drafts[0].0.message_id);
         assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn undo_send_holds_the_message_as_a_draft_and_brings_it_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+            })
+        });
+        let send = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(SharedString::from("compose-send"), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let reopen = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).notice.as_ref().and_then(|n| n.reopen));
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        send(cx);
+        // The composer closes, the message is a draft, and nothing went out.
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert!(outbox(cx, &fax).is_empty());
+        assert!(matches!(reopen(cx), Some(super::actions::Reopen::Undo(_))));
+
+        // Undo: the message is back in the composer, with its draft.
+        press(cx, window, "z");
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+        cx.executor().advance_clock(std::time::Duration::from_secs(11));
+        cx.run_until_parked();
+        assert!(outbox(cx, &fax).is_empty());
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+
+        // At the end of the hold, the message goes. Demo mode has no network, so
+        // the send fails, the draft stays, and Open brings the message back.
+        send(cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(outbox(cx, &fax).is_empty());
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(outbox(cx, &fax).len(), 1);
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert!(matches!(reopen(cx), Some(super::actions::Reopen::Open(_))));
+        press(cx, window, "o");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_some()));
+    }
+
+    /// Demo mode with the demo clock of Schedule Send at today 09:30 plus `seconds`.
+    fn clock(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>, seconds: i64) {
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.demo_clock(seconds, cx)));
+        cx.run_until_parked();
+    }
+
+    fn waiting(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<(String, crate::schedule::Ask)> {
+        cx.read(|cx| {
+            let (entry, ask) = fax.read(cx).scheduled.schedule.asked()?;
+            Some((entry.draft.clone(), ask.clone()))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn send_later_schedules_the_draft_and_sends_it_at_its_time(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "cmd-shift-enter");
+        // The first choice is tomorrow at 08:00.
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        let entries = cx.read(|cx| fax.read(cx).scheduled.schedule.entries().to_vec());
+        assert_eq!(entries.len(), 1);
+        let tomorrow = 22 * 3600 + 30 * 60;
+        let time = |at: i64| super::later::local(at).format("%H:%M").to_string();
+        assert_eq!(time(entries[0].at), "08:00");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(entries[0].draft, drafts[0].0.id);
+        assert_eq!(entries[0].message, drafts[0].0.message_id);
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.compose.is_none());
+            let notice = fax.notice.as_ref().unwrap();
+            assert_eq!(notice.text.to_string(), "Scheduled for Tomorrow, 08:00");
+            assert_eq!(notice.reopen, Some(super::actions::Reopen::Unschedule));
+            assert_eq!(fax.count(&View::Scheduled), 1);
+        });
+
+        // Not before its time.
+        clock(cx, &fax, tomorrow - 1);
+        assert!(outbox(cx, &fax).is_empty());
+        // At its time, Fax reads the draft and sends it without its header. Demo mode
+        // has no network: the send fails, the message stays a draft, and Fax asks.
+        clock(cx, &fax, tomorrow);
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("To: ann@example.com\r\n"), "{}", sent[0]);
+        assert!(!sent[0].contains("X-Fax-Draft"));
+        let (draft, ask) = waiting(cx, &fax).unwrap();
+        assert_eq!(draft, entries[0].draft);
+        assert_eq!(ask, crate::schedule::Ask::Failed("Demo mode has no network".into()));
+        // "Keep as draft".
+        press(cx, window, "d");
+        assert!(cx.read(|cx| fax.read(cx).scheduled.schedule.entries().is_empty()));
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert_eq!(outbox(cx, &fax).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_goes_later_in_its_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        let thread = cx.read(|cx| fax.read(cx).threads[0].id.clone());
+        open(cx, window, &thread);
+        press(cx, window, "r");
+        input(cx, window, "Thanks, I will check.");
+        press(cx, window, "cmd-shift-enter");
+        assert!(cx.read(|cx| fax.read(cx).scheduled.covers()));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        let entries = cx.read(|cx| fax.read(cx).scheduled.schedule.entries().to_vec());
+        assert_eq!(entries.len(), 1);
+        // The second choice is this afternoon at 13:00.
+        assert_eq!(super::later::local(entries[0].at).format("%H:%M").to_string(), "13:00");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts[0].0.thread_id, thread);
+        let saved = crate::gmail::drafts::open_raw(drafts[0].0.clone(), &drafts[0].1).message;
+        assert!(saved.body.contains("Thanks, I will check."), "{}", saved.body);
+        assert!(!cx.read(|cx| fax.read(cx).scheduled.covers()));
+        assert!(outbox(cx, &fax).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_scheduled_draft_that_changed_elsewhere_is_not_sent(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                fax.demo_change_draft("r-later-1");
+            })
+        });
+        clock(cx, &fax, 90 * 60);
+        assert!(outbox(cx, &fax).is_empty());
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let notice = fax.notice.as_ref().unwrap();
+            assert_eq!(notice.text.to_string(), super::scheduled::CHANGED);
+            assert_eq!(notice.reopen, Some(super::actions::Reopen::Scheduled));
+            let left: Vec<&str> = fax.scheduled.schedule.entries().iter().map(|e| e.draft.as_str()).collect();
+            assert_eq!(left, ["r-later-2"]);
+        });
+        assert!(waiting(cx, &fax).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_late_message_asks_and_the_scheduled_view_acts(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                fax.set_view(View::Scheduled, cx);
+            })
+        });
+        // At a start or after a wake, 90 minutes after its time: Fax asks and sends nothing.
+        clock(cx, &fax, 3 * 3600);
+        assert!(outbox(cx, &fax).is_empty());
+        assert_eq!(waiting(cx, &fax), Some(("r-later-1".into(), crate::schedule::Ask::Late)));
+        // Other keys wait for the answer.
+        press(cx, window, "c");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        // "Send now".
+        press(cx, window, "s");
+        cx.run_until_parked();
+        assert_eq!(outbox(cx, &fax).len(), 1);
+        assert!(outbox(cx, &fax)[0].contains("threadId: draft-later-1\r\n"));
+        press(cx, window, "d");
+        assert!(waiting(cx, &fax).is_none());
+        // The other message: Enter cancels its schedule and opens it.
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.scheduled.schedule.entries().is_empty());
+            assert!(fax.compose.is_some());
+            assert_eq!(fax.count(&View::Scheduled), 0);
+        });
+        assert_eq!(demo_drafts(cx, &fax).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_hold_that_the_app_did_not_finish_shows_at_the_start(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.drafts.held.add("r-1", 1);
+                fax.unsent_at_start(cx);
+            })
+        });
+        let notice = cx.read(|cx| fax.read(cx).notice.as_ref().map(|n| (n.text.to_string(), n.reopen)));
+        assert_eq!(
+            notice,
+            Some(("A message was not sent. It is in Drafts".into(), Some(super::actions::Reopen::Drafts)))
+        );
+        assert!(cx.read(|cx| fax.read(cx).drafts.held.entries().is_empty()));
     }
 
     #[gpui_kit::test]

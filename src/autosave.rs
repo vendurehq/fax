@@ -50,6 +50,10 @@ pub trait Store {
     fn delete(&self, id: &str) -> Result<()>;
     /// The draft with its message, for the composer.
     fn open(&self, id: &str) -> Result<Opened>;
+    /// The draft with its raw message, for a scheduled send, or `None` when it is gone.
+    fn raw(&self, id: &str) -> Result<Option<(DraftRef, String)>>;
+    /// `drafts.send` of the draft `id` with the raw message `raw`.
+    fn send_raw(&self, id: &str, raw: &str, thread: Option<&str>) -> Result<()>;
 }
 
 impl Store for Gmail {
@@ -79,6 +83,12 @@ impl Store for Gmail {
     }
     fn open(&self, id: &str) -> Result<Opened> {
         self.open_draft(id)
+    }
+    fn raw(&self, id: &str) -> Result<Option<(DraftRef, String)>> {
+        self.raw_draft(id)
+    }
+    fn send_raw(&self, id: &str, raw: &str, thread: Option<&str>) -> Result<()> {
+        self.send_raw_draft(id, raw, thread)
     }
 }
 
@@ -466,6 +476,12 @@ mod tests {
         fn open(&self, _: &str) -> Result<Opened> {
             unreachable!("the tests of autosave open no draft")
         }
+        fn raw(&self, _: &str) -> Result<Option<(DraftRef, String)>> {
+            unreachable!("the tests of autosave send no scheduled message")
+        }
+        fn send_raw(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+            unreachable!("the tests of autosave send no scheduled message")
+        }
     }
 
     const TOKEN: &str = "feed";
@@ -480,6 +496,7 @@ mod tests {
         let to = ["ann@example.com".to_string()];
         f(&Draft {
             from: None,
+            reply_address: None,
             marker: Some(&marker),
             to: &to,
             cc: &[],
