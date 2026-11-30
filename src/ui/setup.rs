@@ -39,6 +39,8 @@ pub(super) struct Setup {
     jev: Option<Entity<InputState>>,
     /// Demo mode has no configuration. This is its Jev key.
     pub(super) demo_key: Option<KeySource>,
+    /// The dialog of the setup file. See `setup_file.rs`.
+    pub(super) file: Option<super::setup_file::Dialog>,
     _events: Vec<Subscription>,
 }
 
@@ -50,6 +52,16 @@ struct Form {
 impl Setup {
     pub(super) fn jev_is_open(&self) -> bool {
         self.jev.is_some()
+    }
+
+    pub(super) fn close_jev(&mut self) {
+        self.jev = None;
+    }
+
+    /// Close the fields of the setup screen.
+    pub(super) fn close_form(&mut self) {
+        self.form = None;
+        self._events.clear();
     }
 }
 
@@ -95,8 +107,7 @@ impl Fax {
         }
         self.config = config::load();
         if self.config.is_ok() {
-            self.setup.form = None;
-            self.setup._events.clear();
+            self.setup.close_form();
             self.focus.focus(window, cx);
             self.set_status("", cx);
         }
@@ -200,10 +211,12 @@ impl Fax {
                             .text_size(theme::TEXT_MINI)
                             .text_color(p.text_tertiary)
                             .child(format!(
-                                "Fax saves them in {}. Only your user can read the file.",
+                                "Fax saves the client secret in the macOS keychain and the \
+                                 client ID in {}.",
                                 shown(&config::path())
                             )),
                     )
+                    .child(self.render_setup_import(p, cx))
             })
     }
 
@@ -377,6 +390,7 @@ impl Fax {
             )
             .child(body)
             .child(self.render_send_settings(p, cx))
+            .child(self.render_setup_file_settings(p, cx))
             .child(self.render_update_settings(p, cx));
         Some(
             div()
