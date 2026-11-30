@@ -9,7 +9,7 @@ use crate::theme::{self, Palette};
 
 /// The first line and the second line of the profile. Without a name, the
 /// address is the only line.
-fn lines<'a>(name: &'a str, me: &'a str) -> (&'a str, Option<&'a str>) {
+pub(super) fn lines<'a>(name: &'a str, me: &'a str) -> (&'a str, Option<&'a str>) {
     if name.is_empty() {
         (me, None)
     } else {

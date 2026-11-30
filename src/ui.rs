@@ -1888,6 +1888,7 @@ impl Fax {
         self.files.token = files::token();
         let page = mail_html::Page {
             token: &self.files.token,
+            me: profile::lines(&self.me_name, &self.me).0,
             inline: &self.files.inline,
         };
         if let (Some(web), Some(thread)) = (&self.web, self.selected_thread()) {

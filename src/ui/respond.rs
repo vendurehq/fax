@@ -298,6 +298,7 @@ mod tests {
         let inline = HashMap::new();
         let page = Page {
             token: TOKEN,
+            me: "",
             inline: &inline,
         };
         let page = document(&thread, false, |_| String::new(), &page);
