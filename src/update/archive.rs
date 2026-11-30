@@ -378,4 +378,21 @@ mod tests {
         let entity = "<key>A</key><string>a&amp;b</string>";
         assert_eq!(plist_string(entity, "A"), None);
     }
+
+    /// The Info.plist of `scripts/build-app` has document types with nested keys
+    /// after the version and the bundle id. The update reads the values at the top.
+    #[test]
+    fn the_plist_reader_takes_the_info_plist_of_build_app() {
+        let script = include_str!("../../scripts/build-app");
+        let plist = script
+            .split_once("Info.plist\" <<EOF\n")
+            .and_then(|(_, rest)| rest.split_once("\nEOF\n"))
+            .unwrap()
+            .0
+            .replace("$bundle_id", "io.vendure.fax")
+            .replace("$version", "0.2.0");
+        assert!(plist.contains("<string>faxsetup</string>"));
+        assert_eq!(plist_string(&plist, "CFBundleShortVersionString").as_deref(), Some("0.2.0"));
+        assert_eq!(plist_string(&plist, "CFBundleIdentifier").as_deref(), Some("io.vendure.fax"));
+    }
 }
