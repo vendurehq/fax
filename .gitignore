@@ -1,3 +1,7 @@
 target/
 .env
 screenshots/
+.orchestrator/
+.env*
+config.json
+/dist/
