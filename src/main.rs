@@ -4,6 +4,7 @@ mod config;
 mod contacts;
 mod demo;
 mod editor;
+mod filters;
 mod focus_guard;
 mod gmail;
 mod jev;

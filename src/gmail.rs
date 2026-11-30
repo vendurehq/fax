@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::attachments;
+use crate::filters::Filter;
 use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
@@ -53,6 +54,11 @@ const MESSAGE_METADATA: u32 = 20;
 const MESSAGE_FULL: u32 = 60;
 const ATTACHMENT_GET: u32 = 20;
 const LABELS_CREATE: u32 = 5;
+/// The quota page has no line for `labels.patch`. It has 5 for `labels.update`,
+/// which changes the same resource.
+const LABELS_PATCH: u32 = 5;
+const LABELS_DELETE: u32 = 5;
+const FILTERS_LIST: u32 = 1;
 const THREAD_MODIFY: u32 = 10;
 const THREAD_TRASH: u32 = 20;
 const THREAD_UNTRASH: u32 = 10;
@@ -649,6 +655,17 @@ fn parse_label(raw: &Value) -> Option<Label> {
     })
 }
 
+/// The filters of a `filters.list` answer. Gmail leaves out `filter` when the
+/// account has none. A filter that does not parse is left out.
+fn parse_filters(list: &Value) -> Vec<Filter> {
+    list["filter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| serde_json::from_value(raw.clone()).ok())
+        .collect()
+}
+
 /// The HTML signature of the default send-as address, or of the primary one.
 fn parse_signature(send_as: &Value) -> Option<String> {
     let entries = send_as["sendAs"].as_array()?;
@@ -1234,19 +1251,71 @@ impl Gmail {
             .collect();
         for name in required {
             if !labels.iter().any(|label| &label.name == name) {
-                let created: Value = self.post(
-                    LABELS_CREATE,
-                    "/labels",
-                    json!({
-                        "name": name,
-                        "labelListVisibility": "labelShow",
-                        "messageListVisibility": "show",
-                    }),
-                )?;
-                labels.push(parse_label(&created).context("label without id")?);
+                labels.push(self.create_label(name, None)?);
             }
         }
         Ok(labels)
+    }
+
+    /// `labels.create`. A label that shows in the label list and in the message list,
+    /// as Gmail web makes it. `color` is a background and a text color of the palette.
+    pub fn create_label(&self, name: &str, color: Option<(&str, &str)>) -> Result<Label> {
+        let mut body = json!({
+            "name": name,
+            "labelListVisibility": "labelShow",
+            "messageListVisibility": "show",
+        });
+        if let Some((background, text)) = color {
+            body["color"] = json!({ "backgroundColor": background, "textColor": text });
+        }
+        let created: Value = self.post(LABELS_CREATE, "/labels", body)?;
+        parse_label(&created).context("label without id")
+    }
+
+    /// `labels.patch`: a new name, and a new color if `color` is set.
+    pub fn rename_label(&self, id: &str, name: &str, color: Option<(&str, &str)>) -> Result<Label> {
+        let mut body = json!({ "name": name });
+        if let Some((background, text)) = color {
+            body["color"] = json!({ "backgroundColor": background, "textColor": text });
+        }
+        let reply = self.patch_or_delete(LABELS_PATCH, &format!("/labels/{id}"), Some(body))?;
+        let changed: Value = serde_json::from_str(&reply)
+            .map_err(|error| net::Unsure(format!("unreadable answer: {error}")))?;
+        parse_label(&changed).context("label without id")
+    }
+
+    /// `labels.delete`. Gmail removes the label from each message, and the messages
+    /// stay. A label that is not there now is deleted already.
+    pub fn delete_label(&self, id: &str) -> Result<()> {
+        match self.patch_or_delete(LABELS_DELETE, &format!("/labels/{id}"), None) {
+            Err(error) if error.to_string().starts_with("HTTP 404") => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    /// `settings.filters.list`. It accepts `gmail.modify`.
+    pub fn filters(&self) -> Result<Vec<Filter>> {
+        let list: Value = self.get(FILTERS_LIST, "/settings/filters", &[])?;
+        Ok(parse_filters(&list))
+    }
+
+    /// A `PATCH` with the JSON `body`, or a `DELETE` without a body. It is not
+    /// repeated after a server error, because Gmail may have done it. The result is
+    /// the body of the answer.
+    fn patch_or_delete(&self, units: u32, path: &str, body: Option<Value>) -> Result<String> {
+        let (call, tally) = (Call::now(units), Tally::default());
+        let token = self.start(call, &tally)?;
+        let reply = net::call(false, call.wait, &tally, || {
+            let (url, auth) = (format!("{API}{path}"), format!("Bearer {token}"));
+            net::reply(match &body {
+                Some(body) => net::agent()
+                    .patch(url)
+                    .header("Authorization", auth)
+                    .send_json(body),
+                None => net::agent().delete(url).header("Authorization", auth).call(),
+            })
+        })?;
+        Ok(reply.body)
     }
 
     pub fn modify_thread(&self, id: &str, add: &[String], remove: &[String]) -> Result<()> {
@@ -1448,6 +1517,18 @@ mod tests {
             Some((false, None))
         );
         assert_eq!(parse_label(&json!({"name": "no id"})), None);
+    }
+
+    #[test]
+    fn parses_the_filters_of_an_account() {
+        assert!(parse_filters(&json!({})).is_empty());
+        let filters = parse_filters(&json!({"filter": [
+            {"id": "ANe1", "criteria": {"from": "ann@example.com"}, "action": {"removeLabelIds": ["INBOX"]}},
+            {"id": "ANe2", "criteria": {"size": "not a number"}}
+        ]}));
+        assert_eq!(filters.len(), 1);
+        assert_eq!(filters[0].criteria.from.as_deref(), Some("ann@example.com"));
+        assert_eq!(filters[0].action.remove_label_ids, ["INBOX"]);
     }
 
     #[test]
