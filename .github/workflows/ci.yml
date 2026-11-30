@@ -1,4 +1,5 @@
 # Tests, lints and a release build on each pull request and push.
+# The three checks run as parallel jobs. Each job has its own cache.
 # The screenshot captures and the editor checks do not run here. See CONTRIBUTING.md.
 name: CI
 
@@ -16,8 +17,18 @@ concurrency:
 
 jobs:
   check:
+    name: ${{ matrix.name }}
     runs-on: macos-15
     timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - name: test
+            run: cargo test --locked --offline
+          - name: clippy
+            run: cargo clippy --locked --offline --all-targets -- -D warnings
+          - name: release
+            run: cargo build --locked --offline --release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,11 +37,15 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
+      # The cargo registry and the compiled dependencies in target/. The key
+      # contains the job, the rustc version and a hash of Cargo.lock.
+      # Only a push to main saves the cache. A pull request only restores it,
+      # so a pull request from a fork cannot write a cache that main reads.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Fetch crates
         run: cargo fetch --locked
-      - name: Test
-        run: cargo test --locked --offline
-      - name: Clippy
-        run: cargo clippy --locked --offline --all-targets -- -D warnings
-      - name: Release build
-        run: cargo build --locked --offline --release
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
