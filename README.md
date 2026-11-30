@@ -1,13 +1,52 @@
-# Fax
+<p align="center">
+  <img src="assets/readme/banner.png" alt="Fax. Your inbox. Sorted. A blue retro fax feeds a curled sheet of cream paper." width="1280" />
+</p>
 
-Fax is a native Gmail client for macOS, written in Rust with GPUI. It talks to the Gmail API directly from your Mac. The interface uses the tokens of the [Vendure design system](https://github.com/vendurehq/design), version 3, at commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b` (`src/theme.rs`). Jev, an optional classification model, sorts the inbox into two sections:
+<h1 align="center">Fax</h1>
 
-- **Action required**: mail that waits for you.
-- **Everything else**: newsletters, receipts, notifications and other mail. Fax gives each thread a category label.
+<p align="center">A native Gmail client for macOS, built with Rust and GPUI.</p>
 
-![Fax](docs/screenshot.png)
+<p align="center">
+  <a href="https://github.com/vendurehq/fax/actions/workflows/ci.yml"><img src="https://github.com/vendurehq/fax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-02aaf0" alt="License: Apache-2.0" /></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/platform-macOS-131b21" alt="Platform: macOS" /></a>
+</p>
 
-<!-- The owner adds docs/screenshot.png. -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/thread-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/thread-light.webp" />
+    <img src="assets/readme/thread-light.webp" alt="Fax with its inbox sorted into Action required and Everything else, and an open email alongside it. All messages are invented demo data." width="1280" />
+  </picture>
+</p>
+
+## Why Fax
+
+- Sort the 50 newest inbox threads into "Action required" and "Everything else" with optional [Jev](#jev).
+- Move through threads with `j` and `k`, archive with `e`, and undo the last action with `z` while its notice shows.
+- Search with `/` and Gmail operators such as `from:` and `has:attachment`.
+- Write a new message with `c`. Type Markdown for headings, lists, links and code, with your Gmail signature below.
+- Reply all with `a`, forward with `f`, and attach files with `⌘⇧A`.
+- Describe a smart filter in plain words. Preview its matches before you turn on its label and other actions.
+- Select conversations with `x`, extend the range with `⇧J` or `⇧K`, then archive, star or label them together.
+
+## Quick start
+
+You need macOS 13 or later, Rust stable and the Xcode Command Line Tools. See [Requirements](#requirements).
+
+```sh
+git clone https://github.com/vendurehq/fax.git
+cd fax
+cargo run --release
+```
+
+On first launch, add your own OAuth client with [Google setup](#google-setup). Add a [Jev key](#jev) to enable inbox sorting and smart filters. Fax is in early development. See [State](#state) and [Limits](#limits) before you connect an account.
+
+## In this README
+
+[State](#state) · [Google setup](#google-setup) · [Configuration](#configuration) · [Jev](#jev) · [Privacy](#privacy)
+
+[Smart filters](#smart-filters) · [Search](#search) · [New messages](#new-messages) · [Keys](#keys) · [Limits](#limits) · [Development](#development) · [License](#license)
 
 ## State
 
