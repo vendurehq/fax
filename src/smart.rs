@@ -24,8 +24,8 @@ pub const MAX_FILTERS: usize = 8;
 pub const MAX_EXAMPLES: usize = 6;
 /// The part of the body of an example that goes to Jev.
 const EXCERPT_CHARS: usize = 500;
-const NAME_CHARS: usize = 40;
-const DESCRIPTION_CHARS: usize = 500;
+pub const NAME_CHARS: usize = 40;
+pub const DESCRIPTION_CHARS: usize = 500;
 /// At this probability or higher, a filter matches: Fax shows the thread in the
 /// view of the filter, and can label or star it.
 pub const MATCH: f64 = 0.7;
@@ -103,6 +103,10 @@ pub struct SmartFilter {
     /// an older revision is out of date.
     #[serde(default)]
     pub revision: u32,
+    /// The hiding actions came through sync and wait until the user saves the
+    /// filter in the editor on this machine.
+    #[serde(default)]
+    pub unconfirmed: bool,
 }
 
 /// The answer of Jev for one filter and one message.
@@ -116,7 +120,7 @@ pub struct Answer {
 }
 
 /// Remove control characters and cut to `limit` characters.
-fn clean(text: &str, limit: usize) -> String {
+pub fn clean(text: &str, limit: usize) -> String {
     text.chars()
         .filter(|c| !c.is_control())
         .take(limit)
@@ -137,6 +141,7 @@ impl SmartFilter {
             actions: Actions::default(),
             mode: Mode::Preview,
             revision: 0,
+            unconfirmed: false,
         }
     }
 
@@ -300,7 +305,7 @@ pub fn decide(filter: &SmartFilter, probability: Option<f64>, may_hide: bool) ->
     let actions = &filter.actions;
     acts.extend(actions.label.clone().map(Act::Label));
     acts.extend(actions.star.then_some(Act::Star));
-    if p >= HIDE && may_hide {
+    if p >= HIDE && may_hide && !filter.unconfirmed {
         acts.extend(actions.skip_inbox.then_some(Act::SkipInbox));
         acts.extend(actions.mark_read.then_some(Act::MarkRead));
     }
@@ -420,8 +425,14 @@ impl SmartStore {
     }
 
     /// The next free id.
+    /// A random id, so that two machines that sync do not give one id to two filters.
     pub fn next_id(&self) -> u32 {
-        self.filters.iter().map(|f| f.id + 1).max().unwrap_or(1)
+        loop {
+            let id = rand::random::<u32>() % 1_000_000_000 + 1;
+            if self.get(id).is_none() {
+                return id;
+            }
+        }
     }
 
     pub fn can_add(&self) -> bool {
@@ -826,14 +837,13 @@ mod tests {
         let file = directory("save").join("data/smart_filters.json");
         let mut store = SmartStore::load_from(file.clone());
         assert!(store.filters.is_empty());
-        assert_eq!(store.next_id(), 1);
         store.filters = filters();
         store.save();
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(!saved.contains("Speak at our meetup") && saved.contains("e1-1"));
         let loaded = SmartStore::load_from(file.clone());
         assert_eq!(loaded.filters, filters());
-        assert_eq!(loaded.next_id(), 4);
+        assert!(loaded.get(loaded.next_id()).is_none());
         assert!(!file.with_extension("json.tmp").exists());
         loaded.delete();
         assert!(!file.exists());

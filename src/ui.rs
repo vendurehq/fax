@@ -43,6 +43,7 @@ mod search;
 mod select;
 mod smart;
 mod smart_log;
+mod smart_sync;
 mod setup;
 
 use actions::{Kind, Tip};
@@ -461,6 +462,7 @@ impl Fax {
         self.cache = TriageStore::load();
         self.smart.store = crate::smart::SmartStore::load();
         self.smart.log = crate::smart_log::Log::load();
+        self.smart.sync.state = crate::smart_sync::SyncState::load();
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -566,6 +568,7 @@ impl Fax {
             self.cache.delete();
             self.smart.store.delete();
             self.smart.log.delete();
+            self.smart.sync.state.delete();
         }
         self.cache = TriageStore::default();
         self.smart = smart::Smart::default();
@@ -788,6 +791,7 @@ impl Fax {
                     }
                 }
                 self.set_labels(labels);
+                self.start_sync(cx);
                 // The label of the open view vanished, so the view is the inbox now.
                 if self.view.source() != self.loaded {
                     self.open_source(cx);
@@ -2177,6 +2181,10 @@ impl Fax {
             self.picker_key(key, window, cx);
             return cx.stop_propagation();
         }
+        if self.smart.sync.view.is_some() {
+            self.sync_key(key, cx);
+            return cx.stop_propagation();
+        }
         if self.smart.log_view.is_some() {
             self.log_key(key, cx);
             return cx.stop_propagation();
@@ -2205,6 +2213,7 @@ impl Fax {
             ("m", false, Some(_)) => self.open_more_like_this(cx),
             ("m", true, _) => self.edit_view_filter(window, cx),
             ("h", true, _) => self.open_log(cx),
+            ("y", true, _) => self.open_sync(cx),
             ("n", false, Some(_)) => self.not_this(window, cx),
             ("l", true, _) => self.open_label_dialog(label_edit::Mode::Create, window, cx),
             ("r", true, _) if self.view_label().is_some() => {
@@ -2259,6 +2268,9 @@ impl Fax {
         }
         if self.filter_list.is_some() {
             return self.close_filters(window, cx);
+        }
+        if self.smart.sync.view.is_some() {
+            return self.escape_sync(window, cx);
         }
         if self.smart.log_view.is_some() {
             return self.close_log(window, cx);
@@ -3598,6 +3610,7 @@ impl Render for Fax {
             .children(self.render_smart_picker(p, cx))
             .children(self.render_smart_editor(p, cx))
             .children(self.render_log(p, cx))
+            .children(self.render_sync(p, cx))
             .children(self.render_jev(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))
@@ -5183,15 +5196,17 @@ mod tests {
             });
         })
         .unwrap();
+        // The id of a new filter is random.
+        let id = cx.read(|cx| fax.read(cx).smart.store.filters[0].id);
         cx.read(|cx| {
             let fax = fax.read(cx);
             let filter = &fax.smart.store.filters[0];
             assert_eq!((filter.name.as_str(), filter.mode), ("Trips", crate::smart::Mode::Preview));
             assert_eq!(filter.examples[0].thread_id, "b");
-            assert!(fax.view == View::Smart(1));
+            assert!(fax.view == View::Smart(id));
             // The example matches at once. The other threads wait for Jev.
             assert_eq!(row_ids(fax), ["b"]);
-            assert_eq!(fax.count(&View::Smart(1)), 1);
+            assert_eq!(fax.count(&View::Smart(id)), 1);
         });
         // A second thread goes to the filter from the picker, in the inbox.
         cx.update_window(window, |_, window, cx| {
@@ -5202,7 +5217,7 @@ mod tests {
         open(cx, window, "c");
         press(cx, window, "m");
         press(cx, window, "enter");
-        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(1), cx)));
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(id), cx)));
         cx.read(|cx| {
             let fax = fax.read(cx);
             assert_eq!(fax.smart.store.filters[0].examples.len(), 2);
@@ -5534,6 +5549,89 @@ mod tests {
             assert_eq!(created.criteria.from.as_deref(), Some(sender.as_str()));
             assert_eq!(created.action.add_label_ids, [label]);
             assert_eq!(created.action.remove_label_ids, ["INBOX"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_change_waits_for_review_and_its_hiding_actions_wait_for_the_editor(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::smart::{Act, decide};
+        use crate::smart_sync::Outcome;
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("remote", cx);
+            })
+        });
+        // The change of the other Mac is not active before the user accepts it.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(matches!(fax.smart.sync.found, Some(Outcome::Review(_))));
+            assert!(fax.smart.store.get(7).is_none());
+        });
+        press(cx, window, "shift-y");
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| matches!(
+            fax.read(cx).smart.sync.view,
+            Some(super::smart_sync::SyncView::Review { .. })
+        )));
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.smart.sync.found.is_none());
+            let receipts = fax.smart.store.get(7).unwrap();
+            assert!(receipts.unconfirmed);
+            // Its skip of the inbox waits for the editor on this Mac.
+            assert_eq!(decide(receipts, Some(0.99), true), [Act::Show]);
+        });
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).smart.sync.view.is_none()));
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(7), cx)));
+        press(cx, window, "shift-m");
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.save_editor(window, cx))
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let receipts = fax.read(cx).smart.store.get(7).unwrap();
+            assert!(!receipts.unconfirmed);
+            assert_eq!(
+                decide(receipts, Some(0.99), true),
+                [Act::Show, Act::SkipInbox]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_concurrent_edit_needs_a_choice_and_a_decline_changes_nothing(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("conflict", cx);
+            })
+        });
+        let before = cx.read(|cx| fax.read(cx).smart.store.filters.clone());
+        press(cx, window, "shift-y");
+        press(cx, window, "enter");
+        // Without a choice for "Trips", Enter accepts nothing.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(matches!(
+                fax.smart.sync.view,
+                Some(super::smart_sync::SyncView::Review { .. })
+            ));
+            assert_eq!(fax.smart.store.filters, before);
+        });
+        press(cx, window, "d");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.smart.store.filters, before);
+            assert!(fax.smart.sync.found.is_none());
+            assert_eq!(fax.smart.sync.state.declined.len(), 1);
         });
     }
 

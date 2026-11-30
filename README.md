@@ -144,7 +144,21 @@ A smart filter is a kind of mail that you describe in plain words, such as "Book
 - **Cost.** The questions of all filters go into the triage request of each mail. So a mail costs one Jev request for the triage and all filters. A change of the description or of the examples makes the answers of the filter out of date, and Jev reads the first page again.
 - **Mail is data.** The text of a mail and of the examples goes to Jev only in the `state` of the request. The questions contain only your name and description of the filter. A match needs a probability of 0.7 or more. No filter can trash, delete or mark mail as spam.
 - **Jev key.** Smart filters need the Jev key. Without it, the section says so, and the filters send no request to Jev or to Gmail.
-- **Storage.** The filters are in `~/Library/Application Support/fax/smart_filters.json`, and the answers of Jev are in `triage.json`. Sign-out deletes them and the action log.
+- **Storage.** The filters are in `~/Library/Application Support/fax/smart_filters.json`, and the answers of Jev are in `triage.json`. Sign-out deletes them, the action log and the sync state.
+
+### Sync across Macs
+
+Sync is off by default. Press `⇧Y`, or click the cloud next to "Smart filters" in the sidebar, to open the dialog. **Turn on sync** (Enter) puts your smart filters into one message in your Gmail account. The message has the label "Fax/Smart filters" and is not in the inbox. Gmail web shows it under that label. It contains the name, the description, the message ids of the examples, the actions and the mode of each filter. It contains no mail text. After each change of a filter, Fax writes a new message and moves the old message of this Mac to the Trash.
+
+- **Review on each other Mac.** Sync asks for a review on each other Mac after each change. The review shows each added, removed and changed filter, with its name, description, actions and mode on this Mac and on the other Mac. Nothing of the change runs before you click **Accept** (Enter). **Decline** (`d`) keeps the filters of this Mac, and Fax does not read that message again. The sidebar says "A sync change waits. Review" while a change waits.
+- **Hiding needs this Mac.** A filter that gets "Skip the inbox" or "Mark as read" through sync does not do these actions before you save the filter in its editor on this Mac. The editor says so. A Gmail filter is not part of the sync. Make it on each Mac with `⌘⇧G` if you want it.
+- **The label gives no trust.** Each app with access to your mailbox, and each Gmail filter, can put a message with this label into it. So Fax uses the label only to find the messages. It reads only a message that is not in the inbox, in Spam or in the Trash, and that has the exact format of Fax. Each change of another Mac needs your review.
+- **When it is not clear.** When Fax finds more than one newest message, a message with the label that it cannot read, or when the message that it knows is gone, it changes no filter, moves no message to the Trash and writes no message. The sidebar says "Sync needs you. Review". The dialog lists the messages. Review and accept or decline each one. **Ignore** keeps a message that is not from Fax in Gmail, and Fax does not read it again.
+- **Both Macs changed a filter.** When both Macs changed the same filter, the review shows both versions. Choose "Keep this Mac's" or "Use the other Mac's" for each such filter before you accept. A filter that changed on one Mac only merges without a question.
+- **Turn off sync.** **Turn off sync…** (`t`) lists the messages that Fax moves to the Trash: only the messages that this Mac wrote or accepted. Fax deletes the label only when no other message has it. The filters stay on this Mac. Gmail deletes a message in the Trash after 30 days.
+- **What can get lost.** A declined change stays off this Mac. When both Macs changed a filter, the version that you did not choose is gone. A change that you make on this Mac while a review waits goes into the next message only after you accept or decline. After two Macs wrote at the same time, Fax can ask about a filter that only one Mac changed.
+- **Cost.** A sync step lists the messages with the label (`messages.list`, 5 units) and reads each one with its body (`messages.get`, 60 units, at most 6 messages). A write costs 25 units (`messages.insert`) and 20 for each message that goes to the Trash (`messages.trash`). The first write creates the label (`labels.create`, 5 units). Fax syncs at the start, at each change of a filter, and when you open the dialog.
+- **State.** `~/Library/Application Support/fax/smart_sync.json` keeps whether sync is on and the ids and hashes of the known messages. It has no mail text.
 
 ## Gmail labels
 
@@ -305,6 +319,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `n` | Not this: in the view of a smart filter, the open thread does not match |
 | `⇧M` | Edit the smart filter of the open view |
 | `⇧H` | Show what the smart filters did, with Undo |
+| `⇧Y` | Sync smart filters across Macs: turn on, review a change (Enter accepts, `d` declines), turn off (`t`) |
 | `⌘⇧D` | In the smart filter editor, suggest a description from the examples |
 | `⌘⇧G` | In the smart filter editor, save it and make a Gmail filter for the sender of its examples |
 | `⇧L` | New label |

@@ -39,12 +39,17 @@ pub(super) struct Smart {
     pub(super) created: Vec<crate::filters::Filter>,
     /// The log shows, with this entry highlighted.
     pub(super) log_view: Option<usize>,
+    /// Sync across Macs (`⇧Y`).
+    pub(super) sync: super::smart_sync::SyncPanel,
 }
 
 impl Smart {
     /// A dialog covers the window, so the web view must hide.
     pub(super) fn covers(&self) -> bool {
-        self.editor.is_some() || self.picker.is_some() || self.log_view.is_some()
+        self.editor.is_some()
+            || self.picker.is_some()
+            || self.log_view.is_some()
+            || self.sync.view.is_some()
     }
 
     pub(super) fn picker_open(&self) -> bool {
@@ -120,9 +125,11 @@ impl Fax {
             .collect()
     }
 
-    /// A filter changed: save it, load the texts of new examples, and ask Jev again.
-    fn smart_changed(&mut self, cx: &mut Context<Self>) {
+    /// A filter changed: save it, load the texts of new examples, ask Jev again,
+    /// and sync it when sync is on.
+    pub(super) fn smart_changed(&mut self, cx: &mut Context<Self>) {
         self.smart.store.save();
+        self.sync_smart(cx);
         self.load_examples(cx);
         if self.fixture.is_some() && self.jev_key().is_some() {
             self.demo_answers(cx);
@@ -633,6 +640,8 @@ impl Fax {
                 }
                 filter.mode = editor.mode;
                 filter.actions = actions;
+                // A save here confirms the hiding actions that came through sync.
+                filter.unconfirmed = false;
                 (filter.id, !was_on && filter.mode == Mode::On)
             }
             None => {
@@ -701,6 +710,7 @@ impl Fax {
         self.cache.forget(id);
         self.cache.save();
         self.smart.store.save();
+        self.sync_smart(cx);
         if self.view == View::Smart(id) {
             self.set_view(View::Inbox, cx);
         }
@@ -794,6 +804,18 @@ impl Fax {
                     "⇧H",
                 ))
             })
+            .when(
+                !self.smart.store.filters.is_empty() || self.smart.sync.state.on,
+                |title| {
+                    title.child(with_tip(
+                        icon_button("smart-sync-open", "cloud", p)
+                            .size_5()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_sync(cx))),
+                        "Sync smart filters",
+                        "⇧Y",
+                    ))
+                },
+            )
             .when(self.smart.store.can_add(), |title| {
                 title.child(with_tip(
                     icon_button("smart-new", "plus", p)
@@ -806,6 +828,7 @@ impl Fax {
                 ))
             });
         let mut items = vec![title.into_any_element()];
+        items.extend(self.render_sync_notice(p, cx));
         if self.jev_key().is_none() {
             items.push(
                 div()
@@ -1137,6 +1160,10 @@ impl Fax {
             .child(icon("plus", p.text_tertiary))
             .on_click(cx.listener(|this, _, window, cx| this.new_filter_label(window, cx)))
         });
+        let unconfirmed = editor
+            .id
+            .and_then(|id| self.smart.store.get(id))
+            .is_some_and(|f| f.unconfirmed);
         type Flag = fn(&mut Editor) -> &mut bool;
         let flags: [(&str, &str, bool, Flag); 3] = [
             ("star", "Star", editor.star, |e| &mut e.star),
@@ -1340,6 +1367,17 @@ impl Fax {
                     .children(hides)
                     .into_any_element(),
             ))
+            .when(unconfirmed, |page| {
+                page.child(
+                    div()
+                        .text_size(theme::TEXT_MINI)
+                        .text_color(p.text_tertiary)
+                        .child(
+                            "These actions came from another Mac. Fax does not skip the inbox \
+                             or mark as read for this filter before you save it here.",
+                        ),
+                )
+            })
             .children(self.render_gmail_filter_row(p, cx).map(|row| {
                 field("Gmail filter for the sender of the examples", row)
             }))
