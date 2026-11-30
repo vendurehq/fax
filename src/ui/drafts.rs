@@ -20,6 +20,7 @@ use crate::compose::{Ask, Composer, Outgoing, Resolution};
 use crate::drafts::{self as content, Marker};
 use crate::gmail::drafts::{DRAFT, DraftRef, Opened, open_raw};
 use crate::gmail::{Draft, Message, Thread};
+use crate::hold;
 use crate::reply::{self, Quote, Respond};
 use crate::theme::{self, Palette};
 
@@ -43,8 +44,10 @@ enum Then {
     Nothing,
     /// Close the editor after the save.
     Close,
-    Send(Outgoing),
+    Send(Box<Outgoing>),
     Discard,
+    /// Schedule the draft for this time, in Unix seconds. See `crate::schedule`.
+    Schedule(i64),
 }
 
 struct Job {
@@ -66,6 +69,15 @@ struct Job {
     files: Vec<Attached>,
     quote: Option<Quote>,
     then: Then,
+    /// The message in the Undo Send hold, or whose send after the hold failed.
+    held: Option<Held>,
+}
+
+/// A message that Fax holds before it sends it. See `crate::hold`.
+struct Held {
+    state: hold::State,
+    /// The message to send. Undo opens it again in the composer.
+    message: Outgoing,
 }
 
 /// Demo mode: the drafts in memory, as raw RFC 5322 text, as Gmail keeps them.
@@ -152,6 +164,13 @@ impl Store for DemoStore {
             .ok_or_else(|| anyhow!("HTTP 404: Demo mode has no such draft"))?;
         Ok(open_raw(reference.clone(), raw))
     }
+    fn raw(&self, id: &str) -> Result<Option<(DraftRef, String)>> {
+        let drafts = self.drafts.lock().unwrap();
+        Ok(drafts.0.iter().find(|(r, _)| r.id == id).cloned())
+    }
+    fn send_raw(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+        Err(anyhow!("Demo mode has no network"))
+    }
 }
 
 /// The drafts of the app.
@@ -169,6 +188,10 @@ pub(super) struct Drafts {
     pub(super) count: usize,
     /// The threads whose drafts a discard in the list deletes, after the user says yes.
     confirm: Option<Vec<String>>,
+    /// The Undo Send hold in seconds. 0 is off. Demo mode starts with 0.
+    pub(super) undo_send: u64,
+    /// The drafts in the hold, on disk. See `crate::hold`.
+    pub(super) held: hold::Records,
 }
 
 /// The view of the drafts in the sidebar.
@@ -216,7 +239,7 @@ fn original_of(opened: &Opened) -> Message {
 
 impl Fax {
     /// The requests of drafts: Gmail, or the drafts in memory of demo mode.
-    fn draft_store(&self) -> Option<Arc<dyn Store + Send + Sync>> {
+    pub(super) fn draft_store(&self) -> Option<Arc<dyn Store + Send + Sync>> {
         match &self.drafts.demo {
             Some(demo) => Some(demo.clone()),
             None => self.gmail.clone().map(|gmail| gmail as Arc<dyn Store + Send + Sync>),
@@ -278,6 +301,8 @@ impl Fax {
 
     /// Forget the drafts of the account at a sign-out.
     pub(super) fn clear_drafts(&mut self) {
+        // The record belongs to the account.
+        self.drafts.held.take();
         self.drafts = Drafts::default();
     }
 
@@ -299,6 +324,7 @@ impl Fax {
                 files: Vec::new(),
                 quote: None,
                 then: Then::Nothing,
+                held: None,
             },
         );
         id
@@ -438,7 +464,8 @@ impl Fax {
             return;
         };
         let empty = parts.empty;
-        let message = reply_message(&original, &self.my_addresses(), parts, quote.as_ref(), files);
+        let from = self.reply_alias(&original);
+        let message = reply_message(&original, &self.my_addresses(), from, parts, quote.as_ref(), files);
         self.snapshot(id, message, empty, cx);
     }
 
@@ -490,7 +517,7 @@ impl Fax {
         let (marker, token) = (job.marker.header(), job.marker.token.clone());
         let (thread, original) = (job.thread.clone(), job.original.clone());
         // A save on close goes now. An autosave waits for the quota and for a view load.
-        let background = job.then == Then::Nothing;
+        let background = job.then == Then::Nothing && job.held.is_none();
         self.show_draft_state(cx);
         cx.spawn(async move |this, cx| {
             let saved = message.clone();
@@ -510,9 +537,15 @@ impl Fax {
 
     fn saved(&mut self, id: u64, message: Outgoing, result: Result<Outcome>, cx: &mut Context<Self>) {
         // A token without the scopes of Fax, or a revoked token, ends the session.
-        // Then no autosave tries again.
+        // Then no autosave tries again. A held message and a message to schedule are
+        // only in their job, so they keep the job and its usual error path.
         if let Err(error) = &result
             && let Some(end) = super::session_end(&format!("{error:#}"))
+            && self
+                .drafts
+                .jobs
+                .get(&id)
+                .is_none_or(|job| job.held.is_none() && !matches!(job.then, Then::Schedule(_)))
         {
             self.end_session(end, cx);
             return self.set_status(error.to_string(), cx);
@@ -523,8 +556,15 @@ impl Fax {
         let created = job.autosave.known.draft.is_none();
         job.saving = false;
         job.autosave.finish(&result, Instant::now());
+        if result.is_err() && matches!(job.then, Then::Schedule(_)) && job.pending.is_none() {
+            // A closed editor gives no new snapshot: the next try saves this content.
+            job.pending = Some((message.clone(), false));
+        }
         if let Ok(Outcome::Done(_)) = result {
             job.saved = Some(message);
+            if let (Some(Held { state: hold::State::Holding(_), .. }), Some(draft)) = (&job.held, &job.autosave.known.draft) {
+                self.drafts.held.add(&draft.id, unix_now());
+            }
             if created {
                 self.load_draft_count(cx);
             }
@@ -532,7 +572,7 @@ impl Fax {
         // The content that came while the save ran saves next.
         let job = self.drafts.jobs.get_mut(&id).expect("the job is there");
         if let Some((message, empty)) = job.pending.take()
-            && matches!(job.then, Then::Close | Then::Nothing)
+            && matches!(job.then, Then::Close | Then::Nothing | Then::Schedule(_))
             && matches!(result, Ok(Outcome::Done(_)))
         {
             return self.snapshot(id, message, empty, cx);
@@ -553,8 +593,9 @@ impl Fax {
             _ => None,
         };
         match then {
-            Then::Send(message) => return self.deliver(id, message, cx),
+            Then::Send(message) => return self.deliver(id, *message, cx),
             Then::Discard => return self.discard_job(id, cx),
+            Then::Schedule(at) => return self.schedule_saved(id, at, result, cx),
             Then::Close => match (result, &owner) {
                 (None | Some(Ok(Outcome::Done(_))), _) => {
                     self.drafts.jobs.remove(&id);
@@ -662,8 +703,8 @@ impl Fax {
         }
     }
 
-    /// Send the message of the composer through its job.
-    pub(super) fn send_composer(&mut self, message: Outgoing, cx: &mut Context<Self>) {
+    /// Send the message of the composer through its job, now or at the time `at`.
+    pub(super) fn send_composer(&mut self, message: Outgoing, at: Option<i64>, cx: &mut Context<Self>) {
         let Some(id) = self.compose_job() else {
             return;
         };
@@ -673,12 +714,17 @@ impl Fax {
         {
             job.thread = Some(answer.thread_id.clone());
             job.original = Some(answer.message.clone());
+            job.marker.kind = Some(answer.kind);
         }
-        self.send_job(id, message, cx);
+        match at {
+            Some(at) => self.schedule_job(id, message, at, cx),
+            None => self.send_job(id, message, cx),
+        }
     }
 
-    /// Send the reply box. Its job ends, and the next text starts a new one.
-    pub(super) fn send_reply_box(&mut self, message: Outgoing, thread: Thread, cx: &mut Context<Self>) {
+    /// Send the reply box, now or at the time `at`. Its job ends, and the next text
+    /// starts a new one.
+    pub(super) fn send_reply_box(&mut self, message: Outgoing, thread: Thread, at: Option<i64>, cx: &mut Context<Self>) {
         let id = match self.drafts.reply.take() {
             Some(id) => id,
             None => self.new_job(Owner::Closed, Some(Respond::Reply), None, None),
@@ -688,16 +734,69 @@ impl Fax {
             job.thread = Some(thread.id.clone());
             job.original = Some(thread.last().clone());
         }
-        self.send_job(id, message, cx);
+        match at {
+            Some(at) => self.schedule_job(id, message, at, cx),
+            None => self.send_job(id, message, cx),
+        }
+    }
+
+    /// Send later: close the editor, save the message as a draft now, and schedule
+    /// that draft after the save.
+    fn schedule_job(&mut self, id: u64, message: Outgoing, at: i64, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Owner::Composer(view) = &job.owner
+            && self.compose.as_ref().is_some_and(|compose| compose.view == *view)
+        {
+            self.compose = None;
+        }
+        job.owner = Owner::Closed;
+        job.baseline = false;
+        job.then = Then::Schedule(at);
+        if job.saving {
+            // The content saves after the save that runs.
+            job.pending = Some((message, false));
+            return self.set_status("Scheduling…", cx);
+        }
+        self.set_status("Scheduling…", cx);
+        self.snapshot(id, message, false, cx);
+    }
+
+    /// The save before a schedule ended. A failed save tries again later.
+    fn schedule_saved(&mut self, id: u64, at: i64, result: Option<&Result<Outcome>>, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        match result {
+            Some(Err(error)) => {
+                job.then = Then::Schedule(at);
+                return self.set_status(format!("Not scheduled yet: {error}. Fax tries again"), cx);
+            }
+            Some(Ok(Outcome::Changed | Outcome::Gone)) => {
+                self.drafts.jobs.remove(&id);
+                return self.set_status("Not scheduled: the draft changed in another app", cx);
+            }
+            _ => {}
+        }
+        let job = self.drafts.jobs.remove(&id).expect("the job is there");
+        let (Some(draft), Some(message)) = (job.autosave.known.draft, job.saved) else {
+            return self.set_status("Not scheduled: the message is empty", cx);
+        };
+        self.load_draft_count(cx);
+        self.add_scheduled(draft, at, &message, cx);
     }
 
     fn send_job(&mut self, id: u64, message: Outgoing, cx: &mut Context<Self>) {
+        if self.drafts.undo_send > 0 {
+            return self.hold(id, message, cx);
+        }
         let Some(job) = self.drafts.jobs.get_mut(&id) else {
             return;
         };
         if job.saving {
             // The send comes after the save that runs.
-            job.then = Then::Send(message);
+            job.then = Then::Send(Box::new(message));
             job.pending = None;
             return self.set_status("Sending…", cx);
         }
@@ -734,6 +833,10 @@ impl Fax {
                 };
                 if let Some(job) = this.drafts.jobs.get_mut(&id) {
                     job.saving = false;
+                }
+                let held = this.drafts.jobs.get(&id).is_some_and(|job| job.held.is_some());
+                if held {
+                    return this.held_result(id, result, cx);
                 }
                 match result {
                     Ok(Outcome::Done(_)) => {
@@ -913,6 +1016,9 @@ impl Fax {
         let Some(view) = self.open_compose(window, cx) else {
             return;
         };
+        // A change of a scheduled message would stop its send. Gmail web also cancels
+        // the schedule when the user opens the message.
+        self.unschedule(&opened.reference.id, cx);
         let content = content::content(&opened);
         let kind = content
             .marker
@@ -1139,6 +1245,23 @@ impl Fax {
         self.ask_snapshot(id, cx);
     }
 
+    /// Put a draft into Gmail of demo mode.
+    pub(super) fn add_demo_draft(&mut self, reference: DraftRef, raw: String) {
+        if let Some(demo) = &self.drafts.demo {
+            demo.drafts.lock().unwrap().0.push((reference, raw));
+            self.drafts.count = demo.count();
+        }
+    }
+
+    /// A different client changes the draft `id` of demo mode.
+    pub(super) fn demo_change_draft(&mut self, id: &str) {
+        if let Some(demo) = &self.drafts.demo
+            && let Some((reference, _)) = demo.drafts.lock().unwrap().0.iter_mut().find(|(r, _)| r.id == id)
+        {
+            reference.message_id = format!("{}-web", reference.message_id);
+        }
+    }
+
     /// The saves of demo mode fail with `error`, or work again with `None`.
     pub(super) fn demo_save_error(&mut self, error: Option<&str>) {
         if let Some(demo) = &self.drafts.demo {
@@ -1164,10 +1287,188 @@ impl Fax {
     }
 }
 
+impl Fax {
+    /// Undo Send: close the editor, save the message as a draft now, and send it at
+    /// the end of the hold.
+    fn hold(&mut self, id: u64, message: Outgoing, cx: &mut Context<Self>) {
+        let seconds = self.drafts.undo_send;
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Owner::Composer(view) = &job.owner
+            && self.compose.as_ref().is_some_and(|compose| compose.view == *view)
+        {
+            self.compose = None;
+        }
+        let state = hold::State::start(Instant::now(), seconds);
+        job.owner = Owner::Closed;
+        job.then = Then::Nothing;
+        job.baseline = false;
+        job.held = Some(Held {
+            state,
+            message: message.clone(),
+        });
+        if let Some(draft) = &job.autosave.known.draft {
+            self.drafts.held.add(&draft.id, unix_now());
+        }
+        // The content goes to Gmail now, so that it is safe while the hold runs.
+        self.snapshot(id, message, false, cx);
+        self.show_held_notice(id, "Sending…".into(), Some(Duration::from_secs(seconds)), cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(seconds)).await;
+            this.update(cx, |this, cx| this.release(id, state, cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The end of the hold `state` of a job: send the message, unless the user
+    /// undid it or sent it again with a new hold.
+    fn release(&mut self, id: u64, state: hold::State, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let Some(held) = job.held.as_mut().filter(|held| held.state == state) else {
+            return;
+        };
+        if !held.state.release() {
+            return;
+        }
+        let message = held.message.clone();
+        if job.saving {
+            // The send comes after the save that runs, with the newest content.
+            job.then = Then::Send(Box::new(message));
+            job.pending = None;
+            return;
+        }
+        self.deliver(id, message, cx);
+    }
+
+    /// Demo mode: end each hold now.
+    pub(super) fn release_holds(&mut self, cx: &mut Context<Self>) {
+        let holds: Vec<(u64, hold::State)> = self
+            .drafts
+            .jobs
+            .iter()
+            .filter_map(|(id, job)| Some((*id, job.held.as_ref()?.state)))
+            .collect();
+        for (id, state) in holds {
+            self.release(id, state, cx);
+        }
+    }
+
+    /// The result of the send after a hold. A failed send keeps the draft, and the
+    /// notice can open the message again.
+    fn held_result(&mut self, id: u64, result: Result<Outcome>, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Some(draft) = &job.autosave.known.draft {
+            self.drafts.held.remove(&draft.id);
+        }
+        match result {
+            Ok(Outcome::Done(_)) => {
+                self.drafts.jobs.remove(&id);
+                self.set_status("Sent", cx);
+                self.show_notice("Message sent".into(), None, cx);
+                self.load_draft_count(cx);
+                self.sync(cx);
+            }
+            Ok(outcome) => {
+                job.autosave.finish(&Ok(outcome), Instant::now());
+                if let Some(held) = job.held.as_mut() {
+                    held.state.fail();
+                }
+                let text = "Not sent: the draft changed in another app";
+                self.set_status(text, cx);
+                self.show_held_notice(id, text.into(), None, cx);
+            }
+            Err(error) => {
+                if let Some(held) = job.held.as_mut() {
+                    held.state.fail();
+                }
+                self.set_status(not_sent(&error), cx);
+                self.show_held_notice(id, "Not sent. The message is in Drafts".into(), None, cx);
+            }
+        }
+        self.show_draft_state(cx);
+    }
+
+    /// Undo of a hold, or Open after a failed send: the message comes back into the
+    /// composer, with its job and its draft.
+    pub(super) fn undo_send(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let Some(held) = job.held.as_mut() else {
+            return;
+        };
+        if self.compose.is_some() && matches!(held.state, hold::State::Failed) {
+            return self.set_status("Close the open message first", cx);
+        }
+        if !held.state.undo() {
+            return;
+        }
+        let message = job.held.take().expect("the job holds a message").message;
+        if let Some(draft) = &job.autosave.known.draft {
+            self.drafts.held.remove(&draft.id);
+        }
+        if self.compose.is_some() {
+            // The message stays a draft. The save that runs ends the job.
+            if job.saving {
+                job.then = Then::Close;
+            } else {
+                self.drafts.jobs.remove(&id);
+            }
+            self.show_notice("Sending undone. The message is in Drafts".into(), None, cx);
+            return self.load_draft_count(cx);
+        }
+        let Some(view) = self.open_compose(window, cx) else {
+            return;
+        };
+        // The composer gets the job of the message, not a new one.
+        let new = self.compose_job().expect("the composer has a job");
+        self.drafts.jobs.remove(&new);
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let kind = job.marker.kind;
+        let content = content::of_outgoing(&message, &job.marker);
+        view.update(cx, |composer, cx| {
+            composer.open_draft(&content, message.files.clone(), kind.is_some(), window, cx)
+        });
+        job.owner = Owner::Composer(view.clone());
+        job.baseline = true;
+        if let Some(compose) = self.compose.as_mut() {
+            compose.job = id;
+            if let (Some(kind), Some(thread_id), Some(message)) = (kind, job.thread.clone(), job.original.clone()) {
+                compose.answer = Some(respond::Answer { thread_id, message, kind });
+            }
+        }
+        // The content as it came back, so that a close without a change saves nothing.
+        if let Some(job) = self.drafts.jobs.get_mut(&id)
+            && !job.saving
+        {
+            job.autosave.start();
+        }
+        view.update(cx, |composer, cx| composer.snapshot(cx));
+        self.show_notice("Sending undone".into(), None, cx);
+        self.show_draft_state(cx);
+    }
+}
+
+/// The time now in Unix seconds, for `held.json`.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
 /// The reply of the reply box to `original`, as the reply box sends it.
 pub(super) fn reply_message(
     original: &Message,
     me: &[String],
+    from: Option<&crate::gmail::Alias>,
     parts: crate::editor::Parts,
     quote: Option<&Quote>,
     files: Vec<Attached>,
@@ -1180,7 +1481,10 @@ pub(super) fn reply_message(
         Some(quote) => quote.embed(html),
         None => (html, Vec::new()),
     };
+    let (from, reply_address) = super::from::headers(from);
     Outgoing {
+        from,
+        reply_address,
         to: reply::header_items(&to),
         cc: Vec::new(),
         bcc: Vec::new(),

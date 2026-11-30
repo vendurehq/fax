@@ -105,9 +105,25 @@ pub enum Step {
     /// `on` (in sync), `remote` (a change waits), `conflict` (both Macs changed
     /// "Trips") or `fork` (two records after the same record).
     Sync(&'static str),
+    /// Add the send-as addresses of `demo.rs`, and address the thread `invoice` to
+    /// billing@example.com. Demo mode starts without send-as addresses.
+    Aliases,
+    /// Set the Undo Send hold to this many seconds. Demo mode starts with 0 (off).
+    UndoSend(u64),
+    /// End each Undo Send hold now, as its timer does.
+    Release,
+    /// Start as after a quit while this many messages were in the hold.
+    Unsent(usize),
     /// Make the window 1720 × 900 points, so that the detail pane is wider
     /// than the mail column.
     Wide,
+    /// Set the clock of Schedule Send to today at 09:30 plus this many seconds, and
+    /// check the scheduled messages. Demo mode starts with the real clock.
+    Clock(i64),
+    /// Schedule the drafts of `demo::scheduled` after the clock.
+    Scheduled,
+    /// A different client changes the draft with this id.
+    Changes(&'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -749,6 +765,152 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "filters",
         steps: &[Press("shift-f")],
+    },
+    // Undo Send.
+    Scene {
+        name: "undo-send",
+        steps: &[
+            UndoSend(10),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "undo-send-reopened",
+        steps: &[
+            UndoSend(10),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-enter"),
+            Press("z"),
+        ],
+    },
+    Scene {
+        name: "undo-send-failed",
+        steps: &[
+            UndoSend(10),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks, I will check."),
+            Press("cmd-enter"),
+            Release,
+        ],
+    },
+    Scene {
+        name: "undo-send-quit",
+        steps: &[Unsent(1)],
+    },
+    Scene {
+        name: "schedule-picker",
+        steps: &[
+            Clock(0),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-shift-enter"),
+            Type("2026-12-24 09:00"),
+        ],
+    },
+    Scene {
+        name: "schedule-reply-picker",
+        steps: &[
+            Clock(0),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks, I will check."),
+            Press("cmd-shift-enter"),
+        ],
+    },
+    Scene {
+        name: "schedule-notice",
+        steps: &[
+            Clock(0),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden kickoff"),
+            Press("tab"),
+            Type("See you at 10."),
+            Press("cmd-shift-enter"),
+            Press("enter"),
+        ],
+    },
+    Scene {
+        name: "scheduled",
+        steps: &[Clock(0), Scheduled, View("SCHEDULED")],
+    },
+    Scene {
+        name: "scheduled-time",
+        steps: &[Clock(0), Scheduled, View("SCHEDULED"), Press("t")],
+    },
+    Scene {
+        name: "schedule-late",
+        steps: &[Clock(0), Scheduled, Clock(3 * 3600)],
+    },
+    Scene {
+        name: "schedule-changed",
+        steps: &[Clock(0), Scheduled, Changes("r-later-1"), Clock(90 * 60)],
+    },
+    Scene {
+        name: "undo-send-settings",
+        steps: &[UndoSend(20), Press("cmd-,")],
+    },
+    Scene {
+        name: "compose-from",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Invoice 2318, corrected"),
+            Press("tab"),
+            Type("Here is the corrected invoice."),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("down"),
+            Press("enter"),
+        ],
+    },
+    Scene {
+        name: "compose-from-list",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("cmd-shift-f"),
+            Press("down"),
+        ],
+    },
+    Scene {
+        name: "reply-from",
+        steps: &[
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("The corrected invoice is attached."),
+        ],
+    },
+    Scene {
+        name: "reply-from-list",
+        steps: &[
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("The corrected invoice is attached."),
+            Press("cmd-shift-f"),
+        ],
     },
 ];
 
@@ -1463,6 +1625,147 @@ pub const CHECKS: &[Scene] = &[
         name: "check-draft-hostile",
         steps: &[Drafts, OpenDraft("r-invoice"), Expect(CLEAN), Expect(NO_REMOTE)],
     },
+    // Undo Send: Undo brings the message back with each part, and the send after
+    // the hold has them.
+    // A change of the From address: its signature replaces the one that the user
+    // did not edit, also with none. The headers have the address and its Reply-To.
+    Scene {
+        name: "check-from",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Workshop hours"),
+            Press("tab"),
+            Body(BODY),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Alex Morgan')"),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("enter"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("enter"),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Invoices and payments')"),
+            Sends(BODY, Sig::Edited("Invoices and payments")),
+            Mail(&[
+                "From: Fernhill Billing <billing@example.com>\r\n",
+                "To: lena.fischer@example.com\r\n",
+                "!\r\nReply-To:",
+                "!Alex Morgan",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A reply goes from the address that got the message, with its signature. A
+    // signature that the user removed does not come back with another address.
+    Scene {
+        name: "check-from-reply",
+        steps: &[
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("Corrected invoice attached."),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Invoices and payments')"),
+            Sends("Corrected invoice attached.", Sig::Edited("Invoices and payments")),
+            Mail(&[
+                "threadId: invoice\r\n",
+                "From: Fernhill Billing <billing@example.com>\r\n",
+                "To: Lena Fischer <lena.fischer@example.com>\r\n",
+                "In-Reply-To: <invoice-0@example.com>\r\n",
+                "!\r\nReply-To:",
+            ]),
+            Press("cmd-enter"),
+            Press("r"),
+            Type("Hi"),
+            Press("cmd-shift-s"),
+            Press("cmd-shift-f"),
+            Press("up"),
+            Press("up"),
+            Press("enter"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Sends("Hi", Sig::Removed),
+            Mail(&["threadId: invoice\r\n", "From: Alex Morgan <alex.morgan@example.com>\r\n"]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A scheduled reply goes as the draft in Gmail, in its thread, from the address
+    // that got the message, without the header of Fax.
+    Scene {
+        name: "check-schedule",
+        steps: &[
+            Clock(0),
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("Corrected invoice attached."),
+            Native("cmd-shift-enter"),
+            Press("enter"),
+            Mail(&[
+                "threadId: invoice\r\n",
+                "From: Fernhill Billing <billing@example.com>\r\n",
+                "To: Lena Fischer <lena.fischer@example.com>\r\n",
+                "In-Reply-To: <invoice-0@example.com>\r\n",
+                "!X-Fax-Draft",
+            ]),
+            Clock(22 * 3600 + 30 * 60),
+        ],
+    },
+    // A signature that the user edited stays with another From address.
+    Scene {
+        name: "check-from-signature",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Workshop hours"),
+            Press("tab"),
+            Body(BODY),
+            Script(CARET_IN_SIGNATURE),
+            Type(" Jr"),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("enter"),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Alex Morgan Jr')"),
+            Sends(BODY, Sig::Edited("Alex Morgan Jr")),
+            Mail(&["From: Fernhill Team <team@example.com>\r\n", "Reply-To: hello@example.com\r\n"]),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-undo-send",
+        steps: &[
+            UndoSend(10),
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Held"),
+            Press("tab"),
+            Body(BODY),
+            Press("cmd-enter"),
+            Press("z"),
+            Expect("!!document.querySelector('[data-fax-signature]')"),
+            Sends(BODY, Sig::Default),
+            Mail(&["To: maya.okafor@example.com\r\n", "Subject: Held\r\n", "!X-Fax-Draft"]),
+            Press("cmd-enter"),
+            Release,
+        ],
+    },
+    // A reply in the hold: the send after the hold goes into the thread.
+    Scene {
+        name: "check-undo-send-reply",
+        steps: &[
+            UndoSend(5),
+            Open("contract"),
+            Press("r"),
+            Type("Thanks, I will check."),
+            Mail(&["threadId: contract\r\n", "Subject: Re: Contract review before Friday\r\n", "In-Reply-To: <contract-2@example.com>\r\n"]),
+            Press("cmd-enter"),
+            Release,
+        ],
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static Scene> {
@@ -1754,7 +2057,11 @@ fn play(
             cx.notify();
         })?,
         View(id) => this.update(cx, |fax, cx| {
-            fax.set_view(super::View::Label(id.to_string()), cx)
+            let view = match *id {
+                "SCHEDULED" => super::View::Scheduled,
+                id => super::View::Label(id.to_string()),
+            };
+            fax.set_view(view, cx)
         })?,
         Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
         AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
@@ -1835,7 +2142,28 @@ fn play(
             fax.demo_sync(kind, cx);
             cx.notify();
         })?,
+        Aliases => this.update(cx, |fax, cx| {
+            let billing = |thread: &mut crate::gmail::Thread| {
+                if thread.id == "invoice" {
+                    thread.messages[0].to = "Fernhill Billing <billing@example.com>".into();
+                }
+            };
+            fax.threads.iter_mut().for_each(billing);
+            fax.fixture.iter_mut().flatten().for_each(billing);
+            fax.set_aliases(demo::aliases(), cx);
+        })?,
+        UndoSend(seconds) => this.update(cx, |fax, _| fax.drafts.undo_send = *seconds)?,
+        Release => this.update(cx, |fax, cx| fax.release_holds(cx))?,
+        Unsent(count) => this.update(cx, |fax, cx| {
+            for n in 0..*count {
+                fax.drafts.held.add(&format!("r-held-{n}"), 0);
+            }
+            fax.unsent_at_start(cx);
+        })?,
         Wide => window.resize(size(px(1720.), px(900.))),
+        Clock(seconds) => this.update(cx, |fax, cx| fax.demo_clock(*seconds, cx))?,
+        Scheduled => this.update(cx, |fax, cx| fax.demo_scheduled(cx))?,
+        Changes(id) => this.update(cx, |fax, _| fax.demo_change_draft(id))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

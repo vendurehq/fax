@@ -213,7 +213,24 @@ pub(super) struct Notice {
     pub(super) undo: Option<u64>,
     /// The saved file that "Show in Finder" shows.
     pub(super) reveal: Option<std::path::PathBuf>,
+    /// A message of Undo Send that the notice can take back or open.
+    pub(super) reopen: Option<Reopen>,
     _hide: Task<()>,
+}
+
+/// What the button of a notice about a sent message does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Reopen {
+    /// Stop the send of this job in the hold (`z`).
+    Undo(u64),
+    /// Open the message of this job, whose send failed (`o`).
+    Open(u64),
+    /// Open the Drafts view, after a hold that the app did not finish (`o`).
+    Drafts,
+    /// Cancel the schedule of the message of the notice and open it (`z`).
+    Unschedule,
+    /// Open the scheduled message of the notice, which changed in a different client (`o`).
+    Scheduled,
 }
 
 impl Fax {
@@ -466,9 +483,14 @@ impl Fax {
     }
 
     pub(super) fn show_notice(&mut self, text: String, undo: Option<u64>, cx: &mut Context<Self>) {
+        self.show_notice_for(text, undo, NOTICE_TIME, cx);
+    }
+
+    /// A notice that shows for `time`.
+    pub(super) fn show_notice_for(&mut self, text: String, undo: Option<u64>, time: Duration, cx: &mut Context<Self>) {
         let id = self.notice.as_ref().map_or(0, |notice| notice.id + 1);
         let hide = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTICE_TIME).await;
+            cx.background_executor().timer(time).await;
             this.update(cx, |this, cx| {
                 if this.notice.as_ref().is_some_and(|notice| notice.id == id) {
                     this.notice = None;
@@ -484,6 +506,7 @@ impl Fax {
             text: text.into(),
             undo,
             reveal: None,
+            reopen: None,
             _hide: hide,
         });
     }
@@ -507,7 +530,7 @@ impl Fax {
             .gap(px(12.))
             .h(px(36.))
             .pl(px(12.))
-            .pr(px(if notice.undo.is_some() || notice.reveal.is_some() { 4. } else { 12. }))
+            .pr(px(if notice.undo.is_some() || notice.reveal.is_some() || notice.reopen.is_some() { 4. } else { 12. }))
             .rounded(theme::RADIUS_12)
             .bg(p.menu)
             .shadow(p.overlay_shadow())
@@ -528,6 +551,28 @@ impl Fax {
                         .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
                         .child("Undo")
                         .child(kbd("Z", p)),
+                )
+            })
+            .when_some(notice.reopen, |notice, reopen| {
+                let (label, key) = match reopen {
+                    Reopen::Undo(_) | Reopen::Unschedule => ("Undo", "Z"),
+                    Reopen::Open(_) | Reopen::Drafts | Reopen::Scheduled => ("Open", "O"),
+                };
+                notice.child(
+                    div()
+                        .id("notice-reopen")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(theme::RADIUS_6)
+                        .font_weight(theme::WEIGHT_MEDIUM)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| this.reopen(reopen, window, cx)))
+                        .child(label)
+                        .child(kbd(key, p)),
                 )
             })
             .when(notice.reveal.is_some(), |notice| {

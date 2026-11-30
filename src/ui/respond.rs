@@ -6,11 +6,13 @@ use gpui_kit::*;
 
 use super::Fax;
 use super::attach as attach_ui;
+use super::from;
 use crate::attach::Attached;
 use crate::compose::Outgoing;
-use crate::gmail::{Draft, Message};
+use crate::gmail::{Alias, Draft, Message};
 use crate::mime;
 use crate::reply::{self, Quote, Respond};
+use crate::signature::Signature;
 
 /// The message that the open composer answers.
 pub struct Answer {
@@ -55,7 +57,8 @@ pub fn draft<'a>(
     files: &'a [mime::File],
 ) -> Draft<'a> {
     Draft {
-        from: None,
+        from: message.from.as_deref(),
+        reply_address: message.reply_address.as_deref(),
         marker: None,
         to: &message.to,
         cc: &message.cc,
@@ -70,9 +73,102 @@ pub fn draft<'a>(
 }
 
 impl Fax {
-    /// The addresses of the user. The send-as aliases go here too.
+    /// The addresses of the user: the account and its send-as addresses.
     pub(super) fn my_addresses(&self) -> Vec<String> {
-        vec![self.me.clone()]
+        std::iter::once(self.me.clone())
+            .chain(self.aliases.iter().map(|alias| alias.email.clone()))
+            .collect()
+    }
+
+    /// The send-as address of a reply to `original`: the choice of the user in
+    /// the reply box, or else the address that got the message.
+    pub(super) fn reply_alias(&self, original: &Message) -> Option<&Alias> {
+        let chosen = self
+            .reply_from
+            .as_deref()
+            .filter(|_| self.selected_thread().is_some_and(|thread| thread.last().id == original.id))
+            .and_then(|email| from::find(&self.aliases, email));
+        chosen.or_else(|| from::alias_for(&self.aliases, original))
+    }
+
+    /// The signature of the reply box: that of its send-as address. Without send-as
+    /// addresses, as in most scenes, it is the default signature.
+    pub(super) fn reply_signature(&self) -> Option<Signature> {
+        let Some(original) = self.selected_thread().map(|thread| thread.last()) else {
+            return self.signature.clone();
+        };
+        match self.reply_alias(original) {
+            Some(alias) => alias.signature.clone().map(Signature::new),
+            None => self.signature.clone(),
+        }
+    }
+
+    /// The send-as addresses arrived. The default one gives the signature.
+    pub(super) fn set_aliases(&mut self, aliases: Vec<Alias>, cx: &mut Context<Self>) {
+        let signature = crate::gmail::default_alias(&aliases).and_then(|alias| alias.signature.clone());
+        self.aliases = aliases;
+        if let Some(compose) = &self.compose {
+            let aliases = self.aliases.clone();
+            compose
+                .view
+                .update(cx, |composer, cx| composer.set_aliases(aliases, cx));
+        }
+        self.set_signature(signature, cx);
+    }
+
+    /// `⌘⇧F` or a click: open or close the list of the From addresses of the reply box.
+    pub(super) fn toggle_reply_from(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.aliases.len() < 2 {
+            return;
+        }
+        match self.reply_picker.take() {
+            Some(picker) => picker.close(window, cx),
+            None => {
+                let current = self.reply_from_alias().map(|alias| alias.email.clone());
+                let index = current
+                    .and_then(|email| self.aliases.iter().position(|alias| alias.email == email))
+                    .unwrap_or(0);
+                self.reply_picker = Some(from::Picker::open(index, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The send-as address of the reply box.
+    pub(super) fn reply_from_alias(&self) -> Option<&Alias> {
+        self.selected_thread().and_then(|thread| self.reply_alias(thread.last()))
+    }
+
+    pub(super) fn pick_reply_from(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.reply_picker.take() {
+            picker.close(window, cx);
+        }
+        let Some(alias) = self.aliases.get(index).cloned() else {
+            return;
+        };
+        if self.reply_from_alias().is_some_and(|current| current.email == alias.email) {
+            return cx.notify();
+        }
+        self.reply_from = Some(alias.email);
+        let signature = alias.signature.map(Signature::new);
+        self.reply
+            .update(cx, |reply, cx| reply.swap_signature(signature, cx));
+        self.reply_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reply_from_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.aliases.len();
+        match self.reply_picker.as_mut().and_then(|picker| picker.key(key, count)) {
+            Some(from::Key::Pick(index)) => self.pick_reply_from(index, window, cx),
+            Some(from::Key::Close) => {
+                if let Some(picker) = self.reply_picker.take() {
+                    picker.close(window, cx);
+                }
+            }
+            Some(from::Key::Moved) | None => {}
+        }
+        cx.notify();
     }
 
     /// The quote of `message` with the inline images that the mail view
@@ -130,8 +226,12 @@ impl Fax {
         let subject = reply::subject(kind, &message.subject);
         let quote = self.quote_of(&thread_id, &message, kind);
         let files = quote.as_ref().map(|(_, files)| files.clone()).unwrap_or_default();
+        let alias = from::alias_for(&self.aliases, &message).map(|alias| alias.email.clone());
         view.update(cx, |composer, cx| {
-            composer.respond(to, cc, subject, quote, window, cx)
+            composer.respond(to, cc, subject, quote, window, cx);
+            if let Some(email) = alias {
+                composer.set_from(&email, true, cx);
+            }
         });
         if let Some(compose) = &mut self.compose {
             compose.answer = Some(Answer {
