@@ -45,7 +45,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `compose-link` | The link field (`⌘K`) open below the body, with a URL typed |
 | `compose-markdown` | Markdown typed key by key, with `⌘I`, with `⌘K` and no selection, and with `_italic_` and `__bold__` |
 | `compose-suggestions` | `an` typed in To, with the suggestions open |
-| `compose-discard` | The prompt to discard the message |
+| `compose-discard` | The prompt to discard the message, after `⌘⇧D` |
 | `reply` | Text in the reply box of an open thread, with the signature below it |
 | `reply-no-signature` | The `reply` scene after `⌘⇧S` removed the signature |
 | `thread-actions` | An open thread, with the action buttons in its header |
@@ -86,6 +86,17 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `select-labels` | The label picker (`l`) for two selected threads |
 | `select-archive` | Two selected threads archived with `e`, and the notice with Undo |
 | `select-all-mail` | All Mail with each row selected with `⌘A`, and actions off with their reason |
+| `drafts` | The Drafts view with its count, a draft open |
+| `drafts-discard` | The prompt of `#` in the Drafts view |
+| `draft-thread` | A thread with a draft of a reply: the draft in red, with "Edit draft" |
+| `draft-open` | A reply draft opened from Drafts in the composer, with its quote closed |
+| `draft-foreign` | A draft from Gmail web with a table and a color, and the warning of the lost formats |
+| `draft-saved` | A new message after a save: "Saved" in the footer |
+| `draft-retry` | A new message after a failed save: "Not saved. Retry in N s" |
+| `draft-changed` | The prompt for a draft that changed in another app |
+| `draft-gone` | The prompt for a draft that another app sent or discarded |
+| `draft-discard` | The prompt of `⌘⇧D` for a saved draft: Gmail deletes it permanently |
+| `reply-draft` | Text in the reply box after a save |
 | `smart-view` | The view of the smart filter "Trips", which is on and adds the label Travel, with the flight open |
 | `smart-preview` | The view of the smart filter "Money" in preview, with the probabilities of Jev |
 | `smart-more` | "More like this" (`m`) on an open thread: the filters and "New smart filter…" |
@@ -117,6 +128,8 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `jev-off` | The inbox without a Jev key: "Jev is off. Add key" in the sidebar |
 | `jev-key` | The Jev dialog (`⌘,`) without a key, with a masked key typed |
 | `jev-key-saved` | The Jev dialog with a key in the keychain: Remove key |
+| `update` | A check with `⌘⇧U` found a newer version: the notice in the sidebar |
+| `update-settings` | The settings dialog (`⌘,`) after that check: the version, the automatic check and Check now |
 
 `cargo run -- --scenes` lists them.
 
@@ -131,7 +144,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `AllMail`, `Older(n)`, `ListEnd`, `More`, `Fail(error)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Attach(name, size)`, `Fails(name)`, `Link(path)`, `Mail(lines)`, `Filters`, `Filter(id)`, `Setup`, `JevOff` and `Sync(kind)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `AllMail` opens All Mail. `Older(n)` adds `n` older threads to the inbox of the fixture, and Jev has sorted those of the first page. `ListEnd` scrolls the list to its end. `More` shows the open view while its next page loads. `Fail(error)` makes the list of the open view fail with this error, as Gmail answers it. In a scene, a search matches a fixture thread when each word of the query, without its operator, is in the sender, the subject or a body. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. With a composer open, `Busy` shows the forwarded file with this name as a file whose bytes load. `Attach` adds a demo file with this name and size to the composer, or else to the reply box. `Fails` shows the forwarded file with this name as a file that did not load. `Setup` shows the setup screen, as a start without a Google client does. In demo mode, its Save writes no file. Demo mode has a Jev key in the keychain. `JevOff` removes it, and the dialog (`⌘,`) adds or removes it without the keychain. `Filters` puts in the two smart filters of `demo.rs`. In demo mode, a filter matches a thread when a word of its description is in the sender, the subject or the body. `Filter(id)` opens the view of a smart filter. `Sync(kind)` turns on the sync of smart filters with the records in memory, not in Gmail, and puts records of another Mac there: `on` (in sync), `remote` (a change waits), `conflict` (both Macs changed "Trips") or `fork` (two newest records). In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and opens no panel. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `AllMail`, `Older(n)`, `ListEnd`, `More`, `Fail(error)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Attach(name, size)`, `Fails(name)`, `Link(path)`, `Mail(lines)`, `Filters`, `Filter(id)`, `Setup`, `JevOff`, `Sync(kind)`, `Drafts`, `OpenDraft(id)`, `Save`, `SaveError(error)` and `Elsewhere(gone)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `AllMail` opens All Mail. `Older(n)` adds `n` older threads to the inbox of the fixture, and Jev has sorted those of the first page. `ListEnd` scrolls the list to its end. `More` shows the open view while its next page loads. `Fail(error)` makes the list of the open view fail with this error, as Gmail answers it. In a scene, a search matches a fixture thread when each word of the query, without its operator, is in the sender, the subject or a body. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. With a composer open, `Busy` shows the forwarded file with this name as a file whose bytes load. `Attach` adds a demo file with this name and size to the composer, or else to the reply box. `Fails` shows the forwarded file with this name as a file that did not load. `Setup` shows the setup screen, as a start without a Google client does. In demo mode, its Save writes no file. Demo mode has a Jev key in the keychain. `JevOff` removes it, and the dialog (`⌘,`) adds or removes it without the keychain. `Filters` puts in the two smart filters of `demo.rs`. In demo mode, a filter matches a thread when a word of its description is in the sender, the subject or the body. `Filter(id)` opens the view of a smart filter. `Sync(kind)` turns on the sync of smart filters with the records in memory, not in Gmail, and puts records of another Mac there: `on` (in sync), `remote` (a change waits), `conflict` (both Macs changed "Trips") or `fork` (two newest records). `Drafts` puts the drafts of `demo::drafts` into the Gmail of demo mode and into their threads. `OpenDraft` opens the draft with this id in the composer. `Save` saves the draft of the open composer, or else of the reply box, now. `SaveError` makes each next save fail with this error, or work again with `None`. `Elsewhere` changes the draft of the open composer in another app, or with `true` sends or discards it there. In demo mode, drafts stay in memory. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and opens no panel. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
@@ -161,7 +174,7 @@ A check scene uses these steps:
 | `check-output-long` | The output of a long body |
 | `check-signature-edited` | A signature that the user edited is sent as edited |
 | `check-signature-removed` | `⌘⇧S` removes the signature, and the mail has none |
-| `check-signature-deleted` | A signature that the user selected and deleted is not sent |
+| `check-signature-deleted` | A signature that the user selected and deleted is not sent, and its empty card goes away |
 | `check-signature-late` | A signature that arrives after the composer opened goes at the end |
 | `check-signature-late-removed` | A late signature does not go in after `⌘⇧S` |
 | `check-hostile-signature` | A signature with script, `onerror`, a `javascript:` link, an iframe, a meta refresh, a form and `</script>` runs no script and keeps its text |
@@ -178,6 +191,13 @@ A check scene uses these steps:
 | `check-quote-image` | The inline image of a forwarded quote shows from a `data:` URL and goes as a part with its `Content-ID` |
 | `check-quote-image-removed` | A forward without its quote sends no part for the image |
 | `check-drop` | A dropped file, a `file:` URL in text and a `file:` URL in HTML do not go into the page. Dropped text does |
+| `check-draft-round-trip` | A saved draft opens again with each format of the editor, its recipients, its subject and its signature. The sent mail has no `X-Fax-Draft` header |
+| `check-draft-signature-edited` | An edited signature stays edited after a save and an open |
+| `check-draft-signature-removed` | A draft without signature opens without signature |
+| `check-draft-signature-deleted` | A signature that the user selected and deleted leaves no empty card, and the draft has no signature, as after `⌘⇧S` |
+| `check-draft-quote` | A reply all draft keeps its quote and the open state of the quote |
+| `check-draft-import` | A draft from Gmail web goes through the clean step of pasted HTML |
+| `check-draft-hostile` | A hostile draft runs no script, loses its hostile parts and loads no remote image |
 
 `⌘C`, `⌘X` and `⌘V` from the pasteboard have no check, because a check would change the pasteboard of the developer. `check-paste` calls the paste function of the script directly.
 

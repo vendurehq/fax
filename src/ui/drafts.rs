@@ -1,0 +1,1194 @@
+//! Drafts in the app: the autosave of the composer and of the reply box, the send
+//! through the draft, the discard, and a draft from Gmail in the composer.
+//!
+//! Each message that the user writes has a job. The job asks its editor for the
+//! content (a snapshot) when `autosave::Autosave` says that a save is due, and
+//! saves it when it changed since the last save. The send of the message and the
+//! discard go through the job too, so that they come after a save that runs.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use gpui_kit::*;
+
+use super::{Fax, View, not_sent, respond};
+use crate::attach::{Attached, Source};
+use crate::autosave::{self, Autosave, Known, Outcome, Shown, Store};
+use crate::compose::{Ask, Composer, Outgoing, Resolution};
+use crate::drafts::{self as content, Marker};
+use crate::gmail::drafts::{DRAFT, DraftRef, Opened, open_raw};
+use crate::gmail::{Draft, Message, Thread};
+use crate::reply::{self, Quote, Respond};
+use crate::theme::{self, Palette};
+
+/// The time between two checks of the jobs. The text "Retry in N s" changes at
+/// each check.
+const TICK: Duration = Duration::from_secs(1);
+
+/// The editor of the message of a job.
+#[derive(Clone, PartialEq)]
+enum Owner {
+    Composer(Entity<Composer>),
+    /// The reply box, while its thread is open.
+    Reply,
+    /// The editor closed. A last save runs or waits.
+    Closed,
+}
+
+/// What comes after the save that runs.
+#[derive(Clone, PartialEq)]
+enum Then {
+    Nothing,
+    /// Close the editor after the save.
+    Close,
+    Send(Outgoing),
+    Discard,
+}
+
+struct Job {
+    autosave: Autosave,
+    marker: Marker,
+    owner: Owner,
+    /// The thread of an answer, and the message that it answers.
+    thread: Option<String>,
+    original: Option<Message>,
+    /// The content of the last save, or of the draft that the composer opened.
+    saved: Option<Outgoing>,
+    /// The next snapshot is the draft that the composer opened. It saves nothing.
+    baseline: bool,
+    /// A request of a save runs.
+    saving: bool,
+    /// A snapshot that came while a save ran, and whether it was empty.
+    pending: Option<(Outgoing, bool)>,
+    /// The files and the quote of a reply box that closed.
+    files: Vec<Attached>,
+    quote: Option<Quote>,
+    then: Then,
+}
+
+/// Demo mode: the drafts in memory, as raw RFC 5322 text, as Gmail keeps them.
+#[derive(Default)]
+pub(crate) struct DemoStore {
+    drafts: Mutex<(Vec<(DraftRef, String)>, u64)>,
+    /// A scene makes the saves fail with this error.
+    fail: Mutex<Option<String>>,
+}
+
+impl DemoStore {
+    fn new(drafts: Vec<(DraftRef, String)>) -> Self {
+        Self {
+            drafts: Mutex::new((drafts, 0)),
+            fail: Mutex::default(),
+        }
+    }
+
+    fn failed(&self) -> Result<()> {
+        match self.fail.lock().unwrap().clone() {
+            Some(error) => Err(anyhow!(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.drafts.lock().unwrap().0.len()
+    }
+}
+
+impl Store for DemoStore {
+    fn list(&self, _: bool) -> Result<(Vec<DraftRef>, bool)> {
+        let drafts = self.drafts.lock().unwrap();
+        Ok((drafts.0.iter().map(|(r, _)| r.clone()).collect(), true))
+    }
+    fn get(&self, id: &str, _: bool) -> Result<Option<DraftRef>> {
+        let drafts = self.drafts.lock().unwrap();
+        Ok(drafts.0.iter().find(|(r, _)| r.id == id).map(|(r, _)| r.clone()))
+    }
+    fn create(&self, draft: &Draft, thread: Option<&str>, _: bool) -> Result<DraftRef> {
+        self.failed()?;
+        let mut drafts = self.drafts.lock().unwrap();
+        drafts.1 += 1;
+        let n = drafts.1;
+        let reference = DraftRef {
+            id: format!("r-new-{n}"),
+            message_id: format!("r-new-{n}-m{n}"),
+            thread_id: thread.map_or_else(|| format!("draft-new-{n}"), str::to_string),
+        };
+        drafts.0.push((reference.clone(), draft.rfc822()));
+        Ok(reference)
+    }
+    fn update(&self, id: &str, draft: &Draft, _: Option<&str>, _: bool) -> Result<DraftRef> {
+        self.failed()?;
+        let mut drafts = self.drafts.lock().unwrap();
+        drafts.1 += 1;
+        let n = drafts.1;
+        let (reference, raw) = drafts
+            .0
+            .iter_mut()
+            .find(|(r, _)| r.id == id)
+            .ok_or_else(|| anyhow!("HTTP 404: Demo mode has no such draft"))?;
+        reference.message_id = format!("{id}-m{n}");
+        *raw = draft.rfc822();
+        Ok(reference.clone())
+    }
+    fn find(&self, token: &str, _: bool) -> Result<Option<DraftRef>> {
+        let drafts = self.drafts.lock().unwrap();
+        Ok(drafts.0.iter().find(|(_, raw)| raw.contains(&format!("token={token}"))).map(|(r, _)| r.clone()))
+    }
+    fn send(&self, _: Option<&str>, _: &Draft, _: Option<&str>) -> Result<()> {
+        Err(anyhow!("Demo mode has no network"))
+    }
+    fn delete(&self, id: &str) -> Result<()> {
+        self.drafts.lock().unwrap().0.retain(|(r, _)| r.id != id);
+        Ok(())
+    }
+    fn open(&self, id: &str) -> Result<Opened> {
+        let drafts = self.drafts.lock().unwrap();
+        let (reference, raw) = drafts
+            .0
+            .iter()
+            .find(|(r, _)| r.id == id)
+            .ok_or_else(|| anyhow!("HTTP 404: Demo mode has no such draft"))?;
+        Ok(open_raw(reference.clone(), raw))
+    }
+}
+
+/// The drafts of the app.
+#[derive(Default)]
+pub(super) struct Drafts {
+    demo: Option<Arc<DemoStore>>,
+    jobs: HashMap<u64, Job>,
+    next: u64,
+    /// The job of the reply box, for the open thread.
+    reply: Option<u64>,
+    /// The jobs whose snapshots the reply box gives next, in order.
+    reply_asks: VecDeque<u64>,
+    ticking: bool,
+    /// The number of drafts in Gmail, for the sidebar.
+    pub(super) count: usize,
+    /// The threads whose drafts a discard in the list deletes, after the user says yes.
+    confirm: Option<Vec<String>>,
+}
+
+/// The view of the drafts in the sidebar.
+pub(super) fn view() -> View {
+    View::Label(DRAFT.into())
+}
+
+/// The recipients of a draft for its row: the names, or else the addresses.
+pub(super) fn recipients(message: &Message) -> String {
+    let names: Vec<String> = reply::addresses(&message.to)
+        .into_iter()
+        .map(|r| if r.name.is_empty() { r.email } else { r.name })
+        .collect();
+    if names.is_empty() {
+        "No recipients".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// A local file or bytes that are there. A file that loads or did not load stops
+/// the save, so that no save drops it.
+fn files_ready(files: &[Attached]) -> bool {
+    !files
+        .iter()
+        .any(|file| matches!(file.source, Source::Loading { .. } | Source::Failed(_)))
+}
+
+/// The original of a draft that answers a message: the headers that the answer
+/// needs. The thread of the original can be closed, so the draft gives them.
+fn original_of(opened: &Opened) -> Message {
+    let mut original = opened.message.clone();
+    original.id = String::new();
+    original.attachments.clear();
+    original.rfc_id = opened.in_reply_to.clone();
+    original.references = opened
+        .message
+        .references
+        .trim()
+        .trim_end_matches(opened.in_reply_to.as_str())
+        .trim()
+        .to_string();
+    original
+}
+
+impl Fax {
+    /// The requests of drafts: Gmail, or the drafts in memory of demo mode.
+    fn draft_store(&self) -> Option<Arc<dyn Store + Send + Sync>> {
+        match &self.drafts.demo {
+            Some(demo) => Some(demo.clone()),
+            None => self.gmail.clone().map(|gmail| gmail as Arc<dyn Store + Send + Sync>),
+        }
+    }
+
+    /// Demo mode: the drafts of `demo::drafts` in Gmail and in their threads.
+    pub(super) fn demo_drafts(&mut self, with_fixture: bool, cx: &mut Context<Self>) {
+        let drafts = if with_fixture { crate::demo::drafts() } else { Vec::new() };
+        let now = chrono::Local::now().timestamp_millis();
+        let fixture = self.fixture.get_or_insert_with(Vec::new);
+        for (reference, raw) in &drafts {
+            let mut message = open_raw(reference.clone(), raw).message;
+            message.date = now;
+            match fixture.iter_mut().find(|t| t.id == reference.thread_id) {
+                Some(thread) => thread.messages.push(message),
+                None => fixture.push(Thread {
+                    id: reference.thread_id.clone(),
+                    messages: vec![message],
+                }),
+            }
+        }
+        // The open view shows the threads with their drafts.
+        for thread in &mut self.threads {
+            if let Some(fixed) = fixture.iter().find(|t| t.id == thread.id) {
+                *thread = fixed.clone();
+            }
+        }
+        let demo = Arc::new(DemoStore::new(drafts));
+        self.drafts.count = demo.count();
+        self.drafts.demo = Some(demo);
+        cx.notify();
+    }
+
+    /// Load the number of drafts for the sidebar (1 unit).
+    pub(super) fn load_draft_count(&mut self, cx: &mut Context<Self>) {
+        if let Some(demo) = &self.drafts.demo {
+            self.drafts.count = demo.count();
+            return;
+        }
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.draft_count() })
+                .await;
+            if let Ok(count) = result {
+                this.update(cx, |this, cx| {
+                    this.drafts.count = count;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Forget the drafts of the account at a sign-out.
+    pub(super) fn clear_drafts(&mut self) {
+        self.drafts = Drafts::default();
+    }
+
+    fn new_job(&mut self, owner: Owner, kind: Option<Respond>, thread: Option<String>, original: Option<Message>) -> u64 {
+        let id = self.drafts.next;
+        self.drafts.next += 1;
+        self.drafts.jobs.insert(
+            id,
+            Job {
+                autosave: Autosave::new(Known::default()),
+                marker: Marker::new(kind),
+                owner,
+                thread,
+                original,
+                saved: None,
+                baseline: false,
+                saving: false,
+                pending: None,
+                files: Vec::new(),
+                quote: None,
+                then: Then::Nothing,
+            },
+        );
+        id
+    }
+
+    /// The job of a new composer.
+    pub(super) fn composer_job(&mut self, view: Entity<Composer>) -> u64 {
+        self.new_job(Owner::Composer(view), None, None, None)
+    }
+
+    fn compose_job(&self) -> Option<u64> {
+        self.compose.as_ref().map(|compose| compose.job)
+    }
+
+    /// The user changed the message of a job.
+    fn edited(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        job.autosave.edit(Instant::now());
+        self.start_ticks(cx);
+    }
+
+    pub(super) fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.compose_job() {
+            self.edited(id, cx);
+        }
+    }
+
+    /// The user changed the reply box. Its job starts at the first change.
+    pub(super) fn reply_changed(&mut self, cx: &mut Context<Self>) {
+        let id = match self.drafts.reply {
+            Some(id) => id,
+            None => {
+                let Some(thread) = self.selected_thread() else {
+                    return;
+                };
+                let (thread_id, original) = (thread.id.clone(), thread.last().clone());
+                let id = self.new_job(Owner::Reply, Some(Respond::Reply), Some(thread_id), Some(original));
+                self.drafts.reply = Some(id);
+                id
+            }
+        };
+        self.edited(id, cx);
+    }
+
+    fn start_ticks(&mut self, cx: &mut Context<Self>) {
+        if self.drafts.ticking {
+            return;
+        }
+        self.drafts.ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let more = this.update(cx, |this, cx| this.tick(cx)).unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Start the saves that are due, and show the state of each job. False when no
+    /// job is left.
+    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let due: Vec<u64> = self
+            .drafts
+            .jobs
+            .iter()
+            .filter(|(_, job)| !job.saving && job.autosave.due(now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.ask_snapshot(id, cx);
+        }
+        self.show_draft_state(cx);
+        self.drafts.ticking = !self.drafts.jobs.is_empty();
+        self.drafts.ticking
+    }
+
+    /// Ask the editor of a job for its content. It comes as a snapshot.
+    fn ask_snapshot(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        job.autosave.start();
+        match job.owner.clone() {
+            Owner::Composer(view) => view.update(cx, |composer, cx| composer.snapshot(cx)),
+            Owner::Reply => {
+                self.drafts.reply_asks.push_back(id);
+                self.reply.update(cx, |reply, cx| reply.snapshot(cx));
+            }
+            Owner::Closed => {
+                if let Some((message, empty)) = job.pending.take() {
+                    self.snapshot(id, message, empty, cx);
+                }
+            }
+        }
+    }
+
+    /// The composer gave its content.
+    pub(super) fn composer_snapshot(&mut self, view: &Entity<Composer>, message: Outgoing, cx: &mut Context<Self>) {
+        let Some(compose) = self.compose.as_ref().filter(|compose| compose.view == *view) else {
+            return;
+        };
+        let id = compose.job;
+        let answer = compose
+            .answer
+            .as_ref()
+            .map(|answer| (answer.thread_id.clone(), answer.message.clone(), answer.kind));
+        let empty = !view.read(cx).has_content(cx);
+        if let Some(job) = self.drafts.jobs.get_mut(&id)
+            && let Some((thread, original, kind)) = answer
+        {
+            job.thread = Some(thread);
+            job.original = Some(original);
+            job.marker.kind = Some(kind);
+        }
+        self.snapshot(id, message, empty, cx);
+    }
+
+    /// The reply box gave its content: for the job that asked first.
+    pub(super) fn reply_snapshot(&mut self, parts: crate::editor::Parts, cx: &mut Context<Self>) {
+        let Some(id) = self.drafts.reply_asks.pop_front() else {
+            return;
+        };
+        let Some(job) = self.drafts.jobs.get(&id) else {
+            return;
+        };
+        let (files, quote) = match job.owner {
+            Owner::Reply => (self.reply_files.files().to_vec(), self.reply.read(cx).quote().cloned()),
+            _ => (job.files.clone(), job.quote.clone()),
+        };
+        let Some(original) = job.original.clone() else {
+            return;
+        };
+        let empty = parts.empty;
+        let message = reply_message(&original, &self.my_addresses(), parts, quote.as_ref(), files);
+        self.snapshot(id, message, empty, cx);
+    }
+
+    /// The content of a job is here. Save it when it changed.
+    fn snapshot(&mut self, id: u64, message: Outgoing, empty: bool, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if job.saving {
+            job.pending = Some((message, empty));
+            return;
+        }
+        if job.baseline {
+            job.baseline = false;
+            job.saved = Some(message);
+            job.autosave.unchanged();
+            return self.show_draft_state(cx);
+        }
+        let nothing = empty && job.autosave.known == Known::default();
+        if nothing || job.saved.as_ref() == Some(&message) {
+            job.autosave.unchanged();
+            return self.settled(id, None, cx);
+        }
+        if !files_ready(&message.files) {
+            job.autosave.later(Instant::now());
+            if job.then == Then::Close {
+                job.then = Then::Nothing;
+                if let Owner::Composer(view) = job.owner.clone() {
+                    let problem = "a file did not load".to_string();
+                    view.update(cx, |composer, cx| composer.ask_soon(Ask::NotSaved(problem), cx));
+                }
+            }
+            return self.show_draft_state(cx);
+        }
+        self.save(id, message, cx);
+    }
+
+    fn save(&mut self, id: u64, message: Outgoing, cx: &mut Context<Self>) {
+        let Some(store) = self.draft_store() else {
+            return;
+        };
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        job.saving = true;
+        job.autosave.shown = Shown::Saving;
+        job.marker.quote = message.quote;
+        let known = job.autosave.known.clone();
+        let (marker, token) = (job.marker.header(), job.marker.token.clone());
+        let (thread, original) = (job.thread.clone(), job.original.clone());
+        // A save on close goes now. An autosave waits for the quota and for a view load.
+        let background = job.then == Then::Nothing;
+        self.show_draft_state(cx);
+        cx.spawn(async move |this, cx| {
+            let saved = message.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let files = crate::attach::load(&message.files, &message.inline)?;
+                    let mut draft = respond::draft(&message, original.as_ref(), &files);
+                    draft.marker = Some(&marker);
+                    autosave::save(store.as_ref(), &known, &token, &draft, thread.as_deref(), background)
+                })
+                .await;
+            this.update(cx, |this, cx| this.saved(id, saved, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn saved(&mut self, id: u64, message: Outgoing, result: Result<Outcome>, cx: &mut Context<Self>) {
+        // A token without the scopes of Fax, or a revoked token, ends the session.
+        // Then no autosave tries again.
+        if let Err(error) = &result
+            && let Some(end) = super::session_end(&format!("{error:#}"))
+        {
+            self.end_session(end, cx);
+            return self.set_status(error.to_string(), cx);
+        }
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let created = job.autosave.known.draft.is_none();
+        job.saving = false;
+        job.autosave.finish(&result, Instant::now());
+        if let Ok(Outcome::Done(_)) = result {
+            job.saved = Some(message);
+            if created {
+                self.load_draft_count(cx);
+            }
+        }
+        // The content that came while the save ran saves next.
+        let job = self.drafts.jobs.get_mut(&id).expect("the job is there");
+        if let Some((message, empty)) = job.pending.take()
+            && matches!(job.then, Then::Close | Then::Nothing)
+            && matches!(result, Ok(Outcome::Done(_)))
+        {
+            return self.snapshot(id, message, empty, cx);
+        }
+        self.settled(id, Some(&result), cx);
+    }
+
+    /// No save runs for the job now. Do what waits for it.
+    fn settled(&mut self, id: u64, result: Option<&Result<Outcome>>, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let then = std::mem::replace(&mut job.then, Then::Nothing);
+        let owner = job.owner.clone();
+        let conflict = match result {
+            Some(Ok(Outcome::Changed)) => Some(Ask::Changed),
+            Some(Ok(Outcome::Gone)) => Some(Ask::Gone),
+            _ => None,
+        };
+        match then {
+            Then::Send(message) => return self.deliver(id, message, cx),
+            Then::Discard => return self.discard_job(id, cx),
+            Then::Close => match (result, &owner) {
+                (None | Some(Ok(Outcome::Done(_))), _) => {
+                    self.drafts.jobs.remove(&id);
+                    if let Owner::Composer(view) = &owner
+                        && self.compose.as_ref().is_some_and(|compose| compose.view == *view)
+                    {
+                        self.compose = None;
+                        cx.notify();
+                    }
+                }
+                (Some(Err(error)), Owner::Composer(view)) => {
+                    let error = error.to_string();
+                    view.update(cx, |composer, cx| composer.ask_soon(Ask::NotSaved(error), cx));
+                }
+                (Some(Err(_)), _) => {
+                    // A reply box that closed tries again later.
+                    job.then = Then::Close;
+                    if let Some((message, empty)) = job.pending.take() {
+                        job.pending = Some((message, empty));
+                    }
+                }
+                (Some(Ok(_)), Owner::Composer(_)) => {}
+                (Some(Ok(_)), _) => {
+                    self.drafts.jobs.remove(&id);
+                    self.set_status("A reply draft changed in another app. Fax did not save over it.", cx);
+                }
+            },
+            Then::Nothing => {}
+        }
+        if let (Some(ask), Owner::Composer(view)) = (conflict, owner) {
+            view.update(cx, |composer, cx| composer.ask_soon(ask, cx));
+        }
+        self.show_draft_state(cx);
+    }
+
+    /// Show the save state in the composer. The reply box reads it in its render.
+    fn show_draft_state(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(compose) = &self.compose
+            && let Some(job) = self.drafts.jobs.get(&compose.job)
+        {
+            let text = job.autosave.shown.text(now);
+            let has_draft = job.autosave.known != Known::default();
+            compose
+                .view
+                .update(cx, |composer, cx| composer.set_saved(text, has_draft, cx));
+        }
+        cx.notify();
+    }
+
+    /// The save state of the reply box.
+    pub(super) fn reply_saved(&self) -> Option<String> {
+        let job = self.drafts.jobs.get(&self.drafts.reply?)?;
+        job.autosave.shown.text(Instant::now())
+    }
+
+    /// The user closes the composer: save it, then close it.
+    pub(super) fn close_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.compose_job() else {
+            return;
+        };
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if let Shown::Stopped(_) = job.autosave.shown {
+            // A conflict waits for the user.
+            let ask = match job.autosave.shown.text(Instant::now()).as_deref() {
+                Some("Changed in another app") => Ask::Changed,
+                _ => Ask::Gone,
+            };
+            if let Owner::Composer(view) = job.owner.clone() {
+                view.update(cx, |composer, cx| composer.ask_soon(ask, cx));
+            }
+            return;
+        }
+        job.then = Then::Close;
+        job.autosave.now(Instant::now());
+        // While a save runs, the snapshot waits for it.
+        self.ask_snapshot(id, cx);
+    }
+
+    /// The thread of the reply box closes: save its text as a draft first.
+    pub(super) fn close_reply(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.drafts.reply.take() else {
+            return;
+        };
+        let files = self.reply_files.files().to_vec();
+        let quote = self.reply.read(cx).quote().cloned();
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if !job.autosave.dirty() && job.autosave.known == Known::default() && !job.saving {
+            self.drafts.jobs.remove(&id);
+            return;
+        }
+        // The snapshot comes after the reset of the reply box, with the old text.
+        job.files = files;
+        job.quote = quote;
+        job.then = Then::Close;
+        self.drafts.reply_asks.push_back(id);
+        job.autosave.start();
+        self.reply.update(cx, |reply, cx| reply.snapshot(cx));
+        if let Some(job) = self.drafts.jobs.get_mut(&id) {
+            job.owner = Owner::Closed;
+        }
+    }
+
+    /// Send the message of the composer through its job.
+    pub(super) fn send_composer(&mut self, message: Outgoing, cx: &mut Context<Self>) {
+        let Some(id) = self.compose_job() else {
+            return;
+        };
+        if let Some(compose) = &self.compose
+            && let Some(job) = self.drafts.jobs.get_mut(&id)
+            && let Some(answer) = &compose.answer
+        {
+            job.thread = Some(answer.thread_id.clone());
+            job.original = Some(answer.message.clone());
+        }
+        self.send_job(id, message, cx);
+    }
+
+    /// Send the reply box. Its job ends, and the next text starts a new one.
+    pub(super) fn send_reply_box(&mut self, message: Outgoing, thread: Thread, cx: &mut Context<Self>) {
+        let id = match self.drafts.reply.take() {
+            Some(id) => id,
+            None => self.new_job(Owner::Closed, Some(Respond::Reply), None, None),
+        };
+        if let Some(job) = self.drafts.jobs.get_mut(&id) {
+            job.owner = Owner::Closed;
+            job.thread = Some(thread.id.clone());
+            job.original = Some(thread.last().clone());
+        }
+        self.send_job(id, message, cx);
+    }
+
+    fn send_job(&mut self, id: u64, message: Outgoing, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        if job.saving {
+            // The send comes after the save that runs.
+            job.then = Then::Send(message);
+            job.pending = None;
+            return self.set_status("Sending…", cx);
+        }
+        self.deliver(id, message, cx);
+    }
+
+    /// Send a message: through its draft when Fax saved one, else as a new message.
+    /// It is the one send function of the app. A later version can delay it.
+    fn deliver(&mut self, id: u64, message: Outgoing, cx: &mut Context<Self>) {
+        let (Some(store), Some(job)) = (self.draft_store(), self.drafts.jobs.get_mut(&id)) else {
+            return;
+        };
+        job.saving = true;
+        let known = job.autosave.known.clone();
+        let token = job.marker.token.clone();
+        let (thread, original) = (job.thread.clone(), job.original.clone());
+        let owner = job.owner.clone();
+        self.record(&message, original.as_ref(), thread.as_deref());
+        self.set_status("Sending…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // Local files are read now, and leave memory after the send.
+                    let files = crate::attach::load(&message.files, &message.inline)?;
+                    let draft = respond::draft(&message, original.as_ref(), &files);
+                    autosave::send(store.as_ref(), &known, &token, &draft, thread.as_deref())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let open = match &owner {
+                    Owner::Composer(view) => this.compose.as_ref().is_some_and(|c| c.view == *view),
+                    _ => false,
+                };
+                if let Some(job) = this.drafts.jobs.get_mut(&id) {
+                    job.saving = false;
+                }
+                match result {
+                    Ok(Outcome::Done(_)) => {
+                        this.drafts.jobs.remove(&id);
+                        if open {
+                            this.compose = None;
+                        }
+                        this.set_status("Sent", cx);
+                        this.load_draft_count(cx);
+                        this.sync(cx);
+                    }
+                    Ok(outcome) => {
+                        if let Some(job) = this.drafts.jobs.get_mut(&id) {
+                            job.autosave.finish(&Ok(outcome.clone()), Instant::now());
+                        }
+                        if let (true, Owner::Composer(view)) = (open, &owner) {
+                            let ask = if outcome == Outcome::Changed { Ask::Changed } else { Ask::Gone };
+                            view.update(cx, |composer, cx| composer.ask_soon(ask, cx));
+                        }
+                        this.end_send(&owner, cx);
+                        this.set_status("Not sent: the draft changed in another app", cx);
+                    }
+                    Err(error) => {
+                        this.end_send(&owner, cx);
+                        this.set_status(not_sent(&error), cx);
+                    }
+                }
+                this.show_draft_state(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A send did not go. The composer can send again.
+    fn end_send(&mut self, owner: &Owner, _: &mut Context<Self>) {
+        if let Some(compose) = self.compose.as_mut()
+            && let Owner::Composer(view) = owner
+            && compose.view == *view
+        {
+            compose.sending = false;
+        }
+    }
+
+    /// The user discards the message of the composer, and its draft in Gmail.
+    pub(super) fn discard_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.compose_job() else {
+            return;
+        };
+        self.compose = None;
+        cx.notify();
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        job.owner = Owner::Closed;
+        job.pending = None;
+        if job.saving {
+            job.then = Then::Discard;
+            return;
+        }
+        self.discard_job(id, cx);
+    }
+
+    fn discard_job(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(job) = self.drafts.jobs.remove(&id) else {
+            return;
+        };
+        if job.autosave.known == Known::default() {
+            return;
+        }
+        let Some(store) = self.draft_store() else {
+            return;
+        };
+        let (known, token) = (job.autosave.known.clone(), job.marker.token.clone());
+        let message = job.autosave.known.draft.as_ref().map(|d| d.message_id.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { autosave::discard(store.as_ref(), &known, &token) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.remove_draft_messages(message.as_slice(), cx);
+                    this.set_status("Draft discarded", cx);
+                    this.load_draft_count(cx);
+                }
+                Err(error) => this.set_status(format!("Draft not discarded: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The user answered a question about a draft that changed or went away.
+    pub(super) fn resolve(&mut self, resolution: Resolution, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.compose_job() else {
+            return;
+        };
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let now = Instant::now();
+        match resolution {
+            Resolution::Mine => {
+                let draft = job.autosave.known.draft.clone();
+                job.autosave.resume(
+                    Known {
+                        draft,
+                        expect: None,
+                        unsure: false,
+                    },
+                    now,
+                );
+            }
+            Resolution::New => {
+                job.marker = Marker::new(job.marker.kind);
+                job.saved = None;
+                job.autosave.resume(Known::default(), now);
+            }
+            Resolution::Theirs => {
+                let draft = job.autosave.known.draft.as_ref().map(|d| d.id.clone());
+                self.drafts.jobs.remove(&id);
+                self.compose = None;
+                if let Some(draft) = draft {
+                    self.open_draft(Some(draft), None, window, cx);
+                }
+                return cx.notify();
+            }
+        }
+        self.start_ticks(cx);
+        self.show_draft_state(cx);
+    }
+
+    /// Open a draft in the composer: by draft id, or by the id of its message.
+    pub(super) fn open_draft(
+        &mut self,
+        draft: Option<String>,
+        message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.draft_store() else {
+            return;
+        };
+        if self.compose.is_some() {
+            return self.set_status("Close the open message first", cx);
+        }
+        self.set_status("Opening the draft…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let id = match (draft, message) {
+                        (Some(id), _) => id,
+                        (None, Some(message)) => store
+                            .list(false)?
+                            .0
+                            .into_iter()
+                            .find(|d| d.message_id == message)
+                            .map(|d| d.id)
+                            .ok_or_else(|| anyhow!("Gmail has no such draft now"))?,
+                        (None, None) => return Err(anyhow!("no draft")),
+                    };
+                    store.open(&id)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(opened) => this.show_draft(opened, window, cx),
+                Err(error) => this.set_status(format!("Draft not opened: {error}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_draft(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.open_compose(window, cx) else {
+            return;
+        };
+        let content = content::content(&opened);
+        let kind = content
+            .marker
+            .kind
+            .or((!opened.in_reply_to.is_empty()).then_some(Respond::Reply));
+        let files = super::attach::forwarded(
+            &opened.message.id,
+            content.files.clone(),
+            self.fixture.is_some(),
+        );
+        view.update(cx, |composer, cx| {
+            composer.open_draft(&content, files.clone(), kind.is_some(), window, cx)
+        });
+        let id = self.compose_job().expect("the composer has a job");
+        let thread = kind.map(|_| opened.reference.thread_id.clone());
+        let original = kind.map(|_| original_of(&opened));
+        if let (Some(kind), Some(compose)) = (kind, self.compose.as_mut()) {
+            compose.answer = Some(respond::Answer {
+                thread_id: opened.reference.thread_id.clone(),
+                message: original.clone().expect("an answer has an original"),
+                kind,
+            });
+        }
+        if let Some(job) = self.drafts.jobs.get_mut(&id) {
+            job.autosave = Autosave::new(Known::of(opened.reference.clone()));
+            job.autosave.shown = Shown::Saved;
+            job.marker = content.marker.clone();
+            job.marker.kind = kind;
+            job.thread = thread;
+            job.original = original;
+            job.baseline = true;
+        }
+        self.load_files(&files, &opened.message.attachments, cx);
+        self.set_status("", cx);
+        // The content as opened, so that a close without a change saves nothing.
+        if let Some(job) = self.drafts.jobs.get_mut(&id) {
+            job.autosave.start();
+        }
+        view.update(cx, |composer, cx| composer.snapshot(cx));
+        self.show_draft_state(cx);
+    }
+
+    /// The draft link of a message in the mail view.
+    pub(super) fn draft_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = respond::parse_draft_link(url, &self.files.token) {
+            self.open_draft(None, Some(id), window, cx);
+        }
+    }
+
+    /// Enter in the Drafts view opens the draft of the open thread.
+    pub(super) fn open_selected_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.view != view() {
+            return false;
+        }
+        let Some(message) = self.selected_thread().and_then(Thread::draft).map(|m| m.id.clone()) else {
+            return false;
+        };
+        self.open_draft(None, Some(message), window, cx);
+        true
+    }
+
+    /// `#` or the hover action in the Drafts view: ask before the discard of the
+    /// drafts of these threads.
+    pub(super) fn ask_discard(&mut self, threads: Vec<String>, cx: &mut Context<Self>) {
+        if !threads.is_empty() {
+            self.drafts.confirm = Some(threads);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn discard_asked(&self) -> bool {
+        self.drafts.confirm.is_some()
+    }
+
+    pub(super) fn cancel_discard(&mut self, cx: &mut Context<Self>) {
+        self.drafts.confirm = None;
+        cx.notify();
+    }
+
+    /// The user said yes: delete the drafts of the threads permanently.
+    pub(super) fn confirm_discard(&mut self, cx: &mut Context<Self>) {
+        let (Some(threads), Some(store)) = (self.drafts.confirm.take(), self.draft_store()) else {
+            return;
+        };
+        let messages: Vec<String> = self
+            .threads
+            .iter()
+            .filter(|t| threads.contains(&t.id))
+            .flat_map(|t| t.messages.iter().filter(|m| m.is_draft()).map(|m| m.id.clone()))
+            .collect();
+        let count = messages.len();
+        self.selection.clear();
+        self.set_status("Discarding…", cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (list, _) = store.list(false)?;
+                    let mut done = Vec::new();
+                    for draft in list.iter().filter(|d| messages.contains(&d.message_id)) {
+                        store.delete(&draft.id)?;
+                        done.push(draft.message_id.clone());
+                    }
+                    Ok::<_, anyhow::Error>(done)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(done) => {
+                        this.remove_draft_messages(&done, cx);
+                        let text = match count {
+                            1 => "Draft discarded".to_string(),
+                            n => format!("{n} drafts discarded"),
+                        };
+                        this.set_status(text, cx);
+                    }
+                    Err(error) => this.set_status(format!("Drafts not discarded: {error}"), cx),
+                }
+                this.load_draft_count(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Take discarded drafts out of their threads, and a thread without messages out
+    /// of the list.
+    fn remove_draft_messages(&mut self, messages: &[String], cx: &mut Context<Self>) {
+        let strip = |threads: &mut Vec<Thread>| {
+            for thread in threads.iter_mut() {
+                thread.messages.retain(|m| !messages.contains(&m.id));
+            }
+            threads.retain(|t| !t.messages.is_empty());
+        };
+        strip(&mut self.threads);
+        if let Some(fixture) = self.fixture.as_mut() {
+            strip(fixture);
+        }
+        let threads = &self.threads;
+        self.listed.retain(|r| threads.iter().any(|t| t.id == r.id));
+        if let Some(selected) = &self.selected
+            && !self.threads.iter().any(|t| &t.id == selected)
+        {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    /// The question of a discard in the list, where the notice shows.
+    pub(super) fn render_discard_prompt(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let threads = self.drafts.confirm.as_ref()?;
+        let text = match threads.len() {
+            1 => "Delete this draft permanently?".to_string(),
+            n => format!("Delete {n} drafts permanently?"),
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(theme::RADIUS_6)
+                .font_weight(theme::WEIGHT_MEDIUM)
+                .cursor_pointer()
+                .child(label)
+        };
+        let content = div()
+            .id("discard-question")
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(36.))
+            .pl(px(12.))
+            .pr(px(4.))
+            .rounded(theme::RADIUS_12)
+            .bg(p.menu)
+            .shadow(p.overlay_shadow())
+            .child(text)
+            .child(
+                button("discard-cancel", "Cancel")
+                    .text_color(p.text_secondary)
+                    .hover(|style| style.bg(p.hover))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx))),
+            )
+            .child(
+                button("discard-confirm", "Discard")
+                    .bg(p.destructive)
+                    .text_color(p.destructive_foreground)
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_discard(cx))),
+            )
+            .test_support();
+        Some(
+            div()
+                .absolute()
+                .bottom(px(24.))
+                .left(super::SIDEBAR_WIDTH)
+                .w(super::LIST_WIDTH + px(2.))
+                .flex()
+                .justify_center()
+                .child(content),
+        )
+    }
+}
+
+/// The steps of the scenes with drafts. Demo mode only.
+impl Fax {
+    /// The drafts in Gmail of demo mode, for the tests.
+    #[cfg(test)]
+    pub(super) fn demo_drafts_now(&self) -> Vec<(DraftRef, String)> {
+        let demo = self.drafts.demo.as_ref().expect("demo mode");
+        demo.drafts.lock().unwrap().0.clone()
+    }
+
+    /// The open editor saves now: the composer, or else the reply box.
+    pub(super) fn save_now(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.compose_job().or(self.drafts.reply) else {
+            return;
+        };
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        job.autosave.now(Instant::now());
+        self.ask_snapshot(id, cx);
+    }
+
+    /// The saves of demo mode fail with `error`, or work again with `None`.
+    pub(super) fn demo_save_error(&mut self, error: Option<&str>) {
+        if let Some(demo) = &self.drafts.demo {
+            *demo.fail.lock().unwrap() = error.map(str::to_string);
+        }
+    }
+
+    /// The draft of the open composer changes in another app, or with `gone`, the
+    /// other app sends or discards it.
+    pub(super) fn demo_draft_elsewhere(&mut self, gone: bool) {
+        let (Some(demo), Some(id)) = (&self.drafts.demo, self.compose_job()) else {
+            return;
+        };
+        let Some(draft) = self.drafts.jobs.get(&id).and_then(|job| job.autosave.known.draft.clone()) else {
+            return;
+        };
+        let mut drafts = demo.drafts.lock().unwrap();
+        if gone {
+            drafts.0.retain(|(r, _)| r.id != draft.id);
+        } else if let Some((reference, _)) = drafts.0.iter_mut().find(|(r, _)| r.id == draft.id) {
+            reference.message_id = format!("{}-web", reference.message_id);
+        }
+    }
+}
+
+/// The reply of the reply box to `original`, as the reply box sends it.
+pub(super) fn reply_message(
+    original: &Message,
+    me: &[String],
+    parts: crate::editor::Parts,
+    quote: Option<&Quote>,
+    files: Vec<Attached>,
+) -> Outgoing {
+    let (to, _) = reply::recipients(original, me, Respond::Reply);
+    let subject = reply::subject(Respond::Reply, &original.subject);
+    let open = parts.quote.is_some().then_some(parts.open);
+    let (text, html) = parts.mail();
+    let (html, inline) = match quote {
+        Some(quote) => quote.embed(html),
+        None => (html, Vec::new()),
+    };
+    Outgoing {
+        to: reply::header_items(&to),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject,
+        text,
+        html,
+        inline,
+        files,
+        quote: open,
+    }
+}

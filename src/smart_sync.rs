@@ -30,7 +30,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::gmail::{Gmail, INBOX, SPAM, TRASH};
+use crate::gmail::{Gmail, INBOX, SPAM, TRASH, drafts::DRAFT};
 use crate::smart::{
     Actions, DESCRIPTION_CHARS, Example, MAX_EXAMPLES, MAX_FILTERS, Mode, NAME_CHARS, SmartFilter,
     clean,
@@ -357,7 +357,7 @@ pub fn read(mailbox: &dyn Mailbox, state: &mut SyncState) -> Result<(Vec<Candida
         if stored
             .labels
             .iter()
-            .any(|l| [INBOX, SPAM, TRASH].contains(&l.as_str()))
+            .any(|l| [INBOX, SPAM, TRASH, DRAFT].contains(&l.as_str()))
         {
             continue;
         }
@@ -1097,6 +1097,15 @@ mod tests {
             .push(INBOX.into());
         assert_eq!(c.step(&inbox), Outcome::Synced);
         assert!(inbox.ids().contains(&first) && inbox.trashed().is_empty());
+        // A draft with the label is no candidate.
+        let drafts = MemoryBox::default();
+        let mut d = Machine::new(Vec::new());
+        foreign(&drafts, &[filter(9, "x")]);
+        drafts.inner.lock().unwrap().messages[0]
+            .labels
+            .push(DRAFT.into());
+        assert_eq!(d.step(&drafts), Outcome::Synced);
+        assert!(drafts.trashed().is_empty());
     }
 
     #[test]

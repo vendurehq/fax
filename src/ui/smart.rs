@@ -238,6 +238,7 @@ impl Fax {
             .threads
             .iter()
             .filter(|t| first.contains(t.id.as_str()) && !removed.contains(&t.id))
+            .filter(|t| !t.only_drafts())
             .filter_map(|t| Some((t.clone(), self.smart_answer(id, t)?)))
             .filter(|(_, a)| a.probability >= MATCH && !a.acted)
             .collect();
@@ -284,6 +285,9 @@ impl Fax {
         let Some(thread) = self.selected.clone() else {
             return;
         };
+        if self.threads.iter().any(|t| t.id == thread && t.only_drafts()) {
+            return self.set_status("A draft cannot be an example of a smart filter", cx);
+        }
         self.smart.picker = Some(Picker {
             thread,
             highlight: 0,
@@ -578,7 +582,7 @@ impl Fax {
         .detach();
     }
 
-    /// `⌘⇧D` in the editor: put the suggested description into the field.
+    /// `⌘⇧E` in the editor: put the suggested description into the field.
     pub(super) fn suggest_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.smart.editor else {
             return;
@@ -1324,7 +1328,7 @@ impl Fax {
                                     .child(icon("sparkles", p.text_tertiary))
                                     .child("Suggest"),
                             )
-                            .child(kbd("⌘⇧D", p)),
+                            .child(kbd("⌘⇧E", p)),
                     )
                     .into_any_element(),
             ))

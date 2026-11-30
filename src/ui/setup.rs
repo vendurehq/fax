@@ -1,6 +1,7 @@
 //! Setup. The setup screen shows when no Google OAuth client is configured: the
-//! steps in Google Cloud and two fields for the client. The Jev dialog (`⌘,`) adds
-//! the TypeSafe API key to the keychain, or removes it.
+//! steps in Google Cloud and two fields for the client. The settings dialog (`⌘,`)
+//! adds the TypeSafe API key to the keychain, or removes it, and has the update
+//! settings of `update.rs`.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
@@ -371,10 +372,11 @@ impl Fax {
                     .px(px(16.))
                     .border_b_1()
                     .border_color(p.border)
-                    .child(icon("key-round", p.text_tertiary))
-                    .child(div().font_weight(theme::WEIGHT_MEDIUM).child("Jev key")),
+                    .child(icon("settings", p.text_tertiary))
+                    .child(div().font_weight(theme::WEIGHT_MEDIUM).child("Settings")),
             )
-            .child(body);
+            .child(body)
+            .child(self.render_update_settings(p, cx));
         Some(
             div()
                 .id("jev-overlay")

@@ -17,6 +17,8 @@ use crate::mime;
 use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
+pub mod drafts;
+
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const UPLOAD_API: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 /// Threads in a page of `threads.list`. Gmail allows up to 500 in one request, at the
@@ -121,6 +123,13 @@ pub struct Message {
     pub has_attachment: bool,
 }
 
+impl Message {
+    /// An unsent message that Gmail keeps as a draft.
+    pub fn is_draft(&self) -> bool {
+        self.label_ids.iter().any(|l| l == drafts::DRAFT)
+    }
+}
+
 /// One part of a message that is not its text: a file or an inline image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attachment {
@@ -154,8 +163,25 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// The newest message that is not a draft, as in Gmail: a reply, Jev and the list
+    /// row read it. A thread of drafts only gives its newest draft.
     pub fn last(&self) -> &Message {
-        self.messages.last().expect("a thread has a message")
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| !m.is_draft())
+            .or(self.messages.last())
+            .expect("a thread has a message")
+    }
+
+    /// Each message of the thread is a draft. Smart filters do not use such a thread.
+    pub fn only_drafts(&self) -> bool {
+        self.messages.iter().all(Message::is_draft)
+    }
+
+    /// The newest draft of the thread.
+    pub fn draft(&self) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| m.is_draft())
     }
 
     pub fn unread(&self) -> bool {
@@ -688,6 +714,10 @@ fn parse_signature(send_as: &Value) -> Option<String> {
 }
 
 pub struct Draft<'a> {
+    /// The `From` header. `None` lets Gmail use the default send-as address.
+    pub from: Option<&'a str>,
+    /// The `X-Fax-Draft` header of a saved draft. See `crate::drafts::Marker`.
+    pub marker: Option<&'a str>,
     /// Each item is one address or `Name <address>`.
     pub to: &'a [String],
     pub cc: &'a [String],
@@ -749,6 +779,9 @@ impl Draft<'_> {
     fn write_headers(&self, out: &mut String) {
         let one_line = |text: &str| text.replace(['\r', '\n'], " ");
         let address_list = |list: &[String]| one_line(&list.join(", "));
+        if let Some(from) = self.from {
+            out.push_str(&format!("From: {}\r\n", one_line(from)));
+        }
         let subject = one_line(self.subject);
         let subject = if subject.is_ascii() {
             subject
@@ -771,6 +804,9 @@ impl Draft<'_> {
                 original.rfc_id,
                 references.trim()
             ));
+        }
+        if let Some(marker) = self.marker {
+            out.push_str(&format!("{}: {}\r\n", drafts::MARKER, one_line(marker)));
         }
     }
 }
@@ -1467,45 +1503,67 @@ impl Gmail {
             Some(thread_id) => json!({ "threadId": thread_id }),
             None => json!({}),
         };
-        let sent: Result<Value> = if draft.files.is_empty() && draft.inline.is_empty() {
-            let mut body = metadata;
-            body["raw"] = json!(URL_SAFE.encode(draft.rfc822()));
-            self.post(SEND, "/messages/send", body)
-        } else {
-            let mut body = format!(
-                "--{UPLOAD}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
-                 --{UPLOAD}\r\nContent-Type: message/rfc822\r\n\r\n"
-            );
-            let start = body.len();
-            draft.write(&mut body);
-            let size = body.len() - start;
-            if size > MAX_MESSAGE {
-                anyhow::bail!(
-                    "The message has {}. Gmail sends at most {} with its attachments",
-                    attachments::size(size as u64),
-                    attachments::size(MAX_MESSAGE as u64)
-                );
-            }
-            body.push_str(&format!("\r\n--{UPLOAD}--\r\n"));
-            self.upload(SEND, "/messages/send", body.into_bytes())
-        };
-        sent.map(|_| ()).map_err(|error| match error.downcast::<net::Unsure>() {
-            Ok(net::Unsure(cause)) => net::Unsure(format!(
-                "Gmail may have sent the message. Check the Sent folder before you send it again ({cause})"
-            ))
-            .into(),
-            Err(error) => error,
-        })
+        let sent = self.write_message(Call::now(SEND), false, "/messages/send", metadata, None, draft);
+        sent.map(|_| ()).map_err(may_have_sent)
     }
 
-    /// A multipart upload (`uploadType=multipart`). It is one post, so it is
+    /// Post or put `draft` to `path`, with the JSON `metadata`. Without files, the
+    /// message goes as base64 in the `raw` field of `metadata`, or of its member
+    /// `member`. With files, it goes as a multipart upload. It is not repeated after a
+    /// server error, because Gmail may have done it.
+    fn write_message(
+        &self,
+        call: Call,
+        put: bool,
+        path: &str,
+        mut metadata: Value,
+        member: Option<&str>,
+        draft: &Draft,
+    ) -> Result<Value> {
+        if draft.files.is_empty() && draft.inline.is_empty() {
+            let raw = json!(URL_SAFE.encode(draft.rfc822()));
+            match member {
+                Some(member) => metadata[member]["raw"] = raw,
+                None => metadata["raw"] = raw,
+            }
+            let tally = Tally::default();
+            let token = self.start(call, &tally)?;
+            let reply = net::call(false, call.wait, &tally, || {
+                let url = format!("{API}{path}");
+                let request = if put { net::agent().put(url) } else { net::agent().post(url) };
+                let request = request.header("Authorization", format!("Bearer {token}"));
+                net::reply(request.send_json(&metadata))
+            })?;
+            return serde_json::from_str(&reply.body)
+                .map_err(|error| net::Unsure(format!("unreadable answer: {error}")).into());
+        }
+        let mut body = format!(
+            "--{UPLOAD}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
+             --{UPLOAD}\r\nContent-Type: message/rfc822\r\n\r\n"
+        );
+        let start = body.len();
+        draft.write(&mut body);
+        let size = body.len() - start;
+        if size > MAX_MESSAGE {
+            anyhow::bail!(
+                "The message has {}. Gmail sends at most {} with its attachments",
+                attachments::size(size as u64),
+                attachments::size(MAX_MESSAGE as u64)
+            );
+        }
+        body.push_str(&format!("\r\n--{UPLOAD}--\r\n"));
+        self.upload(call, put, path, body.into_bytes())
+    }
+
+    /// A multipart upload (`uploadType=multipart`). It is one request, so it is
     /// not repeated after a server error, as `post`.
-    fn upload<T: DeserializeOwned>(&self, units: u32, path: &str, body: Vec<u8>) -> Result<T> {
+    fn upload<T: DeserializeOwned>(&self, call: Call, put: bool, path: &str, body: Vec<u8>) -> Result<T> {
         let tally = Tally::default();
-        let token = self.start(Call::now(units), &tally)?;
-        let reply = net::call(false, net::Wait::Short, &tally, || {
-            let request = net::agent()
-                .post(format!("{UPLOAD_API}{path}"))
+        let token = self.start(call, &tally)?;
+        let reply = net::call(false, call.wait, &tally, || {
+            let url = format!("{UPLOAD_API}{path}");
+            let request = if put { net::agent().put(url) } else { net::agent().post(url) };
+            let request = request
                 .query("uploadType", "multipart")
                 .header("Authorization", format!("Bearer {token}"))
                 .header(
@@ -1522,9 +1580,20 @@ impl Gmail {
     }
 }
 
+/// The text of a send that Gmail may have done.
+fn may_have_sent(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<net::Unsure>() {
+        Ok(net::Unsure(cause)) => net::Unsure(format!(
+            "Gmail may have sent the message. Check the Sent folder before you send it again ({cause})"
+        ))
+        .into(),
+        Err(error) => error,
+    }
+}
+
 /// Parse a message as Gmail does after a send, with the parts that it
-/// gives in `format=full`. The tests of the MIME builder use it.
-#[cfg(test)]
+/// gives in `format=full`. The tests of the MIME builder use it, and demo
+/// mode reads the drafts that it keeps with it.
 pub fn parse_rfc822(raw: &str) -> Message {
     fn read(raw: &str, id: String) -> Part {
         let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
@@ -1710,6 +1779,8 @@ mod tests {
 
     fn draft<'a>(to: &'a [String], body: &'a str) -> Draft<'a> {
         Draft {
+            from: None,
+            marker: None,
             to,
             cc: &[],
             bcc: &[],

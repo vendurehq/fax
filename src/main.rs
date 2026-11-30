@@ -1,9 +1,11 @@
 mod attach;
 mod attachments;
+mod autosave;
 mod compose;
 mod config;
 mod contacts;
 mod demo;
+mod drafts;
 mod editor;
 mod filters;
 mod focus_guard;
@@ -23,6 +25,7 @@ mod smart_sync;
 mod store;
 mod theme;
 mod ui;
+mod update;
 
 use std::path::PathBuf;
 
@@ -138,6 +141,7 @@ fn main() {
                 cx.new(|cx| {
                     let setup = config.is_err();
                     let mut fax = ui::Fax::new(config, refresh_token, window, cx);
+                    fax.start_updates(cx);
                     if setup {
                         fax.open_setup(window, cx);
                     }
