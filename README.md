@@ -68,7 +68,7 @@ cd fax
 cargo run --release
 ```
 
-A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup), paste the client ID and the client secret, and click **Save**. Fax writes them to `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
+A build from source has no Google client. At the first start, Fax shows a setup screen. Do the steps of [Google setup](#google-setup), paste the client ID and the client secret, and click **Save**. Or import a setup file of your organization (see [Setup file](#setup-file)). Fax saves the client secret in the macOS keychain and the client ID in `~/Library/Application Support/fax/config.json` with mode 0600. Then click **Continue with Google** and sign in in your browser.
 
 `scripts/build-app` builds `Fax.app` in `dist/`. See [Builds with a Google client](#builds-with-a-google-client).
 
@@ -83,7 +83,7 @@ Fax uses the OAuth flow for installed apps: a loopback redirect with PKCE. Each 
    - **External**, for a personal Gmail account. Keep the publishing status "Testing", and add each address that signs in as a test user.
 4. Add the two Gmail scopes to the consent screen (Google Auth Platform, "Data Access"): `https://www.googleapis.com/auth/gmail.modify` and `https://www.googleapis.com/auth/gmail.settings.basic`.
 5. Create an OAuth client ID of type **Desktop app**. Copy the client ID and the client secret.
-6. Give them to Fax: on the setup screen, in `config.json`, in the environment variables, or in a build. See [Configuration](#configuration).
+6. Give them to Fax: on the setup screen, with a setup file, in the environment variables, or in a build. See [Configuration](#configuration).
 
 What Google says about these choices:
 
@@ -105,14 +105,37 @@ Fax reads the Google client from the first source that has a client ID:
    ```json
    {
      "google_client_id": "…apps.googleusercontent.com",
-     "google_client_secret": "…",
      "typesafe_api_key": "…"
    }
    ```
 
+   The client secret of this client is in the macOS keychain (service `fax`, account `google-client-secret`). The setup screen and an import save the secret there. An older version of Fax wrote `google_client_secret` into `config.json`. At the first start, Fax moves it into the keychain: it writes the keychain item, then removes the secret from the file. When a step fails, Fax uses the secret of the file and tries again at the next start.
+
 3. The client of the build, if the build has one.
 
 The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. The sign-out button removes it.
+
+In the settings (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json` and `scheduled.json`. They keep the Jev key, `check_for_updates` and `undo_send_seconds`. A client of the environment variables or of the build cannot be removed there.
+
+### Setup file
+
+An organization gives the same Google client and Jev key to its members with a setup file: a JSON file with the extension `.faxsetup`.
+
+```json
+{
+  "version": 1,
+  "google_client": { "id": "…apps.googleusercontent.com", "secret": "…" },
+  "jev_key": "…"
+}
+```
+
+Each of `google_client` and `jev_key` is optional, but a file has at least one. The file never holds a token, an account, a mail address or a path. Fax refuses a file with an unknown field, another `version`, a value that is too long, a client ID that is not the ID of a Google OAuth client, or more than 16 kB.
+
+- **Export.** In the settings (`⌘,`), click **Export…** (`⌘S`). Choose the parts (`C` for the client, `J` for the Jev key) and press `Enter`. Fax writes the file with mode 0600 to the place that you choose. The file contains the client secret and the Jev key as plain text. Share it in a password manager, not by mail or chat.
+- **Import.** Click **Import…** (`⌘O`) in the settings or **Import setup file…** on the setup screen, drop the file on the setup screen, or open it in Finder. Fax shows the client ID, the last 4 characters of the secret and of the key, and what the import adds or replaces on this Mac. Nothing changes before you press `Enter` or click **Import**. The import saves the secret and the key in the keychain and the client ID in `config.json`. It sends no request and does not sign in. When it replaces the client of a signed-in account with another client, Fax signs out. A client of the environment variables and a Jev key of `TYPESAFE_API_KEY` or `config.json` stay, and the confirmation says so.
+
+Finder opens a `.faxsetup` file with Fax only in a build of `scripts/build-app`, which declares the file type in `Info.plist`.
+
 
 ### Builds with a Google client
 
@@ -144,9 +167,9 @@ The app needs no file next to the binary. The fonts, the icons and the editor sc
 Jev is a classification model of TypeSafe (`api.typesafe.ai`). Each call costs money, so a build never contains a Jev key. Each user adds a key of their own:
 
 1. In the [TypeSafe console](https://console.typesafe.ai/), create an API key.
-2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar to open the settings. Paste the key and click **Save to keychain**.
+2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar to open the settings. Paste the key and click **Save to keychain**. Or import a setup file with a Jev key (see [Setup file](#setup-file)).
 
-Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. The dialog removes only a key in the keychain. Without a key, the sidebar says "Jev is off. Add key", and the inbox threads stay in an "Unsorted" section.
+Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. **Remove key** in the settings removes only a key in the keychain. Without a key, the sidebar says "Jev is off. Add key", and the inbox threads stay in an "Unsorted" section.
 
 ## Privacy
 
@@ -158,7 +181,7 @@ Fax has no server. It sends data to these services only:
 - **Your browser** opens the links that you click.
 - **GitHub**: the update check, and the download of a release after you click Install. See [Updates](#updates).
 
-Fax keeps these files on your Mac: `config.json`, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token and the Jev key are in the keychain. Fax writes no mail content to its log on stderr.
+Fax keeps these files on your Mac: `config.json` with the client ID and the settings, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token, the client secret and the Jev key are in the keychain. Fax writes a setup file only when you export one, to the place that you choose. An import reads only the file that you choose or drop, and does not keep its path. Fax writes no mail content to its log on stderr.
 
 ## Updates
 
@@ -180,14 +203,14 @@ Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then 
 - **Private repository.** GitHub answers 404 to a request without a token for a private repository ([Troubleshooting](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)). Fax then shows nothing. So the check works only when the repository is public.
 - **Gatekeeper.** Fax writes the download and the new app itself, so the new app has no `com.apple.quarantine` attribute, and "Gatekeeper only checks quarantined files the first time they're opened" ([TN2206](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)). So macOS shows no prompt after an update. Fax never sets or removes the attribute on a file. Only the first install from the browser needs **Open Anyway** (see [Install a release](#install-a-release)).
 - **Ad-hoc signature.** The project has no Apple Developer ID, so each release has an ad-hoc signature. The Ed25519 signature of the release is then the only check of who made an update.
-- **Keychain.** For macOS, each build with an ad-hoc signature is a new program. So after each update, macOS asks again for access to the keychain items of Fax: the Google token and the Jev key. Click **Always Allow**. A Developer ID signature would stop these prompts.
+- **Keychain.** For macOS, each build with an ad-hoc signature is a new program. So after each update, macOS asks again for access to the keychain items of Fax: the Google refresh token, the Google client secret (service `fax`, account `google-client-secret`) and the Jev key. Click **Always Allow**. A Developer ID signature would stop these prompts.
 - Demo mode, a capture and a test build send no update request, write no file and start no process. The settings dialog shows the version of Fax.
 
 ### Install a release
 
 1. On the [release page](https://github.com/vendurehq/fax/releases/latest), download `Fax-<version>.dmg`. `SHA256SUMS` has its SHA-256: `shasum -a 256 Fax-<version>.dmg`.
 2. Open the disk image and drag `Fax.app` to the `Applications` link.
-3. Open Fax. The release has no Google client, so Fax shows the setup screen. Do the [Google setup](#google-setup) and type the client ID and the client secret. Fax saves them in `config.json` with mode 0600.
+3. Open Fax. The release has no Google client, so Fax shows the setup screen. Do the [Google setup](#google-setup) and type the client ID and the client secret, or import a setup file. Fax saves the secret in the keychain and the client ID in `config.json` with mode 0600.
 
 The project has no Apple Developer ID, so a release has an ad-hoc signature, and macOS blocks it at the first start. On macOS 15 and later, the Control-click override is gone ([Apple](https://developer.apple.com/news/?id=saqachfa)). Open the app one time, then open **System Settings › Privacy & Security** and click **Open Anyway** next to the message about Fax. Or remove the quarantine attribute in Terminal:
 
@@ -449,7 +472,9 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘R` | Sync |
-| `⌘,` | Settings: add or remove the Jev key, the Undo Send time, the update check |
+| `⌘,` | Settings: add or remove the Jev key, the Undo Send time, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘O` | In the settings or on the setup screen: import a setup file |
+| `⌘S` | In the settings: export a setup file |
 | `⌘⇧U` | Check for updates. While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
