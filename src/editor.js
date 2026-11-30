@@ -95,7 +95,9 @@
   // The zero-width space after a new inline mark, and no-break spaces.
   const text = (s) => s.replace(/\u200b/g, '').replace(/\u00a0/g, ' ');
   const isBlock = (n) => n.nodeType === 1 && BLOCK.has(n.tagName);
-  const blank = (n) => !text(n.textContent).trim() && !(n.querySelector && n.querySelector('img'));
+  // An image is content: `querySelector` does not find the element itself.
+  const blank = (n) => !text(n.textContent).trim() && n.nodeName !== 'IMG' &&
+    !(n.querySelector && n.querySelector('img'));
 
   function inline(nodes, mail) {
     let out = '';
