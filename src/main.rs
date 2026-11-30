@@ -19,6 +19,7 @@ mod oauth;
 mod reply;
 mod signature;
 mod smart;
+mod smart_log;
 mod store;
 mod theme;
 mod ui;
