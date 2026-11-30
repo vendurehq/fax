@@ -1,5 +1,9 @@
 //! Updates in the UI: the automatic check, the check on demand (`⌘⇧U`), the
-//! notice in the sidebar and the section in the settings dialog (`⌘,`).
+//! notice in the sidebar with the install and the restart, and the section in
+//! the settings dialog (`⌘,`). The install runs only after an action of the
+//! user.
+
+use std::path::PathBuf;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -34,7 +38,26 @@ impl Default for Updates {
 pub(super) enum State {
     Idle,
     Checking,
-    Available(Update),
+    /// A newer version. `install` is `Err` with the reason when Fax cannot
+    /// install it. Then the notice offers the release page only.
+    Available {
+        update: Update,
+        install: Result<(), &'static str>,
+    },
+    Installing(Update),
+    /// The new version is in place at `app`. It runs after a restart.
+    Installed { update: Update, app: PathBuf },
+}
+
+impl State {
+    fn update(&self) -> Option<&Update> {
+        match self {
+            State::Idle | State::Checking => None,
+            State::Available { update, .. }
+            | State::Installing(update)
+            | State::Installed { update, .. } => Some(update),
+        }
+    }
 }
 
 impl Fax {
@@ -59,38 +82,40 @@ impl Fax {
 
     /// Ask GitHub for a newer release. `shown` is a check that the user asked
     /// for: the status line tells the result. A private repository gives no
-    /// message, and an automatic check never shows an error.
+    /// message, and an automatic check never shows an error. A check does not
+    /// interrupt an install.
     pub(super) fn check_updates(&mut self, shown: bool, cx: &mut Context<Self>) {
-        if self.updates.state == State::Checking {
+        if !matches!(self.updates.state, State::Idle | State::Available { .. }) {
             return;
         }
         // Demo mode sends no request. It offers the next minor version.
         if self.fixture.is_some() {
             let version = Version::running().next_minor();
-            self.updates.dismissed = None;
-            self.updates.state = State::Available(Update {
-                version,
-                page: format!("https://github.com/vendurehq/fax/releases/tag/v{version}"),
-            });
+            self.offer_update(
+                Update {
+                    version,
+                    signed_version: version.to_string(),
+                    page: format!("https://github.com/vendurehq/fax/releases/tag/v{version}"),
+                    files: None,
+                },
+                shown,
+            );
             return cx.notify();
         }
         if !update::allowed() {
             return;
         }
-        self.updates.state = State::Checking;
+        let before = std::mem::replace(&mut self.updates.state, State::Checking);
         if shown {
             self.set_status("Checking for updates…", cx);
         }
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async { update::check() }).await;
             this.update(cx, |this, cx| {
-                this.updates.state = State::Idle;
+                this.updates.state = before;
                 let status = match result {
                     Ok(Some(update)) => {
-                        if shown {
-                            this.updates.dismissed = None;
-                        }
-                        this.updates.state = State::Available(update);
+                        this.offer_update(update, shown);
                         String::new()
                     }
                     Ok(None) => format!("Fax {VERSION} is the newest version"),
@@ -107,17 +132,35 @@ impl Fax {
         .detach();
     }
 
-    /// `⌘⇧U`: with an update on offer, open its release page. Else check now.
+    fn offer_update(&mut self, update: Update, shown: bool) {
+        // A check on demand shows a version again that the user closed.
+        if shown {
+            self.updates.dismissed = None;
+        }
+        let install = if self.fixture.is_some() {
+            Ok(())
+        } else if update.files.is_none() {
+            Err("The release has no signed archive.")
+        } else {
+            update::target().map(|_| ())
+        };
+        self.updates.state = State::Available { update, install };
+    }
+
+    /// `⌘⇧U`: install the update on offer, or open its release page when Fax
+    /// cannot install it. After the install, restart. Else check now.
     pub(super) fn update_key(&mut self, cx: &mut Context<Self>) {
         match &self.updates.state {
-            State::Available(_) => self.open_release(cx),
-            State::Checking => {}
+            State::Available { install: Ok(()), .. } => self.install_update(cx),
+            State::Available { .. } => self.open_release(cx),
+            State::Installed { .. } => self.restart(cx),
+            State::Checking | State::Installing(_) => {}
             State::Idle => self.check_updates(true, cx),
         }
     }
 
     fn open_release(&mut self, cx: &mut Context<Self>) {
-        let State::Available(update) = &self.updates.state else {
+        let Some(update) = self.updates.state.update() else {
             return;
         };
         // In a capture, the browser would take the focus.
@@ -126,8 +169,58 @@ impl Fax {
         }
     }
 
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let State::Available { update, install: Ok(()) } = &self.updates.state else {
+            return;
+        };
+        let update = update.clone();
+        self.updates.state = State::Installing(update.clone());
+        self.set_status(format!("Installing Fax {}…", update.version), cx);
+        // Demo mode writes no file. A scene shows the next states with `Update`.
+        if self.fixture.is_some() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let job = update.clone();
+            let result = cx.background_executor().spawn(async move { update::install(&job) }).await;
+            this.update(cx, |this, cx| match result {
+                Ok(app) => {
+                    this.updates.state = State::Installed { update, app };
+                    this.set_status("", cx);
+                }
+                Err(error) => {
+                    this.updates.state = State::Available {
+                        update,
+                        install: Ok(()),
+                    };
+                    this.set_status(format!("Update not installed: {error}"), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Quit and start the new version. A message that the user writes blocks it.
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        let State::Installed { app, .. } = &self.updates.state else {
+            return;
+        };
+        let reply = !self.reply.read(cx).is_empty(cx) || !self.reply_files.is_empty();
+        if self.compose.is_some() || reply {
+            return self.set_status("Send or close the message first, then restart", cx);
+        }
+        if self.fixture.is_some() {
+            return self.set_status("Demo mode does not restart", cx);
+        }
+        match update::relaunch(app) {
+            Ok(()) => cx.quit(),
+            Err(error) => self.set_status(format!("No restart: {error}. Quit and open Fax."), cx),
+        }
+    }
+
     fn dismiss_update(&mut self, cx: &mut Context<Self>) {
-        if let State::Available(update) = &self.updates.state {
+        if let Some(update) = self.updates.state.update() {
             self.updates.dismissed = Some(update.version);
             cx.notify();
         }
@@ -145,11 +238,30 @@ impl Fax {
         cx.notify();
     }
 
-    /// The notice at the bottom of the sidebar while a newer version is on offer.
-    pub(super) fn render_update(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let State::Available(update) = &self.updates.state else {
-            return None;
+    /// Scenes only: show a state of the notice in demo mode.
+    pub(super) fn demo_update(&mut self, state: &str, cx: &mut Context<Self>) {
+        self.check_updates(false, cx);
+        let Some(update) = self.updates.state.update().cloned() else {
+            return;
         };
+        self.updates.state = match state {
+            "link" => State::Available {
+                update,
+                install: Err("Fax runs from a read-only place. Move it to Applications."),
+            },
+            "installing" => State::Installing(update),
+            _ => State::Installed {
+                update,
+                app: "/Applications/Fax.app".into(),
+            },
+        };
+        cx.notify();
+    }
+
+    /// The notice at the bottom of the sidebar while a newer version is on offer,
+    /// loads or waits for the restart.
+    pub(super) fn render_update(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let update = self.updates.state.update()?;
         if self.updates.dismissed == Some(update.version) {
             return None;
         }
@@ -164,9 +276,51 @@ impl Fax {
                 .rounded(theme::RADIUS_6)
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .cursor_pointer()
-                .hover(|style| style.bg(p.hover))
                 .child(label)
         };
+        let ghost = |id, label| button(id, label).hover(|style| style.bg(p.hover));
+        let primary = |id, label| {
+            button(id, label)
+                .bg(p.primary)
+                .shadow(p.control_shadow())
+                .text_color(p.primary_text)
+                .hover(|style| style.bg(p.primary_hover))
+        };
+        let notes = || {
+            ghost("update-notes", "Release notes")
+                .on_click(cx.listener(|this, _, _, cx| this.open_release(cx)))
+        };
+        let (title, line, actions): (String, String, Option<Div>) = match &self.updates.state {
+            State::Available { install: Ok(()), .. } => (
+                format!("Fax {} is available", update.version),
+                format!("You have {VERSION}."),
+                Some(div().flex().items_center().gap_1().ml(px(-8.)).child(notes()).child(
+                    primary("update-install", "Install")
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                        .child(kbd("⌘⇧U", p)),
+                )),
+            ),
+            State::Available { install: Err(reason), .. } => (
+                format!("Fax {} is available", update.version),
+                reason.to_string(),
+                Some(div().flex().items_center().ml(px(-8.)).child(notes().child(kbd("⌘⇧U", p)))),
+            ),
+            State::Installing(_) => (
+                format!("Installing Fax {}…", update.version),
+                "Fax checks the signature of the download first.".into(),
+                None,
+            ),
+            _ => (
+                format!("Fax {} is installed", update.version),
+                "Restart Fax to use it.".into(),
+                Some(div().flex().items_center().child(
+                    primary("update-restart", "Restart")
+                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
+                        .child(kbd("⌘⇧U", p)),
+                )),
+            ),
+        };
+        let installing = matches!(self.updates.state, State::Installing(_));
         Some(
             div()
                 .id("update")
@@ -176,7 +330,7 @@ impl Fax {
                 .mx_2()
                 .mb_2()
                 .pt(px(10.))
-                .pb(px(6.))
+                .pb(px(if actions.is_some() { 6. } else { 10. }))
                 .pl(px(12.))
                 .pr(px(6.))
                 .rounded(theme::RADIUS_12)
@@ -188,6 +342,7 @@ impl Fax {
                         .flex()
                         .items_center()
                         .gap_2()
+                        .h_6()
                         .child(icon("circle-arrow-down", p.text_secondary))
                         .child(
                             div()
@@ -195,27 +350,26 @@ impl Fax {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(theme::WEIGHT_MEDIUM)
-                                .child(format!("Fax {} is available", update.version)),
+                                .child(title),
                         )
-                        .child(
-                            icon_button("update-close", "x", p)
-                                .size_6()
-                                .on_click(cx.listener(|this, _, _, cx| this.dismiss_update(cx))),
-                        ),
+                        .when(!installing, |row| {
+                            row.child(
+                                icon_button("update-close", "x", p)
+                                    .size_6()
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_update(cx))),
+                            )
+                        }),
                 )
                 .child(
                     div()
+                        .pr(px(6.))
                         .text_size(theme::TEXT_MINI)
                         .text_color(p.text_tertiary)
-                        .child(format!("You have {VERSION}.")),
+                        .child(line),
                 )
-                .child(
-                    div().flex().items_center().ml(px(-8.)).child(
-                        button("update-notes", "Release notes")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_release(cx)))
-                            .child(kbd("⌘⇧U", p)),
-                    ),
-                ),
+                // A ghost button at the start of the row moves left by its
+                // padding, so that its text lines up with the text above.
+                .children(actions),
         )
     }
 
@@ -224,7 +378,11 @@ impl Fax {
     pub(super) fn render_update_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let auto = self.updates.auto;
         let state = match &self.updates.state {
-            State::Available(update) => format!("Fax {} is available.", update.version),
+            State::Available { update, .. } => format!("Fax {} is available.", update.version),
+            State::Installing(update) => format!("Installing Fax {}…", update.version),
+            State::Installed { update, .. } => {
+                format!("Fax {} is installed. Restart Fax to use it.", update.version)
+            }
             State::Checking => "Checking…".into(),
             State::Idle => String::new(),
         };
@@ -319,15 +477,14 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro.
-    use gpui_kit::{AppContext, TestAppContext, WindowAppearance, WindowOptions};
+    use gpui_kit::{AppContext, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::State;
     use crate::ui::Fax;
     use crate::ui::scenes::find;
     use crate::update::Version;
 
-    #[gpui_kit::test]
-    fn demo_mode_offers_a_demo_update_and_sends_no_request(cx: &mut TestAppContext) {
+    fn demo(cx: &mut TestAppContext) -> Entity<Fax> {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::theme::apply(WindowAppearance::Dark, cx);
@@ -339,13 +496,20 @@ mod tests {
             })
             .unwrap()
         });
+        fax
+    }
+
+    #[gpui_kit::test]
+    fn demo_mode_offers_a_demo_update_and_sends_no_request(cx: &mut TestAppContext) {
+        let fax = demo(cx);
         fax.update(cx, |fax, cx| {
             assert_eq!(fax.updates.state, State::Idle);
             fax.update_key(cx);
-            let State::Available(update) = &fax.updates.state else {
+            let State::Available { update, install } = &fax.updates.state else {
                 panic!("no demo update");
             };
             assert!(update.version > Version::running());
+            assert_eq!(*install, Ok(()));
             fax.dismiss_update(cx);
             assert!(fax.updates.dismissed.is_some());
             // A check on demand shows a dismissed version again.
@@ -353,6 +517,50 @@ mod tests {
             assert!(fax.updates.dismissed.is_none());
             fax.toggle_auto_check(cx);
             assert!(!fax.updates.auto);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_install_waits_for_the_user_and_a_check_does_not_interrupt_it(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        fax.update(cx, |fax, cx| {
+            fax.check_updates(false, cx);
+            assert!(matches!(fax.updates.state, State::Available { .. }));
+            fax.update_key(cx);
+            assert!(matches!(fax.updates.state, State::Installing(_)));
+            fax.check_updates(false, cx);
+            assert!(matches!(fax.updates.state, State::Installing(_)));
+            fax.update_key(cx);
+            assert!(matches!(fax.updates.state, State::Installing(_)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_message_with_content_blocks_the_restart(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        let window = cx.update(|cx| cx.windows()[0]);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_update("installed", cx);
+                fax.open_compose(window, cx);
+                fax.update_key(cx);
+                assert_eq!(fax.status.as_ref(), "Send or close the message first, then restart");
+                fax.compose = None;
+                fax.update_key(cx);
+                assert_eq!(fax.status.as_ref(), "Demo mode does not restart");
+                assert!(matches!(fax.updates.state, State::Installed { .. }));
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_place_that_fax_cannot_write_offers_the_release_page(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        fax.update(cx, |fax, cx| {
+            fax.demo_update("link", cx);
+            fax.update_key(cx);
+            assert!(matches!(fax.updates.state, State::Available { install: Err(_), .. }));
         });
     }
 }
