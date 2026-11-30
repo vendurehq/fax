@@ -376,6 +376,7 @@ impl Fax {
                     .child(div().font_weight(theme::WEIGHT_MEDIUM).child("Settings")),
             )
             .child(body)
+            .child(self.render_send_settings(p, cx))
             .child(self.render_update_settings(p, cx));
         Some(
             div()
