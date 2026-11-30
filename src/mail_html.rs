@@ -18,10 +18,11 @@ pub const SCROLLBAR_WIDTH: f32 = 10.;
 /// sizes of `main` and of the scrollbar are the constants above.
 const STYLE: &str = r#"
 :root { color-scheme: light dark; --bg: #ffffff; --text: #282a30; --secondary: #3c4149;
-  --tertiary: #6f6e77; --border: #e9e8ea; --scrollbar: rgba(0, 0, 0, 0.1); }
+  --tertiary: #6f6e77; --border: #e9e8ea; --scrollbar: rgba(0, 0, 0, 0.1);
+  --hover: rgba(0, 0, 0, 0.05); }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #0f1011; --text: #f7f8f8; --secondary: #d0d6e0; --tertiary: #8a8f98;
-    --border: #23252a; --scrollbar: rgba(255, 255, 255, 0.1); }
+    --border: #23252a; --scrollbar: rgba(255, 255, 255, 0.1); --hover: rgba(255, 255, 255, 0.05); }
 }
 ::-webkit-scrollbar { width: 10px; background: transparent; }
 ::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 5px;
@@ -37,6 +38,13 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .email { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .date { flex: none; color: var(--tertiary); font-size: 12px; }
+/* Reply, reply all and forward for one message. */
+.answer { flex: none; display: flex; gap: 2px; margin-right: -4px; }
+.answer a { display: flex; align-items: center; justify-content: center; width: 24px;
+  height: 24px; border-radius: 6px; color: var(--tertiary); }
+.answer a:hover { background: var(--hover); color: var(--secondary); }
+.answer svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
 .text { font-size: 15px; line-height: 24px; color: var(--secondary); white-space: pre-wrap;
   overflow-wrap: anywhere; }
 /* HTML mail assumes a white page. */
@@ -49,6 +57,38 @@ pub fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// The links of a message header. The app takes a `fax:` link, see
+/// `ui::respond::parse_link`. The paths are the Lucide icons.
+fn answer_links(id: &str) -> String {
+    const LINKS: [(&str, &str, &str); 3] = [
+        (
+            "reply",
+            "Reply",
+            r#"<path d="M20 18v-2a4 4 0 0 0-4-4H4"/><path d="m9 17-5-5 5-5"/>"#,
+        ),
+        (
+            "reply-all",
+            "Reply all",
+            r#"<path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/><path d="m7 17-5-5 5-5"/>"#,
+        ),
+        (
+            "forward",
+            "Forward",
+            r#"<path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#,
+        ),
+    ];
+    let links: String = LINKS
+        .iter()
+        .map(|(kind, title, paths)| {
+            format!(
+                "<a href=\"fax:{kind}/{}\" title=\"{title}\"><svg viewBox=\"0 0 24 24\">{paths}</svg></a>",
+                escape(id)
+            )
+        })
+        .collect();
+    format!("<nav class=\"answer\">{links}</nav>")
 }
 
 fn message(message: &Message, date: &str) -> String {
@@ -69,11 +109,12 @@ fn message(message: &Message, date: &str) -> String {
     };
     format!(
         "<article><header><div class=\"avatar\">{}</div><div class=\"name\">{}</div>\
-         <div class=\"email\">{}</div><div class=\"date\">{}</div></header>{body}</article>",
+         <div class=\"email\">{}</div><div class=\"date\">{}</div>{}</header>{body}</article>",
         escape(&initial),
         escape(name),
         escape(&message.from_email),
         escape(date),
+        answer_links(&message.id),
     )
 }
 
@@ -132,6 +173,8 @@ mod tests {
         assert!(page.contains("<div class=\"name\">Ann &lt;b&gt;Lee&lt;/b&gt;</div>"));
         assert!(page.contains("<div class=\"date\">day 7</div>"));
         assert!(page.contains("<div class=\"avatar\">A</div>"));
+        assert!(page.contains("<a href=\"fax:reply-all/m\" title=\"Reply all\">"));
+        assert!(page.contains("<a href=\"fax:forward/m\" title=\"Forward\">"));
     }
 
     #[test]

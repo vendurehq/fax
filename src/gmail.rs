@@ -474,6 +474,18 @@ fn push_base64_part(out: &mut String, content_type: &str, text: &str) {
 }
 
 impl Draft<'_> {
+    /// The headers, then the text part and the HTML part, without an
+    /// encoding. Demo mode keeps it for the checks of the scenes.
+    pub fn readable(&self) -> String {
+        let raw = self.rfc822();
+        let headers = raw.split("MIME-Version:").next().unwrap_or_default();
+        format!(
+            "{headers}\r\n{}\r\n\r\n{}",
+            self.body,
+            self.html.unwrap_or_default()
+        )
+    }
+
     /// RFC 5322 text for `messages.send`.
     fn rfc822(&self) -> String {
         let one_line = |text: &str| text.replace(['\r', '\n'], " ");
