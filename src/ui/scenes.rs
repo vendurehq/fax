@@ -564,6 +564,15 @@ pub const SCENES: &[Scene] = &[
         name: "jev-key-saved",
         steps: &[Open("contract"), Press("cmd-,")],
     },
+    // Updates. Demo mode sends no request: a check offers the next minor version.
+    Scene {
+        name: "update",
+        steps: &[Open("contract"), Press("cmd-shift-u")],
+    },
+    Scene {
+        name: "update-settings",
+        steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,")],
+    },
     // Labels and filters.
     Scene {
         name: "label-create",

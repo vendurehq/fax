@@ -36,6 +36,8 @@ struct File {
     google_client_id: Option<String>,
     google_client_secret: Option<String>,
     typesafe_api_key: Option<String>,
+    /// `false` turns the automatic update check off.
+    check_for_updates: Option<bool>,
 }
 
 pub fn dir() -> PathBuf {
@@ -130,17 +132,43 @@ pub fn save_client(id: &str, secret: &str) -> Result<()> {
     write_client(&path(), id, secret)
 }
 
-/// Set the client in the file at `path`, and keep its other fields. Only the user
-/// can read the file (mode 0600). The new file replaces the old one in one step.
+/// Whether the automatic update check is on. It is on when `config.json` does not
+/// turn it off. A test build reads no file of the user.
+pub fn checks_updates() -> bool {
+    cfg!(test) || read(&path()).check_for_updates != Some(false)
+}
+
+/// Turn the automatic update check on or off in `config.json`. A test build writes
+/// no file of the user.
+pub fn save_update_check(on: bool) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("check_for_updates", on.into())])
+}
+
 fn write_client(path: &Path, id: &str, secret: &str) -> Result<()> {
+    write_fields(
+        path,
+        &[
+            ("google_client_id", id.trim().into()),
+            ("google_client_secret", secret.trim().into()),
+        ],
+    )
+}
+
+/// Set these fields in the file at `path`, and keep its other fields. Only the user
+/// can read the file (mode 0600). The new file replaces the old one in one step.
+fn write_fields(path: &Path, values: &[(&str, serde_json::Value)]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut fields = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Map<_, _>>(&text).ok())
         .unwrap_or_default();
-    fields.insert("google_client_id".into(), id.trim().into());
-    fields.insert("google_client_secret".into(), secret.trim().into());
+    for (name, value) in values {
+        fields.insert((*name).into(), value.clone());
+    }
     let text = serde_json::to_string_pretty(&fields)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -199,6 +227,7 @@ mod tests {
             google_client_id: id.map(Into::into),
             google_client_secret: secret.map(Into::into),
             typesafe_api_key: key.map(Into::into),
+            check_for_updates: None,
         }
     }
 
@@ -337,7 +366,24 @@ mod tests {
     }
 
     #[test]
+    fn the_update_setting_keeps_the_other_fields() {
+        let dir = std::env::temp_dir().join(format!("fax-config-{}", rand::random::<u64>()));
+        let path = dir.join("config.json");
+        assert_eq!(read(&path).check_for_updates, None);
+        write_client(&path, "id", "secret").unwrap();
+        write_fields(&path, &[("check_for_updates", false.into())]).unwrap();
+        assert_eq!(read(&path).check_for_updates, Some(false));
+        let config = resolve(&env(&[]), read(&path), NONE, || None).unwrap();
+        assert_eq!(client(&Ok(config)), pair("id", "secret"));
+        write_fields(&path, &[("check_for_updates", true.into())]).unwrap();
+        assert_eq!(read(&path).check_for_updates, Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_test_build_writes_no_user_file_and_has_no_keychain() {
+        assert!(save_update_check(false).is_err());
+        assert!(checks_updates());
         assert!(save_client("id", "secret").is_err());
         assert!(keychain().is_err());
         assert!(store_jev_key("key").is_err());

@@ -43,6 +43,7 @@ mod search;
 mod select;
 mod smart;
 mod setup;
+mod update;
 
 use actions::{Kind, Tip};
 
@@ -325,6 +326,7 @@ pub struct Fax {
     setup: setup::Setup,
     /// The attachments of the open thread.
     files: files::Files,
+    updates: update::Updates,
     /// Demo mode: all fixture threads. A view shows those that have its label.
     fixture: Option<Vec<Thread>>,
     /// A scene shows the hover actions of this row. A capture has no pointer.
@@ -411,6 +413,7 @@ impl Fax {
             smart: smart::Smart::default(),
             setup: setup::Setup::default(),
             files: files::Files::default(),
+            updates: update::Updates::default(),
             fixture: None,
             hovered: None,
             outbox: Vec::new(),
@@ -2144,6 +2147,9 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && modifiers.shift && key == "u" && self.gmail.is_some() {
+            return self.update_key(cx);
+        }
         if modifiers.platform && key == "," && self.gmail.is_some() {
             return self.open_jev(window, cx);
         }
@@ -2954,6 +2960,7 @@ impl Fax {
                     .children(self.render_smart_nav(p, cx))
                     .child(self.render_label_nav(p, cx)),
             )
+            .children(self.render_update(p, cx))
             .child(
                 div()
                     .flex()
