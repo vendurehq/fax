@@ -61,6 +61,7 @@ const LABELS_CREATE: u32 = 5;
 const LABELS_PATCH: u32 = 5;
 const LABELS_DELETE: u32 = 5;
 const FILTERS_LIST: u32 = 1;
+const FILTERS_CREATE: u32 = 5;
 const THREAD_MODIFY: u32 = 10;
 const THREAD_TRASH: u32 = 20;
 const THREAD_UNTRASH: u32 = 10;
@@ -1310,6 +1311,11 @@ impl Gmail {
     pub fn filters(&self) -> Result<Vec<Filter>> {
         let list: Value = self.get(FILTERS_LIST, "/settings/filters", &[])?;
         Ok(parse_filters(&list))
+    }
+
+    /// `settings.filters.create`. It needs `gmail.settings.basic`.
+    pub fn create_filter(&self, filter: &Filter) -> Result<Filter> {
+        self.post(FILTERS_CREATE, "/settings/filters", serde_json::to_value(filter)?)
     }
 
     /// A `PATCH` with the JSON `body`, or a `DELETE` without a body. It is not

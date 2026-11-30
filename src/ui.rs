@@ -2143,6 +2143,10 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && modifiers.shift && key == "g" && self.smart.editor.is_some() {
+            self.create_gmail_filter(window, cx);
+            return cx.stop_propagation();
+        }
         if modifiers.platform && modifiers.shift && key == "d" && self.smart.editor.is_some() {
             self.suggest_description(window, cx);
             return cx.stop_propagation();
@@ -5461,6 +5465,47 @@ mod tests {
         assert_eq!(read(cx).1, "");
         press(cx, window, "cmd-shift-d");
         assert_eq!(read(cx).1, expected);
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_editor_makes_a_gmail_filter_for_the_sender_of_its_examples(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "m");
+        press(cx, window, "enter");
+        cx.update_window(window, |_, window, cx| window.input("News", cx)).unwrap();
+        // Without an action, there is nothing for Gmail to do.
+        press(cx, window, "cmd-shift-g");
+        assert!(cx.read(|cx| fax.read(cx).filter_list.is_none()));
+        let sender = cx.read(|cx| {
+            let fax = fax.read(cx);
+            fax.threads.iter().find(|t| t.id == "b").unwrap().last().from_email.clone()
+        });
+        let label = cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                let label = fax.user_labels[0].id.clone();
+                let editor = fax.smart.editor.as_mut().unwrap();
+                editor.label = Some(label.clone());
+                editor.skip_inbox = true;
+                label
+            })
+        });
+        press(cx, window, "cmd-shift-g");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // The smart filter is saved, and the Filters dialog shows the new filter.
+            assert!(fax.smart.editor.is_none());
+            assert_eq!(fax.smart.store.filters.len(), 1);
+            let Some(Ok(filters)) = &fax.filter_list.as_ref().unwrap().filters else {
+                panic!("no filters");
+            };
+            let created = filters.last().unwrap();
+            assert_eq!(created.criteria.from.as_deref(), Some(sender.as_str()));
+            assert_eq!(created.action.add_label_ids, [label]);
+            assert_eq!(created.action.remove_label_ids, ["INBOX"]);
+        });
     }
 
     #[gpui_kit::test]

@@ -96,6 +96,7 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `smart-log` | The action log of smart filters (`⇧H`): a change that hides mail and a label change |
 | `smart-log-undone` | The action log after Enter: the first change is undone |
 | `smart-hide-editor` | The editor of "Builds", which skips the inbox and marks as read |
+| `smart-gmail-filter` | The Gmail filter for the sender of "Builds" after `⌘⇧G`: the Filters dialog with the new filter |
 | `label-create` | The label picker with a name that no label has: the row "Create label" |
 | `label-created` | That label after Enter: on the thread, in the sidebar, and the notice with Undo |
 | `label-new` | The dialog for a new label (`⇧L`) with a nested name and the colors |

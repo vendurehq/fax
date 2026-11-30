@@ -6,7 +6,8 @@
 //! suggestion takes from the mail only an address and a few words of letters and
 //! digits, and the user sees and can change it before the save.
 
-use crate::smart::{ExampleText, PUBLIC_MAIL, address};
+use crate::filters::{Filter, Plan};
+use crate::smart::{Actions, ExampleText, PUBLIC_MAIL, address};
 
 /// Subject words that say nothing about a kind of mail.
 const COMMON: [&str; 24] = [
@@ -55,6 +56,26 @@ pub fn common_sender(examples: &[&ExampleText]) -> Option<Sender> {
         .all(|a| a.rsplit_once('@').is_some_and(|(_, d)| d == domain));
     (same && !domain.is_empty() && !PUBLIC_MAIL.contains(&domain))
         .then(|| Sender::Domain(domain.to_string()))
+}
+
+/// The Gmail filter for the sender that all examples share, with the actions of
+/// the smart filter. Gmail applies it to each new mail from that sender, without
+/// Jev. A domain becomes `@domain`, as Gmail web writes it.
+pub fn gmail_filter(examples: &[&ExampleText], actions: &Actions) -> Option<Filter> {
+    let plan = Plan {
+        label: actions.label.clone(),
+        skip_inbox: actions.skip_inbox,
+        mark_read: actions.mark_read,
+        star: actions.star,
+    };
+    if plan == Plan::default() {
+        return None;
+    }
+    let from = match common_sender(examples)? {
+        Sender::Address(address) => address,
+        Sender::Domain(domain) => format!("@{domain}"),
+    };
+    Some(Filter::from_sender(&from, &plan))
 }
 
 /// The words of a subject that can describe a kind of mail, in lower case.
@@ -181,9 +202,37 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_sender_and_an_action_give_a_gmail_filter() {
+        let a = text("Shop <orders@shop.example.com>", "Order");
+        let b = text("billing@shop.example.com", "Invoice");
+        let actions = Actions {
+            label: Some("Label_1".into()),
+            star: false,
+            skip_inbox: true,
+            mark_read: false,
+        };
+        let filter = gmail_filter(&[&a, &b], &actions).unwrap();
+        assert_eq!(filter.criteria.from.as_deref(), Some("@shop.example.com"));
+        assert_eq!(filter.action.add_label_ids, ["Label_1"]);
+        assert_eq!(filter.action.remove_label_ids, ["INBOX"]);
+        let one = gmail_filter(&[&a], &actions).unwrap();
+        assert_eq!(
+            one.criteria.from.as_deref(),
+            Some("orders@shop.example.com")
+        );
+        // No action, or no shared sender, gives no filter.
+        assert_eq!(gmail_filter(&[&a], &Actions::default()), None);
+        let other = text("ann@example.com", "Order");
+        assert_eq!(gmail_filter(&[&a, &other], &actions), None);
+    }
+
+    #[test]
     fn nothing_to_say_gives_no_suggestion() {
         let empty = text("", "Re: Fwd: hi");
         assert_eq!(suggest(&[&empty], None), None);
-        assert_eq!(suggest(&[], Some("Receipt")).as_deref(), Some("Receipt mail."));
+        assert_eq!(
+            suggest(&[], Some("Receipt")).as_deref(),
+            Some("Receipt mail.")
+        );
     }
 }

@@ -550,6 +550,10 @@ pub const SCENES: &[Scene] = &[
         name: "smart-hide-editor",
         steps: &[Filters, Filter(3), Press("shift-m")],
     },
+    Scene {
+        name: "smart-gmail-filter",
+        steps: &[Filters, Filter(3), Press("shift-m"), Press("cmd-shift-g")],
+    },
     // Setup: the screen without a Google client, and the Jev key.
     Scene {
         name: "setup",

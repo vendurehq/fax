@@ -2,10 +2,8 @@
 //! applies on its server to each new message, also while Fax is closed.
 //!
 //! Fax reads the filters with `filters.list`, which accepts `gmail.modify`. It
-//! does not create or delete filters: `filters.create` and `filters.delete`
-//! accept only `gmail.settings.basic`, and Fax does not ask for that scope. The
-//! types below also give the JSON of a new filter, so that a create is a small
-//! step when the owner adds the scope.
+//! creates a filter for the sender of the examples of a smart filter with
+//! `filters.create`, which accepts only `gmail.settings.basic`. It deletes no filter.
 
 use serde::{Deserialize, Serialize};
 
@@ -98,8 +96,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// What a new filter does, as the create form of Fax will offer it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the create flow waits for the scope decision"))]
+/// What a new filter does.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     /// A user label id.
@@ -109,7 +106,6 @@ pub struct Plan {
     pub star: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the create flow waits for the scope decision"))]
 impl Plan {
     pub fn action(&self) -> Action {
         let mut action = Action::default();
@@ -127,7 +123,6 @@ impl Plan {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the create flow waits for the scope decision"))]
 impl Filter {
     /// A filter for mail from this address.
     pub fn from_sender(address: &str, plan: &Plan) -> Self {
@@ -141,6 +136,7 @@ impl Filter {
     }
 
     /// A filter for mail with this subject.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no flow makes a subject filter yet"))]
     pub fn with_subject(subject: &str, plan: &Plan) -> Self {
         Self::new(
             Criteria {
@@ -162,6 +158,7 @@ impl Filter {
     /// The Gmail search for the conversations that the filter matches now, for
     /// "Also apply to matching conversations". Only `from` and `subject`, which are
     /// the criteria that Fax creates.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Fax does not apply a filter to old mail yet"))]
     pub fn existing_query(&self) -> String {
         let mut terms = Vec::new();
         if let Some(from) = &self.criteria.from {

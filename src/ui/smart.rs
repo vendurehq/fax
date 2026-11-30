@@ -19,6 +19,7 @@ use crate::smart::{
     Act, Actions, Answer, Example, ExampleText, MATCH, Mode, SmartFilter, SmartStore, Texts,
     changes, decide, effective, known_sender,
 };
+use crate::smart_suggest::{Sender, common_sender, gmail_filter};
 use crate::theme::{self, Palette};
 
 const ROW_HEIGHT: Pixels = px(32.);
@@ -34,6 +35,8 @@ pub(super) struct Smart {
     picker: Option<Picker>,
     /// The changes that the filters made in Gmail.
     pub(super) log: crate::smart_log::Log,
+    /// Demo mode and the tests: the Gmail filters that Fax made in this session.
+    pub(super) created: Vec<crate::filters::Filter>,
     /// The log shows, with this entry highlighted.
     pub(super) log_view: Option<usize>,
 }
@@ -482,16 +485,7 @@ impl Fax {
     /// Jev category and their subject words. See `crate::smart_suggest`.
     fn suggestion(&self, examples: &[Example]) -> Option<String> {
         let matching: Vec<&Example> = examples.iter().filter(|e| e.matches).collect();
-        let texts: Vec<ExampleText> = matching
-            .iter()
-            .filter_map(|e| {
-                self.smart.texts.get(&e.message_id).cloned().or_else(|| {
-                    let thread = self.threads.iter().find(|t| t.id == e.thread_id)?;
-                    let message = thread.messages.iter().find(|m| m.id == e.message_id)?;
-                    Some(ExampleText::of(message))
-                })
-            })
-            .collect();
+        let texts = self.example_texts(examples);
         let categories: Vec<&str> = matching
             .iter()
             .filter_map(|e| self.triage.get(&e.thread_id).map(|t| t.category.name()))
@@ -501,6 +495,80 @@ impl Fax {
             .copied()
             .filter(|c| categories.len() == matching.len() && categories.iter().all(|x| x == c));
         crate::smart_suggest::suggest(&texts.iter().collect::<Vec<_>>(), category)
+    }
+
+    /// The texts of the matching examples that loaded, or that a loaded thread has.
+    fn example_texts(&self, examples: &[Example]) -> Vec<ExampleText> {
+        examples
+            .iter()
+            .filter(|e| e.matches)
+            .filter_map(|e| {
+                self.smart.texts.get(&e.message_id).cloned().or_else(|| {
+                    let thread = self.threads.iter().find(|t| t.id == e.thread_id)?;
+                    let message = thread.messages.iter().find(|m| m.id == e.message_id)?;
+                    Some(ExampleText::of(message))
+                })
+            })
+            .collect()
+    }
+
+    /// The sender that the examples in the editor share, and the Gmail filter for it
+    /// with the actions in the editor. No action gives no filter.
+    fn editor_gmail_filter(&self) -> Option<(Sender, Option<crate::filters::Filter>)> {
+        let editor = self.smart.editor.as_ref()?;
+        let texts = self.example_texts(&editor.examples);
+        let texts: Vec<&ExampleText> = texts.iter().collect();
+        let sender = common_sender(&texts)?;
+        let actions = Actions {
+            label: editor.label.clone(),
+            star: editor.star,
+            skip_inbox: editor.skip_inbox,
+            mark_read: editor.mark_read,
+        };
+        Some((sender, gmail_filter(&texts, &actions)))
+    }
+
+    /// `⌘⇧G` in the editor: save the smart filter, then make a Gmail filter for the
+    /// sender of its examples (`settings.filters.create`, 5 units). The Filters
+    /// dialog shows it.
+    pub(super) fn create_gmail_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, Some(filter))) = self.editor_gmail_filter() else {
+            return;
+        };
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        if !self.editor_complete(cx) {
+            return;
+        }
+        self.save_editor(window, cx);
+        if self.config.is_err() {
+            self.smart.created.push(filter);
+            self.open_filters(window, cx);
+            return self.set_status("Gmail filter created", cx);
+        }
+        self.set_status("Creating the Gmail filter…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let session = gmail.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.create_filter(&filter) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if !this.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, &session)) {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        this.open_filters(window, cx);
+                        this.set_status("Gmail filter created", cx);
+                    }
+                    Err(error) => this.set_status(format!("Gmail filter not created: {error}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// `⌘⇧D` in the editor: put the suggested description into the field.
@@ -1272,6 +1340,9 @@ impl Fax {
                     .children(hides)
                     .into_any_element(),
             ))
+            .children(self.render_gmail_filter_row(p, cx).map(|row| {
+                field("Gmail filter for the sender of the examples", row)
+            }))
             .child(
                 div()
                     .flex()
@@ -1295,6 +1366,80 @@ impl Fax {
 }
 
 /// The scrim below a dialog. A click on it closes the dialog.
+impl Fax {
+    /// The Gmail filter that the editor can make: its rule in plain words and a
+    /// button, or what it needs first.
+    fn render_gmail_filter_row(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (sender, filter) = self.editor_gmail_filter()?;
+        let note = |text: String| {
+            div()
+                .text_size(theme::TEXT_MINI)
+                .text_color(p.text_tertiary)
+                .child(text)
+        };
+        let Some(filter) = filter else {
+            return Some(
+                note(format!(
+                    "Choose a label or an action above, and Gmail can do it for each new mail \
+                     from {}.",
+                    sender.text()
+                ))
+                .into_any_element(),
+            );
+        };
+        let label = |id: &str| self.label(id).map(|label| label.name.clone());
+        let action = filter.action_text(&label);
+        let mut chars = action.chars();
+        let action: String = chars
+            .next()
+            .into_iter()
+            .flat_map(char::to_lowercase)
+            .chain(chars)
+            .collect();
+        let rule = format!("{}: {action}.", filter.criteria_text());
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(theme::TEXT_SMALL).child(rule))
+                        .child(note(
+                            "Gmail does this on its server to each new mail from this sender, \
+                             without Jev, also while Fax is closed."
+                                .into(),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("smart-gmail-filter")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h_7()
+                        .px_3()
+                        .rounded(theme::RADIUS_6)
+                        .border_1()
+                        .border_color(p.control_border)
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.create_gmail_filter(window, cx)
+                        }))
+                        .child("Create Gmail filter"),
+                )
+                .child(kbd("⌘⇧G", p))
+                .into_any_element(),
+        )
+    }
+}
+
 pub(super) fn overlay(
     id: &'static str,
     p: Palette,
