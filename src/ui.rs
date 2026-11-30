@@ -2159,7 +2159,8 @@ fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> 
         let external = ["http://", "https://", "mailto:"]
             .iter()
             .any(|scheme| url.starts_with(scheme));
-        if external {
+        // In a capture, the browser would take the focus.
+        if external && !crate::focus_guard::in_capture() {
             let _ = std::process::Command::new("open").arg(url).spawn();
         }
         external

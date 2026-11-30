@@ -145,6 +145,13 @@ A check scene uses these steps:
 - The dates in the list are relative to today. The text of an older date changes each day.
 - Before a step, a scene waits until the page of the open editor is ready. In a capture, the app prints the time from the start of the composer to the ready page.
 - macOS reports a window outside all displays as occluded, and WebKit then stops to paint. In a capture only, the app calls the private WebKit method `_setWindowOcclusionDetectionEnabled:` on each editor web view, and hides and shows it once (`keep_painting` in `src/editor.rs`). The app never calls it outside a capture.
+- A capture must never take the focus of the system. If it does, it gets the keys that the developer types. wry activates the app each time it makes a web view (`lb-wry` `wkwebview/mod.rs`, also for a child web view). So a capture has four barriers, all in `src/focus_guard.rs`. The app outside a capture does not use them.
+  1. The activation policy is `Prohibited`. `main.rs` sets it before the first window opens.
+  2. `activate` and `activateIgnoringOtherApps:` of the app do nothing.
+  3. The window returns `NO` for `canBecomeKeyWindow` and `canBecomeMainWindow`.
+  4. The capture starts no other app. A link in a mail does not open the browser, and an attachment does not open or show in Finder (`in_capture`). Another app would take the focus, and the check below cannot see that.
+- After each frame, the capture makes sure that the app is not active and that its window is not key or main. If it is, the app hides, prints `fax: capture took the focus at step <n>` (0 is before the first step) and exits with status 1. `scripts/screenshot` and `scripts/check-editor` then stop at once and do not start the next scene.
+- `Native(key)` sends the event directly to the window with `performKeyEquivalent:` and `sendEvent:`. It does not post an event to the system.
 - A capture window is never active, so GPUI sends it no focus events. The editor takes the keys when the app focuses it, and not only in its focus event.
 - The headless tests have no web view. There, the editor is a GPUI text area, so `cargo test` does not test `editor.js`. Only the check scenes test it.
 - The capture uses `CGWindowListCreateImage`. macOS marks it as deprecated. If a future macOS removes it, the command fails with "macOS gave no image".

@@ -5,7 +5,8 @@
 #
 # Without a scene, it runs each scene whose name starts with `check-`.
 # A check scene exits with status 1 when a check fails. This script
-# then exits with status 1. It must run outside the agent sandbox.
+# then exits with status 1. It stops at the first scene that took the
+# focus. It must run outside the agent sandbox.
 
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,6 +26,10 @@ for scene in $scenes; do
     else
         echo "FAIL $scene"
         grep -v 'body ready' "$out/log" >&2
+        if grep -q 'capture took the focus' "$out/log"; then
+            echo "stop: $scene took the focus" >&2
+            exit 1
+        fi
         failed=1
     fi
 done
