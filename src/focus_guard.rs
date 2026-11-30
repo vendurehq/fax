@@ -1,7 +1,9 @@
 //! Captures only: a capture process must never take the focus of the
-//! system, because then it gets the keys that the developer types. Three
+//! system, because then it gets the keys that the developer types. Four
 //! barriers stop it, and `check` stops the capture when they fail. See
 //! "Limits of the capture" in `AGENTS.md`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::ffi;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
@@ -19,9 +21,19 @@ extern "C-unwind" fn refuse(_: &AnyObject, _: Sel) -> Bool {
     Bool::NO
 }
 
+/// Set by `forbid_activation`. See `in_capture`.
+static CAPTURE: AtomicBool = AtomicBool::new(false);
+
+/// Barrier 4: a capture starts no other app, because the other app then
+/// takes the focus. Code that opens a file or a URL with `open` asks this.
+pub fn in_capture() -> bool {
+    CAPTURE.load(Ordering::Relaxed)
+}
+
 /// Barriers 1 and 2. Call it before the first window and the first web view
 /// open: wry activates the app each time it makes a web view, also a child.
 pub fn forbid_activation() {
+    CAPTURE.store(true, Ordering::Relaxed);
     // SAFETY: AppKit and runtime calls on the main thread. Only a capture
     // process changes the class, and it exits after the capture.
     unsafe {
