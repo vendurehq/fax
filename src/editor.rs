@@ -32,6 +32,7 @@ use serde::Deserialize;
 use wry::WebViewBuilder;
 
 use crate::markdown;
+use crate::reply::{Quote, Respond};
 use crate::signature::{self, Signature};
 use crate::theme::{self, Palette, palette};
 
@@ -61,6 +62,25 @@ pub struct Parts {
     pub html: String,
     /// The body has no text. The signature does not count.
     pub empty: bool,
+    /// The quote below the signature, as text and HTML.
+    pub quote: Option<(String, String)>,
+}
+
+impl Parts {
+    /// The text and the HTML part of the mail, with the quote.
+    pub fn mail(self) -> (String, String) {
+        match self.quote {
+            Some((text, html)) => (self.text + &text, self.html + &html),
+            None => (self.text, self.html),
+        }
+    }
+}
+
+/// The content of the quote at send.
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct QuoteState {
+    html: String,
+    text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +135,9 @@ pub enum Message {
         text: String,
         empty: bool,
         signature: Option<SignatureState>,
+        /// `None` when the document has no quote.
+        #[serde(default)]
+        quote: Option<QuoteState>,
     },
 }
 
@@ -217,6 +240,10 @@ pub struct Editor {
     /// The document got a signature, or the user removed it. As `settled`
     /// in `editor.js`.
     settled: bool,
+    /// The quote that the app gave to the document.
+    quote: Option<Quote>,
+    /// The document got a quote, or the user removed it.
+    quoted: bool,
     ready: bool,
     /// Scripts that wait until the page is ready.
     queue: Vec<String>,
@@ -274,6 +301,8 @@ impl Editor {
             focus,
             signature: None,
             settled: false,
+            quote: None,
+            quoted: false,
             ready: false,
             queue: Vec::new(),
             empty: true,
@@ -391,11 +420,20 @@ impl Editor {
                 text,
                 empty,
                 signature,
+                quote,
             } => {
                 if !std::mem::take(&mut self.asked) {
                     return;
                 }
-                let mut parts = Parts { text, html, empty };
+                let quote = quote
+                    .zip(self.quote.as_ref())
+                    .map(|(state, original)| original.wrap(&state.html, &state.text));
+                let mut parts = Parts {
+                    text,
+                    html,
+                    empty,
+                    quote,
+                };
                 match (signature, &self.signature) {
                     (Some(SignatureState::Original), Some(original)) => {
                         signature::append(&mut parts, &original.text, &original.html)
@@ -466,10 +504,12 @@ impl Editor {
             Body::Text(text) => {
                 // A line break in the text is a line break in the HTML.
                 let source = text.read(cx).value().replace('\n', "  \n");
+                // The text area cannot show the quote. It sends the original.
                 let mut parts = Parts {
                     text: markdown::to_text(&source),
                     html: markdown::to_html(&source),
                     empty: source.trim().is_empty(),
+                    quote: self.quote.as_ref().map(|q| q.wrap(&q.html, &q.text)),
                 };
                 if let Some(signature) = &self.signature {
                     signature::append(&mut parts, &signature.text, &signature.html);
@@ -494,6 +534,36 @@ impl Editor {
         self.signature = Some(signature);
     }
 
+    /// Give the document the quote, if it had none yet. The page adds it
+    /// at the end, but not after the user removed the quote.
+    pub fn set_quote(&mut self, quote: Option<Quote>, cx: &mut Context<Self>) {
+        let (Some(quote), false) = (quote, self.quoted) else {
+            return;
+        };
+        self.quoted = true;
+        self.eval(
+            format!(
+                "fax.setQuote({}, {}, {})",
+                js_string(&quote.head_text),
+                js_string(&quote.html),
+                quote.kind == Respond::Forward
+            ),
+            cx,
+        );
+        self.quote = Some(quote);
+        cx.notify();
+    }
+
+    /// The document got its quote, or the user removed it.
+    pub fn quoted(&self) -> bool {
+        self.quoted
+    }
+
+    /// Open or close the quote.
+    pub fn toggle_quote(&mut self, cx: &mut Context<Self>) {
+        self.eval("fax.toggleQuote()".into(), cx);
+    }
+
     /// Start again with an empty document and `signature`.
     pub fn reset(
         &mut self,
@@ -512,6 +582,8 @@ impl Editor {
         }
         self.settled = signature.is_some();
         self.signature = signature;
+        self.quote = None;
+        self.quoted = false;
         cx.notify();
     }
 
@@ -603,6 +675,7 @@ impl Editor {
             // The text area sends `PressEnter` for it.
             "enter" if matches!(self.body, Body::Web(_)) => cx.emit(EditorEvent::Send),
             "s" if modifiers.shift => self.remove_signature(cx),
+            "o" if modifiers.shift => self.toggle_quote(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -736,6 +809,7 @@ mod tests {
                 text: "a".into(),
                 empty: false,
                 signature: Some(SignatureState::Edited("<b>A</b>".into())),
+                quote: None,
             })
         );
         assert_eq!(
@@ -745,6 +819,7 @@ mod tests {
                 text: String::new(),
                 empty: true,
                 signature: Some(SignatureState::Original),
+                quote: None,
             })
         );
         for other in [
@@ -780,6 +855,7 @@ mod tests {
             text: "x".into(),
             empty: false,
             signature: None,
+            quote: None,
         };
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |editor, cx| editor.message(output(), window, cx))

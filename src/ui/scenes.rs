@@ -1081,6 +1081,7 @@ impl Checks {
                 text: markdown::to_text(send.body),
                 html: markdown::to_html(send.body),
                 empty: send.body.trim().is_empty(),
+                quote: None,
             };
             let (mut text, mut html) = (got.text.as_str(), got.html.as_str());
             match send.sig {
