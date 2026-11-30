@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use chrono::{Duration, Local, TimeZone};
 
 use crate::contacts::Contacts;
-use crate::gmail::{Label, Message, Thread};
+use crate::gmail::{Attachment, AttachmentBody, Label, Message, Thread};
 use crate::jev::{Category, Triage};
 
 pub const ME: &str = "alex.morgan@example.com";
@@ -67,6 +67,16 @@ struct Mail {
     body: &'static str,
     html: Option<&'static str>,
     unread: bool,
+    attachments: Vec<Attachment>,
+}
+
+impl Mail {
+    fn with(self, attachments: Vec<Attachment>) -> Self {
+        Self {
+            attachments,
+            ..self
+        }
+    }
 }
 
 fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
@@ -74,6 +84,8 @@ fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
         .into_iter()
         .enumerate()
         .map(|(index, mail)| Message {
+            has_attachment: mail.attachments.iter().any(|a| a.content_id.is_none()),
+            attachments: mail.attachments,
             id: format!("{id}-{index}"),
             from_name: mail.from.0.into(),
             from_email: mail.from.1.into(),
@@ -114,8 +126,58 @@ fn mail(
         body,
         html: None,
         unread: false,
+        attachments: Vec::new(),
     }
 }
+
+/// A small generated PNG: a round yellow mark and two bars on blue.
+const LOGO_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAPAAAABACAIAAACr/W2wAAABK0lEQVR42u3cXQ3CMBSA0TmpD0RgAWnY4BUTCMEAkPDGEiBr193bnZtPQXuyLPvpVA4naZgmSyCgJaAloCWgBbQEtAS0BLQEtICWgJaAltKDvl+PVlyJQb8Ef88GKAHon47JVhrQCzQzrYigF1PGWuFAN9HMtEKAbqiZaW0MurlmpgX0Zw+z9aQEvZLmetM8AR1Lc6VpnoAG2gANtBkDdAfNNaZ5AhpoAzTQBmhvWAS0tBrobpqZliu0gAZaQAMtoDuBPl9uegc00EDv8nvoyPcbHAMNNNBAAw30SL9ghX2+wTHQfpIV0EDLuRw0y8lJUkfQxdl2Ggx0JWuboYigi/OhNRjo/2XbAGUCPfdtxTUOaAloCWgBLQEtAS0BLQEtoCWgJaAloCWgtZ+eFJlkdL4gzD4AAAAASUVORK5CYII=";
+
+const CHECKLIST: &str = "Launch checklist\n\n- Final deck to the board\n- Budget sign-off\n- Kickoff on 12 January\n";
+
+fn logo() -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(LOGO_PNG)
+        .expect("valid base64")
+}
+
+/// A file that Gmail gives as an attachment id. Demo mode has no network, so
+/// "Open" and "Save" fail for it.
+fn remote(part_id: &str, name: &str, mime_type: &str, size: u64) -> Attachment {
+    Attachment {
+        part_id: part_id.into(),
+        name: name.into(),
+        mime_type: mime_type.into(),
+        size,
+        content_id: None,
+        inline: false,
+        body: AttachmentBody::Id(format!("demo-{part_id}")),
+    }
+}
+
+/// A file whose bytes came with the message.
+fn local(part_id: &str, name: &str, mime_type: &str, bytes: Vec<u8>) -> Attachment {
+    Attachment {
+        part_id: part_id.into(),
+        name: name.into(),
+        mime_type: mime_type.into(),
+        size: bytes.len() as u64,
+        content_id: None,
+        inline: false,
+        body: AttachmentBody::Data(bytes),
+    }
+}
+
+const RECEIPT: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;color:#1f2933;padding:8px">
+<img src="cid:logo@cobalt.example.com" width="240" height="64" alt="Cobalt Coffee" style="display:block;border-radius:6px">
+<p style="margin:20px 0 8px">Thanks for your visit.</p>
+<table cellpadding="4" style="border-collapse:collapse;font-size:14px">
+<tr><td>Flat white, oat milk</td><td align="right">4.20</td></tr>
+<tr><td>Almond croissant</td><td align="right">3.10</td></tr>
+<tr><td style="border-top:1px solid #cbd2d9"><b>Total</b></td><td align="right" style="border-top:1px solid #cbd2d9"><b>7.30</b></td></tr>
+</table>
+</div>"#;
 
 const MAYA: (&str, &str) = ("Maya Okafor", "maya.okafor@example.com");
 const ALEX: (&str, &str) = ("Alex Morgan", ME);
@@ -224,7 +286,19 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
                     at(0, 10, 2),
                     "Alex, the roadmap deck is final. Can you sign off today so that I can send it to the board?",
                 )
-            }],
+            }
+            .with(vec![
+                remote("1", "Q4 roadmap.pdf", "application/pdf", 2_412_000),
+                remote(
+                    "2",
+                    "Board summary - revenue, hiring and infrastructure plan for the next four quarters (FINAL v3).xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    186_000,
+                ),
+                local("3", "timeline.png", "image/png", logo()),
+                local("4", "launch-checklist.txt", "text/plain", CHECKLIST.as_bytes().to_vec()),
+                remote("5", "brand-assets.zip", "application/zip", 14_800_000),
+            ])],
         ),
         thread(
             "standup",
@@ -276,12 +350,23 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
         thread(
             "receipt",
             &["L-receipts"],
-            vec![mail(
-                ("Cobalt Coffee", "receipts@example.com"),
-                "Your receipt from Cobalt Coffee",
-                at(0, 8, 15),
-                "Flat white, oat milk: 4.20\nAlmond croissant: 3.10\nTotal: 7.30",
-            )],
+            vec![Mail {
+                html: Some(RECEIPT),
+                ..mail(
+                    ("Cobalt Coffee", "receipts@example.com"),
+                    "Your receipt from Cobalt Coffee",
+                    at(0, 8, 15),
+                    "Flat white, oat milk: 4.20\nAlmond croissant: 3.10\nTotal: 7.30",
+                )
+            }
+            .with(vec![
+                Attachment {
+                    content_id: Some("logo@cobalt.example.com".into()),
+                    inline: true,
+                    ..local("1", "logo.png", "image/png", logo())
+                },
+                remote("2", "receipt-4471.pdf", "application/pdf", 48_000),
+            ])],
         ),
         thread(
             "deploy",

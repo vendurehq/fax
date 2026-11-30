@@ -88,6 +88,8 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
   ```
 
   `view` is a label id, `ALL` for All Mail or `SEARCH` for a search. The line never has the query. `page` is `first` for a sync, `next` for the next page and `fill` for rows that load again near your place. `outcome` is `done`, `failed`, `replaced` (a newer sync began) or `signed out`. Start Fax from a terminal to see them.
+- **Attachments.** The list rows show a paperclip from the data that the list already loads: the `Content-Type` header of each message (`multipart/mixed`), which the headers fetch asks for at no extra cost. A bodies fetch knows the parts, so the paperclip then shows only for a real attachment. Open and Save load the bytes with one `messages.attachments.get` (20 units). A part whose bytes came with the message costs nothing.
+- **Inline images.** An open HTML mail that shows `cid:` images loads each image once with `messages.attachments.get` (20 units), one after the other, after its bodies. A thread with n such images costs 120 + 20 × n units. A thread with bodies that are there already loads no bodies again.
 - **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
 
 ## Mail rendering
@@ -98,6 +100,18 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - A Content-Security-Policy blocks all network loads. Remote images stay blocked until you click the image button in the thread header. That choice applies to the open thread only.
 - A click on a link opens the default browser.
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
+- A `cid:` image shows when it is a PNG, JPEG, GIF or WebP file of at most 5 MB, and the images of one thread together are at most 20 MB. Fax checks the type from the bytes, and puts the image into the page as a `data:` URL before the page loads. An SVG part never goes into the page, because SVG can hold script and links. Fax lists it as an attachment.
+
+## Attachments
+
+The attachments of a message show as rows below its body: an icon for the type, the name and the size. An image that the mail shows with `cid:` has no row. The paperclip button in the thread header and the key `v` open the file list of the thread.
+
+- **Open** (a click on the row, or `↵` in the file list) writes the file to a private folder in the temporary folder of macOS and opens it with the default app. Only pictures, movies, sounds, PDF, text and Office documents without macros, mail and calendar files open. These are the groups that Safari opens after a download with "Open safe files", without archives, HTML and SVG. Fax does not open other files, such as apps, scripts, installers, disk images, `.command`, `.terminal`, shortcuts and archives. Save them and open them in Finder.
+- **Save** (the download button of the row, or `⌘↵` in the file list) writes the file to `~/Downloads`. A file with the same name stays: the new one gets a number, as in `report (1).pdf`. A notice shows the name and "Show in Finder" (`⌥⌘R`), and the status line shows the path.
+- **Names.** A file name from a mail is not a path. Fax removes directory parts, control and text direction characters, colons and leading dots, and limits the name to 200 bytes.
+- **Quarantine.** Fax marks each file that it writes as downloaded from the internet (`com.apple.quarantine`), as Safari does. So Gatekeeper checks an app or an installer when you open it from Finder.
+- **Safety.** A row is a link with a random token that each page gets anew. A link in the mail cannot know it, so it cannot open or save a file. The rows are outside the part of the page that holds the mail, so the styles of the mail cannot change or cover them.
+- The status line shows `Saving report.pdf…` while the bytes load, and the error if a load fails. The bytes go to the file at once and leave memory.
 
 ## Editor
 
@@ -143,6 +157,8 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `⇧U` / `⇧I` | Mark as unread or as read |
 | `s` | Star or unstar |
 | `l` | Labels |
+| `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
+| `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows |
 | `r` | Reply |
 | `c` | New message |
@@ -150,7 +166,7 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘R` | Sync |
-| `Esc` | Leave the text field or the search field. In the results of a search: go back to the view before |
+| `Esc` | Close the label picker or the file list, then leave the search field or the text field. In the results of a search: go back to the view before |
 
 In a new message:
 
@@ -169,8 +185,7 @@ In a new message:
 - Jev sorts the 50 newest threads of the inbox only.
 - Fax keeps no list of recent searches.
 - Fax does not create or delete labels.
-- Fax does not show inline images that are attachments of the mail (`cid:` images).
-- Fax does not show or send attachments.
+- Fax does not send attachments. It does not show a preview of an attachment in the app.
 - Fax does not save drafts. A closed message is gone.
 - The reply box has no reply all and no forward. A reply does not quote the original mail.
 

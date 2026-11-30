@@ -62,6 +62,9 @@ pub enum Step {
     /// A real key event, as AppKit sends it to the window: a key such as
     /// `cmd-b`, or `text:` and the characters. Captures only.
     Native(&'static str),
+    /// Show the attachment with this name in the open thread as a save that
+    /// still loads. No request goes out.
+    Busy(&'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -357,6 +360,34 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "loading-more",
         steps: &[Older(40), More],
+    },
+    // Attachments: the rows below the mail, the file list (`v`), an inline
+    // `cid:` image, a save that loads, and the notice after a save.
+    Scene {
+        name: "attachments",
+        steps: &[Open("roadmap")],
+    },
+    Scene {
+        name: "attachments-list",
+        steps: &[Open("roadmap"), Press("v")],
+    },
+    Scene {
+        name: "inline-image",
+        steps: &[Open("receipt")],
+    },
+    Scene {
+        name: "attachment-busy",
+        steps: &[Open("roadmap"), Press("v"), Busy("brand-assets.zip")],
+    },
+    Scene {
+        name: "attachment-saved",
+        steps: &[
+            Open("roadmap"),
+            Press("v"),
+            Type("checklist"),
+            Press("cmd-enter"),
+            Press("escape"),
+        ],
     },
 ];
 
@@ -1018,6 +1049,7 @@ fn play(
         Signature(html) => this.update(cx, |fax, cx| fax.set_signature(html.map(Into::into), cx))?,
         Script(script) => editor.update(cx, |editor, cx| editor.script(script, cx)),
         Sends(body, sig) => checks.expect(&editor, body, *sig, cx),
+        Busy(name) => this.update(cx, |fax, cx| fax.show_busy(name, cx))?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())
