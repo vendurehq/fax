@@ -85,6 +85,10 @@ pub enum Step {
     Filters,
     /// Open the view of the smart filter with this id.
     Filter(u32),
+    /// Show the setup screen, as a start without a Google client does.
+    Setup,
+    /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
+    JevOff,
 }
 
 /// The signature that `Sends` expects.
@@ -529,6 +533,32 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "smart-not-this",
         steps: &[Filters, Filter(1), Open("club"), Press("n")],
+    },
+    // Setup: the screen without a Google client, and the Jev key.
+    Scene {
+        name: "setup",
+        steps: &[Setup],
+    },
+    Scene {
+        name: "setup-filled",
+        steps: &[
+            Setup,
+            Type("123456789012-demo.apps.googleusercontent.com"),
+            Press("tab"),
+            Type("demo-secret"),
+        ],
+    },
+    Scene {
+        name: "jev-off",
+        steps: &[JevOff],
+    },
+    Scene {
+        name: "jev-key",
+        steps: &[JevOff, Press("cmd-,"), Type("ts_demo_0000000000")],
+    },
+    Scene {
+        name: "jev-key-saved",
+        steps: &[Open("contract"), Press("cmd-,")],
     },
     // Labels and filters.
     Scene {
@@ -1227,6 +1257,7 @@ impl Fax {
         fax.contacts = Rc::new(fixture.contacts.into());
         fax.set_signature(Some(demo::SIGNATURE.into()), cx);
         fax.status = "Demo data".into();
+        fax.setup.demo_key = Some(crate::config::KeySource::Keychain);
 
         let progress = Arc::new(AtomicUsize::new(0));
         if screenshot.is_some() {
@@ -1505,6 +1536,15 @@ fn play(
                     cx.notify();
                 });
             }
+        })?,
+        Setup => this.update(cx, |fax, cx| {
+            fax.gmail = None;
+            fax.config = Err("No Google OAuth client".into());
+            fax.open_setup(window, cx);
+        })?,
+        JevOff => this.update(cx, |fax, cx| {
+            fax.setup.demo_key = None;
+            cx.notify();
         })?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }

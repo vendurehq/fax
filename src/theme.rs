@@ -68,11 +68,6 @@ pub fn font_features() -> FontFeatures {
     ))
 }
 
-/// `fontFeatureSettings.mono`: no `liga` and no `calt`.
-pub fn mono_features() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("liga".into(), 0), ("calt".into(), 0)]))
-}
-
 /// An OKLCH color: lightness, chroma and hue in degrees.
 #[derive(Clone, Copy)]
 struct Oklch(f64, f64, f64);
