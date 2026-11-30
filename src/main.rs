@@ -1,3 +1,4 @@
+mod attachments;
 mod compose;
 mod config;
 mod contacts;
