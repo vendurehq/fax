@@ -2,11 +2,16 @@
 //! subject, and the quoted original that goes below the text of the user.
 //! The rules are those of Gmail web.
 
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{Local, TimeZone};
 
 use crate::attachments;
 use crate::compose::{Recipient, address, parse_address, split_addresses};
-use crate::gmail::Message;
+use crate::gmail::{Attachment, Message};
+use crate::mime;
 use crate::mail_html::escape;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,20 +100,21 @@ pub fn subject(kind: Respond, subject: &str) -> String {
     }
 }
 
-/// The file names of the attachments of `message`, as its rows in the mail
-/// view show them: without the inline `cid:` images that the HTML shows.
-pub fn attachment_names(message: &Message) -> Vec<String> {
-    attachments::listed(message)
-        .into_iter()
-        .map(|attachment| attachment.name.clone())
+/// The attachments that a forward of `message` carries, as Gmail web does:
+/// the files, and the inline images that `quote` does not show. An image
+/// that the quote shows goes with the quote.
+pub fn forwarded_attachments(message: &Message, quote: &Quote) -> Vec<Attachment> {
+    message
+        .attachments
+        .iter()
+        .filter(|attachment| {
+            !attachment
+                .content_id
+                .as_ref()
+                .is_some_and(|id| quote.images.iter().any(|image| &image.content_id == id))
+        })
+        .cloned()
         .collect()
-}
-
-/// The attachments that a forward of `message` must add. Fax cannot send
-/// attachments yet, so a forward sends none of them and the composer says
-/// so. The lane that sends attachments adds them to the draft here.
-pub fn forwarded_attachments(message: &Message) -> Vec<String> {
-    attachment_names(message)
 }
 
 /// The date as Gmail writes it in a quote: `Mon, Nov 30, 2026 at 10:15 AM`.
@@ -144,6 +150,19 @@ pub struct Quote {
     /// shows it.
     pub html: String,
     pub text: String,
+    /// The inline images of the original that `html` shows.
+    pub images: Vec<QuoteImage>,
+}
+
+/// An inline `cid:` image of the original in the quote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuoteImage {
+    pub content_id: String,
+    pub name: String,
+    /// The `data:` URL that the editor shows, from `attachments::data_url`.
+    /// So it is a PNG, JPEG, GIF or WebP image below the size limits of
+    /// the mail view.
+    pub url: String,
 }
 
 impl Quote {
@@ -195,7 +214,63 @@ impl Quote {
             head_html,
             html,
             text: message.body.clone(),
+            images: Vec::new(),
         }
+    }
+
+    /// Show the `cid:` images of the original in the quote. `data` gives
+    /// the `data:` URL of a Content-ID, as the mail view has it. An image
+    /// without one stays out of the quote.
+    pub fn with_images(mut self, message: &Message, data: impl Fn(&str) -> Option<String>) -> Self {
+        let mut images: Vec<QuoteImage> = Vec::new();
+        self.html = attachments::replace_cids(&self.html, |id| {
+            let url = data(id)?;
+            if !images.iter().any(|image| image.content_id == id) {
+                let name = message
+                    .attachments
+                    .iter()
+                    .find(|a| a.content_id.as_deref() == Some(id))
+                    .map_or_else(|| "image".into(), |a| a.name.clone());
+                images.push(QuoteImage {
+                    content_id: id.into(),
+                    name,
+                    url: url.clone(),
+                });
+            }
+            Some(url)
+        });
+        self.images = images;
+        self
+    }
+
+    /// The images of the quote that `html` still shows, as parts of the
+    /// mail: each `data:` URL becomes the `cid:` URL of its part. An image
+    /// that the user removed, or a removed quote, gives no part.
+    pub fn embed(&self, mut html: String) -> (String, Vec<mime::File>) {
+        let mut files = Vec::new();
+        for image in &self.images {
+            if !html.contains(&image.url) {
+                continue;
+            }
+            let Some((kind, data)) = image
+                .url
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(";base64,"))
+            else {
+                continue;
+            };
+            let Ok(bytes) = STANDARD.decode(data) else {
+                continue;
+            };
+            html = html.replace(&image.url, &mime::cid_url(&image.content_id));
+            files.push(mime::File {
+                name: image.name.clone(),
+                mime_type: kind.into(),
+                content_id: Some(image.content_id.clone()),
+                data: Arc::new(bytes),
+            });
+        }
+        (html, files)
     }
 
     /// The parts of the quote in the sent mail, from the content as the
@@ -434,8 +509,8 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_names_the_files_but_not_the_images_of_the_html() {
-        use crate::gmail::{Attachment, AttachmentBody};
+    fn a_forward_carries_the_files_and_the_images_that_the_quote_does_not_show() {
+        use crate::gmail::AttachmentBody;
         let part = |id: &str, name: &str, mime: &str, cid: Option<&str>| Attachment {
             part_id: id.into(),
             name: name.into(),
@@ -446,13 +521,43 @@ mod tests {
             body: AttachmentBody::Id("x".into()),
         };
         let mut m = message(("Ann", "ann@example.com"), ME, "");
-        m.html = Some("<img src=\"cid:logo@x\">".into());
+        m.html = Some("<img src=\"cid:logo@x\"><img src=\"cid:big@x\">".into());
         m.attachments = vec![
             part("1", "logo.png", "image/png", Some("logo@x")),
             part("2", "plan.pdf", "application/pdf", None),
             // An inline image that the HTML does not show is a file too.
             part("3", "chart.png", "image/png", Some("chart@x")),
+            // An image that did not load for the mail view.
+            part("4", "big.png", "image/png", Some("big@x")),
         ];
-        assert_eq!(forwarded_attachments(&m), ["plan.pdf", "chart.png"]);
+        let names = |quote: &Quote| -> Vec<String> {
+            forwarded_attachments(&m, quote)
+                .into_iter()
+                .map(|a| a.name)
+                .collect()
+        };
+        let plain = Quote::new(&m, Respond::Forward);
+        assert_eq!(names(&plain), ["logo.png", "plan.pdf", "chart.png", "big.png"]);
+        let url = crate::attachments::data_url(b"GIF89a....").unwrap();
+        let quote = plain.with_images(&m, |id| (id == "logo@x").then(|| url.clone()));
+        assert_eq!(names(&quote), ["plan.pdf", "chart.png", "big.png"]);
+        assert_eq!(quote.html, format!("<img src=\"{url}\"><img src=\"cid:big@x\">"));
+    }
+
+    #[test]
+    fn the_images_that_stay_in_the_quote_become_parts() {
+        let mut m = message(("Ann", "ann@example.com"), ME, "");
+        m.html = Some("<p><img src=\"cid:logo@x\"></p>".into());
+        let url = crate::attachments::data_url(b"\x89PNG\r\n\x1a\nabc").unwrap();
+        let quote = Quote::new(&m, Respond::Reply).with_images(&m, |_| Some(url.clone()));
+        let (html, parts) = quote.embed(format!("<p>Hi</p><img src=\"{url}\" alt=\"\">"));
+        assert_eq!(html, "<p>Hi</p><img src=\"cid:logo@x\" alt=\"\">");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].content_id.as_deref(), Some("logo@x"));
+        assert_eq!(parts[0].mime_type, "image/png");
+        assert_eq!(parts[0].data.as_slice(), b"\x89PNG\r\n\x1a\nabc");
+        // The user removed the quote or the image.
+        let (html, parts) = quote.embed("<p>Hi</p>".into());
+        assert_eq!((html.as_str(), parts.len()), ("<p>Hi</p>", 0));
     }
 }

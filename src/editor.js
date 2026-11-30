@@ -95,7 +95,9 @@
   // The zero-width space after a new inline mark, and no-break spaces.
   const text = (s) => s.replace(/\u200b/g, '').replace(/\u00a0/g, ' ');
   const isBlock = (n) => n.nodeType === 1 && BLOCK.has(n.tagName);
-  const blank = (n) => !text(n.textContent).trim() && !(n.querySelector && n.querySelector('img'));
+  // An image is content: `querySelector` does not find the element itself.
+  const blank = (n) => !text(n.textContent).trim() && n.nodeName !== 'IMG' &&
+    !(n.querySelector && n.querySelector('img'));
 
   function inline(nodes, mail) {
     let out = '';
@@ -652,10 +654,16 @@
   }
 
   // A paste or a drop that WebKit starts itself, such as from the context
-  // menu, goes through the same clean step.
+  // menu, goes through the same clean step. A file never goes into the
+  // page, also not as its `file:` URL: the app attaches dropped files.
   function onTransfer(data, e) {
     e.preventDefault();
-    if (data) paste(data.getData('text/html'), data.getData('text/plain'));
+    if (!data) return;
+    const plain = data.getData('text/plain');
+    const file = /^\s*file:/i;
+    if ([...data.types].includes('Files') || file.test(plain) ||
+      file.test(data.getData('text/uri-list'))) return;
+    paste(data.getData('text/html'), plain);
   }
 
   // ---- start ----

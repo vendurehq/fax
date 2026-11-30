@@ -72,8 +72,15 @@ pub enum Step {
     /// be in it. A capture with another message fails.
     Mail(&'static [&'static str]),
     /// Show the attachment with this name in the open thread as a save that
-    /// still loads. No request goes out.
+    /// still loads. In the open composer, show its file with this name as
+    /// a forwarded file whose bytes load. No request goes out.
     Busy(&'static str),
+    /// Attach a demo file with this name and size to the open composer, or
+    /// else to the reply box. Its bytes are invented text.
+    Attach(&'static str, u64),
+    /// Show the file with this name in the open composer as a forwarded
+    /// file whose bytes did not load.
+    Fails(&'static str),
 }
 
 /// The signature that `Sends` expects.
@@ -404,6 +411,46 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "forward-attachments",
         steps: &[Open("invoice"), Press("f")],
+    },
+    // Files on an outgoing message: the chips in the composer and in the
+    // reply box, a forward whose files load, the limit of Gmail, and the
+    // inline image of a quote.
+    Scene {
+        name: "compose-attachments",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden plan"),
+            Press("cmd-shift-a"),
+            Attach("Halden budget.xlsx", 48_000),
+        ],
+    },
+    Scene {
+        name: "compose-attachments-large",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Attach("Studio tour.mov", 18_400_000),
+            Attach("Studio tour, second take.mov", 8_200_000),
+        ],
+    },
+    Scene {
+        name: "forward-attachments-loading",
+        steps: &[
+            Open("invoice"),
+            Press("f"),
+            Busy("invoice-2318.pdf"),
+            Fails("workshop-hours.xlsx"),
+        ],
+    },
+    Scene {
+        name: "forward-inline",
+        steps: &[Open("receipt"), Press("f"), Scroll(1.)],
+    },
+    Scene {
+        name: "reply-attachments",
+        steps: &[Open("contract"), Press("r"), Type("The files are attached."), Press("cmd-shift-a")],
     },
     // Attachments: the rows below the mail, the file list (`v`), an inline
     // `cid:` image, a save that loads, and the notice after a save.
@@ -882,8 +929,110 @@ pub const CHECKS: &[Scene] = &[
                 "<div dir=\"ltr\" class=\"gmail_attr\">---------- Forwarded message ---------<br>\
                  From: <strong class=\"gmail_sendername\" dir=\"auto\">Lena Fischer</strong>",
                 "!<blockquote",
+                "\r\nAttachment: invoice-2318.pdf <> application/pdf 92000 bytes",
+                "\r\nAttachment: workshop-hours.xlsx <> application/vnd.openxmlformats-officedocument.spreadsheetml.sheet 21000 bytes",
             ]),
             Press("cmd-enter"),
+        ],
+    },
+    // The files of a new message go with it, the names as they are.
+    Scene {
+        name: "check-attachments",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden plan"),
+            Press("cmd-shift-a"),
+            Press("tab"),
+            Type("See the files."),
+            Mail(&[
+                "To: maya.okafor@example.com\r\n",
+                "\r\nAttachment: Halden proposal.pdf <> application/pdf 184000 bytes",
+                "\r\nAttachment: Übersicht März 2026, Zeitplan, Budget und Personal für das Halden-Projekt.png <> image/png",
+                "!Inline:",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A reply sends the files of the reply box. A reply does not carry the
+    // files of the original.
+    Scene {
+        name: "check-reply-attachments",
+        steps: &[
+            Open("roadmap"),
+            Press("r"),
+            Type("Signed."),
+            Press("cmd-shift-a"),
+            Mail(&[
+                "threadId: roadmap\r\n",
+                "\r\nAttachment: Halden proposal.pdf <> application/pdf 184000 bytes",
+                "!Q4 roadmap.pdf",
+                "!brand-assets.zip",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // The inline image of the original stays in the quote of a forward,
+    // as a part with its Content-ID. The editor shows it from a `data:` URL.
+    Scene {
+        name: "check-quote-image",
+        steps: &[
+            Open("receipt"),
+            Press("f"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Press("tab"),
+            Type("For the expenses."),
+            Expect("document.querySelector('[data-fax-quote] img[src^=\"data:image/png;base64,\"]') !== null"),
+            Mail(&[
+                "\r\nInline: logo.png <logo@cobalt.example.com> image/png",
+                "src=\"cid:logo@cobalt.example.com\"",
+                "\r\nAttachment: receipt-4471.pdf <> application/pdf 48000 bytes",
+                "!data:image/png",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // Without the quote, the image of the original is not sent.
+    Scene {
+        name: "check-quote-image-removed",
+        steps: &[
+            Open("receipt"),
+            Press("f"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Press("tab"),
+            Type("Only the receipt."),
+            Script("fax.removeQuote()"),
+            Mail(&["!Inline:", "!cid:logo", "\r\nAttachment: receipt-4471.pdf"]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A dropped file never goes into the page, also not as its `file:`
+    // URL. The app takes dropped files before the page sees them. This
+    // checks the page rule for a drop that reaches it.
+    Scene {
+        name: "check-drop",
+        steps: &[
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Script(
+                "(() => { const d = document.getElementById('doc');\
+                 const drop = (fill) => { const t = new DataTransfer(); fill(t);\
+                 d.dispatchEvent(new DragEvent('drop', { dataTransfer: t, bubbles: true, cancelable: true })); };\
+                 drop((t) => t.items.add(new File(['x'], 'fax-secret.txt', { type: 'text/plain' })));\
+                 drop((t) => { t.setData('text/uri-list', 'file:///tmp/fax-secret.txt');\
+                 t.setData('text/plain', 'file:///tmp/fax-secret.txt'); });\
+                 drop((t) => t.setData('text/html', '<img src=\"file:///tmp/fax-secret.png\"><a href=\"file:///tmp/x\">link</a>'));\
+                 drop((t) => t.setData('text/plain', 'dropped text')); })()",
+            ),
+            Expect(
+                "(() => { const h = document.getElementById('doc').innerHTML;\
+                 return (h.includes('dropped text') && !h.includes('file:') && !h.includes('fax-secret')\
+                 && location.protocol !== 'file:') || h; })()",
+            ),
         ],
     },
     // A hostile quote runs no script and loads no remote image. It is
@@ -1242,7 +1391,42 @@ fn play(
             let next = this.read_with(cx, |fax, _| fax.outbox.len())?;
             checks.mails.borrow_mut().push((next, texts));
         }
-        Busy(name) => this.update(cx, |fax, cx| fax.show_busy(name, cx))?,
+        Busy(name) => this.update(cx, |fax, cx| match &fax.compose {
+            Some(compose) => compose.view.update(cx, |composer, cx| {
+                let source = crate::attach::Source::Loading {
+                    message: "demo".into(),
+                    part: (*name).into(),
+                };
+                composer.file_list().show(name, source);
+                cx.notify();
+            }),
+            None => fax.show_busy(name, cx),
+        })?,
+        Attach(name, size) => this.update(cx, |fax, cx| {
+            let file = crate::attach::Attached::bytes(
+                name,
+                crate::mime::type_of(name),
+                demo::file_bytes(*size),
+            );
+            match &fax.compose {
+                Some(compose) => compose
+                    .view
+                    .update(cx, |composer, cx| composer.add_files(vec![file], cx)),
+                None => {
+                    fax.reply_files.add(vec![file], cx);
+                    cx.notify();
+                }
+            }
+        })?,
+        Fails(name) => this.update(cx, |fax, cx| {
+            if let Some(compose) = &fax.compose {
+                compose.view.update(cx, |composer, cx| {
+                    let source = crate::attach::Source::Failed("demo".into());
+                    composer.file_list().show(name, source);
+                    cx.notify();
+                });
+            }
+        })?,
         Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())

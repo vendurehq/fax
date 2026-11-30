@@ -70,12 +70,17 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `reply-all` | Reply all (`a`): the composer with the sender in To, the others in Cc, and the quote |
 | `reply-older` | Reply all from the control of the first message, with its quote open |
 | `forward` | Forward (`f`): empty To, `Fwd:` subject and the open forwarded header block |
-| `forward-attachments` | A forward of a mail with attachments, with the notice that they are not included |
+| `forward-attachments` | A forward of a mail with attachments: the files of the original as chips |
 | `attachments` | A mail with five attachments of different types, one with a long name, below its body. Paperclips in the rows |
 | `attachments-list` | The file list (`v`) of that mail |
 | `inline-image` | An HTML mail with an inline `cid:` image and one attachment |
 | `attachment-busy` | The file list while a save loads its bytes |
 | `attachment-saved` | The notice after a save to Downloads, with "Show in Finder" |
+| `compose-attachments` | A new message with three files as chips below the body, one with a long name, and the total size |
+| `compose-attachments-large` | A new message with files above the limit of Gmail: the total and the note in red |
+| `forward-attachments-loading` | A forward whose first file loads and whose other file did not load |
+| `forward-inline` | A forward of the HTML mail with an inline image, scrolled to the end: the image in the quote, the other file as a chip |
+| `reply-attachments` | Text in the reply box and two files as chips below it |
 | `select-one` | One row selected with `x`: the panel for one conversation |
 | `select` | Three rows selected with `x` and `⇧J`: the checkboxes, the tint and the panel with the actions |
 | `select-labels` | The label picker (`l`) for two selected threads |
@@ -95,7 +100,7 @@ Scene {
 },
 ```
 
-The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `AllMail`, `Older(n)`, `ListEnd`, `More`, `Fail(error)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Link(path)` and `Mail(lines)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `AllMail` opens All Mail. `Older(n)` adds `n` older threads to the inbox of the fixture, and Jev has sorted those of the first page. `ListEnd` scrolls the list to its end. `More` shows the open view while its next page loads. `Fail(error)` makes the list of the open view fail with this error, as Gmail answers it. In a scene, a search matches a fixture thread when each word of the query, without its operator, is in the sender, the subject or a body. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
+The steps are `Open(thread id)`, `Press(key)`, `Type(text)`, `Body(markdown)`, `Scroll(fraction)`, `Hover(thread id)`, `View(label id)`, `Loading(n)`, `AllMail`, `Older(n)`, `ListEnd`, `More`, `Fail(error)`, `Signature(html)`, `Script(js)`, `Expect(js)`, `Sends(markdown, sig)`, `Native(key)`, `Busy(name)`, `Attach(name, size)`, `Fails(name)`, `Link(path)` and `Mail(lines)`. `Hover` shows the hover actions of a row, because a capture has no pointer. `View` opens the view of a Gmail label id, such as `TRASH`. In a scene, a view shows the fixture threads that have its label. `Loading(n)` shows the open view while a sync loads it, with data for its first `n` rows. `AllMail` opens All Mail. `Older(n)` adds `n` older threads to the inbox of the fixture, and Jev has sorted those of the first page. `ListEnd` scrolls the list to its end. `More` shows the open view while its next page loads. `Fail(error)` makes the list of the open view fail with this error, as Gmail answers it. In a scene, a search matches a fixture thread when each word of the query, without its operator, is in the sender, the subject or a body. `Scroll` moves the body of the composer to a fraction of its scroll range, from `0.` to `1.`. `Busy` shows the attachment with this name in the open thread as a save that loads, and sends no request. With a composer open, `Busy` shows the forwarded file with this name as a file whose bytes load. `Attach` adds a demo file with this name and size to the composer, or else to the reply box. `Fails` shows the forwarded file with this name as a file that did not load. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and opens no panel. In demo mode, a save writes into `fax-demo/Downloads` in the temporary folder, not into `~/Downloads`. `Signature` sets the signature of the account, or `None` for no signature, as its load from Gmail does. `Script` runs JavaScript in the open editor: the composer body, or else the reply box. Keys and text go through the real key handling of the app. When the editor page has the focus, a key with `⌘` goes to GPUI first, as AppKit sends it. The other keys and the text go to the key handler of the editor script. The fixture data is in `src/demo.rs`. All names and addresses in it are invented and use `example.com`. Never put real mail in it.
 
 The test `plays_each_scene` plays each scene headless. Run `cargo test` after you add a scene.
 
@@ -137,6 +142,11 @@ A check scene uses these steps:
 | `check-reply-older` | A reply to an older message has its headers and its quote, not those of the newest message |
 | `check-forward` | The subject, empty recipients, thread, header block and original of a forward |
 | `check-quote` | A hostile quote runs no script, loses its hostile parts and loads no remote image |
+| `check-attachments` | The files of a new message go with it: the names as they are, the types and the sizes, and no inline part |
+| `check-reply-attachments` | A reply sends the files of the reply box, and not the files of the original |
+| `check-quote-image` | The inline image of a forwarded quote shows from a `data:` URL and goes as a part with its `Content-ID` |
+| `check-quote-image-removed` | A forward without its quote sends no part for the image |
+| `check-drop` | A dropped file, a `file:` URL in text and a `file:` URL in HTML do not go into the page. Dropped text does |
 
 `⌘C`, `⌘X` and `⌘V` from the pasteboard have no check, because a check would change the pasteboard of the developer. `check-paste` calls the paste function of the script directly.
 
