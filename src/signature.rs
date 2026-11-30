@@ -25,7 +25,8 @@ impl Signature {
 pub fn append(parts: &mut Parts, text: &str, html: &str) {
     parts.text.push_str("\n\n-- \n");
     parts.text.push_str(text);
-    parts.html.push_str("<br><div>");
+    // Gmail web marks the signature with this class, and a draft finds it with it.
+    parts.html.push_str(crate::drafts::SIGNATURE_START);
     parts.html.push_str(html);
     parts.html.push_str("</div>");
 }

@@ -592,6 +592,128 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
     }
 }
 
+/// The drafts in Gmail for the scenes with drafts, as raw RFC 5322 text: a new
+/// message and a reply in "contract" that Fax saved, and a draft that Gmail web
+/// saved, with a table and colors. The scene step `Drafts` adds them.
+pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
+    use crate::drafts::{Marker, SIGNATURE_START};
+    use crate::gmail::Draft;
+    use crate::gmail::drafts::DraftRef;
+    use crate::reply::{Quote, Respond};
+
+    let contract = fixture()
+        .threads
+        .into_iter()
+        .find(|thread| thread.id == "contract")
+        .expect("the fixture has the thread contract");
+    let original = contract.last().clone();
+    let signature = format!("{SIGNATURE_START}{SIGNATURE}</div>");
+    let marker = |kind: Option<Respond>, quote: Option<bool>| {
+        Marker {
+            token: format!("{:016x}", kind.map_or(1, |_| 2)),
+            kind,
+            quote,
+        }
+        .header()
+    };
+    let new_marker = marker(None, None);
+    let new_to = ["Lena Fischer <lena.fischer@example.com>".to_string()];
+    let new_html = format!(
+        "<p>Hi Lena,</p><p>Here is the <strong>agenda</strong> for the offsite:</p>\
+         <ul><li>Roadmap</li><li>Hiring</li></ul>{signature}"
+    );
+    let new = Draft {
+        from: None,
+        marker: Some(&new_marker),
+        to: &new_to,
+        cc: &[],
+        bcc: &[],
+        subject: "Offsite agenda",
+        body: "Hi Lena,\n\nHere is the **agenda** for the offsite:\n\n- Roadmap\n- Hiring",
+        html: Some(&new_html),
+        reply_to: None,
+        inline: &[],
+        files: &[],
+    }
+    .rfc822();
+
+    let reply_marker = marker(Some(Respond::Reply), Some(false));
+    let reply_to = ["Maya Okafor <maya.okafor@example.com>".to_string()];
+    let quote = Quote::new(&original, Respond::Reply);
+    let (quote_text, quote_html) = quote.wrap(&quote.html, &quote.text);
+    let reply_html = format!(
+        "<p>Hi Maya,</p><p>Legal agrees with <em>30 days</em>. I send the signed copy today.</p>\
+         {signature}{quote_html}"
+    );
+    let reply_text = format!("Hi Maya,\n\nLegal agrees with *30 days*. I send the signed copy today.{quote_text}");
+    let reply = Draft {
+        from: None,
+        marker: Some(&reply_marker),
+        to: &reply_to,
+        cc: &[],
+        bcc: &[],
+        subject: "Re: Contract review before Friday",
+        body: &reply_text,
+        html: Some(&reply_html),
+        reply_to: Some(&original),
+        inline: &[],
+        files: &[],
+    }
+    .rfc822();
+
+    // Gmail web writes no `X-Fax-Draft` header.
+    let web_to = ["Theo Brandt <theo.brandt@example.com>".to_string()];
+    let web = Draft {
+        from: None,
+        marker: None,
+        to: &web_to,
+        cc: &[],
+        bcc: &[],
+        subject: "Budget numbers",
+        body: "Theo, the numbers:\n\nQ1 12\nQ2 15",
+        html: Some(
+            "<div dir=\"ltr\">Theo, the <span style=\"color:#cc0000\">numbers</span>:\
+             <table><tr><td>Q1</td><td>12</td></tr><tr><td>Q2</td><td>15</td></tr></table></div>",
+        ),
+        reply_to: None,
+        inline: &[],
+        files: &[],
+    }
+    .rfc822();
+
+    // A draft of another app with script in it. It must run no script in the editor.
+    let hostile = Draft {
+        from: None,
+        marker: None,
+        to: &[],
+        cc: &[],
+        bcc: &[],
+        subject: "Invoice",
+        body: "Invoice attached",
+        html: Some(
+            "<p>Invoice <a href=\"javascript:window.faxHostile=21\" onclick=\"window.faxHostile=22\">here</a></p>\
+             <img src=\"x\" onerror=\"window.faxHostile=23\"><script>window.faxHostile=24</script>\
+             <iframe srcdoc=\"<script>parent.faxHostile=25</script>\"></iframe>",
+        ),
+        reply_to: None,
+        inline: &[],
+        files: &[],
+    }
+    .rfc822();
+
+    let reference = |id: &str, thread: &str| DraftRef {
+        id: id.into(),
+        message_id: format!("{id}-m0"),
+        thread_id: thread.into(),
+    };
+    vec![
+        (reference("r-offsite", "draft-offsite"), new),
+        (reference("r-contract", "contract"), reply),
+        (reference("r-budget", "draft-budget"), web),
+        (reference("r-invoice", "draft-invoice"), hostile),
+    ]
+}
+
 /// Three smart filters for the scenes. "Trips" is on and adds the label Travel. It has
 /// the flight as an example. "Money" is a preview. "Builds" is on, skips the inbox
 /// and marks as read. Its example is the mail of the build bot, so that mail hides.

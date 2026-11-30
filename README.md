@@ -1,13 +1,52 @@
-# Fax
+<p align="center">
+  <img src="assets/readme/banner.png" alt="Fax. Your inbox. Sorted. A blue retro fax feeds a curled sheet of cream paper." width="1280" />
+</p>
 
-Fax is a native Gmail client for macOS, written in Rust with GPUI. It talks to the Gmail API directly from your Mac. The interface uses the tokens of the [Vendure design system](https://github.com/vendurehq/design), version 3, at commit `6ee6cf25ea848d14ac59db84b06d5eef6b8c451b` (`src/theme.rs`). Jev, an optional classification model, sorts the inbox into two sections:
+<h1 align="center">Fax</h1>
 
-- **Action required**: mail that waits for you.
-- **Everything else**: newsletters, receipts, notifications and other mail. Fax gives each thread a category label.
+<p align="center">A native Gmail client for macOS, built with Rust and GPUI.</p>
 
-![Fax](docs/screenshot.png)
+<p align="center">
+  <a href="https://github.com/vendurehq/fax/actions/workflows/ci.yml"><img src="https://github.com/vendurehq/fax/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-02aaf0" alt="License: Apache-2.0" /></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/platform-macOS-131b21" alt="Platform: macOS" /></a>
+</p>
 
-<!-- The owner adds docs/screenshot.png. -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/thread-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/thread-light.webp" />
+    <img src="assets/readme/thread-light.webp" alt="Fax with its inbox sorted into Action required and Everything else, and an open email alongside it. All messages are invented demo data." width="1280" />
+  </picture>
+</p>
+
+## Why Fax
+
+- Sort the 50 newest inbox threads into "Action required" and "Everything else" with optional [Jev](#jev).
+- Move through threads with `j` and `k`, archive with `e`, and undo the last action with `z` while its notice shows.
+- Search with `/` and Gmail operators such as `from:` and `has:attachment`.
+- Write a new message with `c`. Type Markdown for headings, lists, links and code, with your Gmail signature below.
+- Reply all with `a`, forward with `f`, and attach files with `⌘⇧A`.
+- Describe a smart filter in plain words. Preview its matches before you turn on its label and other actions.
+- Select conversations with `x`, extend the range with `⇧J` or `⇧K`, then archive, star or label them together.
+
+## Quick start
+
+You need macOS 13 or later, Rust stable and the Xcode Command Line Tools. See [Requirements](#requirements).
+
+```sh
+git clone https://github.com/vendurehq/fax.git
+cd fax
+cargo run --release
+```
+
+On first launch, add your own OAuth client with [Google setup](#google-setup). Add a [Jev key](#jev) to enable inbox sorting and smart filters. Fax is in early development. See [State](#state) and [Limits](#limits) before you connect an account.
+
+## In this README
+
+[State](#state) · [Google setup](#google-setup) · [Configuration](#configuration) · [Jev](#jev) · [Privacy](#privacy)
+
+[Smart filters](#smart-filters) · [Search](#search) · [New messages](#new-messages) · [Keys](#keys) · [Limits](#limits) · [Development](#development) · [License](#license)
 
 ## State
 
@@ -132,7 +171,7 @@ Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then 
   3. The version and the bundle id in `Info.plist` of the new app must be the offered version and the id of the running app.
   4. macOS: `codesign --verify --strict --deep` on the new app. This checks that the bundle is intact, not who made it. A release has an ad-hoc signature and no Team ID. Only a later build with a Developer ID signature also needs the same Team ID in the new app.
   5. Fax swaps the new app with the old one in one step (`renamex_np` with `RENAME_SWAP`). On a volume without this, it moves the old app aside, moves the new app in, and moves the old app back on a failure. Then it deletes the old app.
-- **Restart.** The notice then says "Fax 0.2.1 is installed". Click **Restart** or press `⌘⇧U`. While a new message is open, or the reply box has text or files, Fax does not restart and says "Send or close the message first". Fax quits, and the new version starts when the old one has ended, after at most 30 seconds. If you quit Fax instead, the new version starts the next time.
+- **Restart.** The notice then says "Fax 0.2.1 is installed". Click **Restart** or press `⌘⇧U`. While a new message is open, or the reply box has text or files, Fax does not restart and says "Send or close the message first". An autosave can still wait or fail, and a restart quits at once. A close saves the message as a draft. Fax quits, and the new version starts when the old one has ended, after at most 30 seconds. If you quit Fax instead, the new version starts the next time.
 - **No install, only the link.** The notice offers only the release page when the build has no update key (a build from source), when Fax does not run from `Fax.app`, when macOS runs it from a read-only place (a disk image, or App Translocation of an app that you opened from Downloads), or when Fax cannot write to the folder of the app. Move `Fax.app` to `/Applications` and open it from there.
 - **Turn it off.** In the settings (`⌘,`), clear "Check for updates at the start and once a day". Fax writes `"check_for_updates": false` to `config.json`. `⌘⇧U` still works.
 - **What Fax sends.** One HTTPS request without a token, without account data and without an identifier of you or your Mac. The `User-Agent` is `Fax/<version>`. GitHub sees your IP address and the version of Fax. GitHub allows 60 requests per hour from one IP address without a token ([Rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)). Fax sends at most a few.
@@ -284,7 +323,7 @@ Press `c` or click the pen icon to write a new message.
 - **Markdown.** Markdown that you type becomes formatting: `**bold**` or `__bold__`, `*italic*` or `_italic_`, `` `code` ``, `[text](url)` links, `#` headings, `-` and `1.` lists, `>` quotes and ```` ``` ```` code blocks. `⌘B`, `⌘I` and `⌘K` also format. Fax sends the body as HTML with a plain-text alternative. An underscore in a word, as in `snake_case`, stays as text.
 - **Signature.** Fax reads your default Gmail signature and puts it at the end of the body. In dark mode, it is on a white card. Press `⌘⇧S`, or select it and delete it, to leave it out of this message. If the signature loads after you opened the message, Fax adds it at the end, but not after you removed it. The sent mail has the signature HTML as you left it. The plain-text part has the signature as lines of text, with each link as `text (url)`.
 - **Attachments.** Click the paperclip in the footer, press `⌘⇧A` or drop files on the message to attach them. Each file shows as a chip below the body, with its name, its size and a remove button. Tab goes from chip to chip, and Backspace removes the chip that has the focus. Fax reads a file at the send, not at attach. If the file changed or is gone, Fax does not send and names the file. Links, folders and files that Fax cannot read are refused with a message. Gmail sends at most 25 MB of files in one message, and the raw message must be below 35 MiB. Above the limit, Fax says so before the send. Share large files from Google Drive in Gmail web. The mail has only the file name, never its folder.
-- **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. If you close a message that has content, Fax asks before it discards it.
+- **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. When you close a message that has content, Fax saves it as a draft. See [Drafts](#drafts).
 
 The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. The reply box takes files as the composer does, with its own paperclip, `⌘⇧A` and drop. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
@@ -297,6 +336,19 @@ Each message of an open thread has reply, reply all and forward links next to it
 - **Thread.** Each answer and each forward stays in the thread. It has the thread id, `In-Reply-To` and `References` of the message that it answers.
 - **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL. A `cid:` image of the original that the mail view showed is in the quote, and goes with the answer as an inline part with its `Content-ID`. If you remove the image or the quote, the part is not sent.
 - **Partial thread.** While the bodies of the thread load, the composer says "Loading the original…" and does not send.
+
+## Drafts
+
+Fax saves each new message, each answer and the text of the reply box as a Gmail draft. Gmail web and the Gmail apps show the same drafts, and Fax shows the drafts that you wrote there.
+
+- **Autosave.** Fax saves 3 seconds after you stop to type, and at most each 30 seconds while you type. It also saves when you close the message or open another thread. The first save creates the draft (`drafts.create`). Each next save replaces it (`drafts.update`). Fax saves nothing for an empty message, for a message that you did not change, or when nothing changed since the last save.
+- **States.** The footer says "Saving…", "Saved", or "Not saved. Retry in N s". A failed save tries again after 5, 15 and 30 seconds, then each minute. When Fax does not know if Gmail created the draft, it looks for the draft before it creates one again. So a failed save does not make a second draft.
+- **Send.** A send waits for a save that runs. Then Fax sends the draft with its final content (`drafts.send`), and Gmail removes the draft.
+- **Drafts view.** The sidebar has Drafts with the count of your drafts. A row shows the recipients and the subject. Enter or a click opens the draft in the composer, or in the reply box of its thread when it is a reply. In a thread, a draft shows in red with "Edit draft". A draft changes no answer, no read mark and no triage. Jev does not sort a thread that has only drafts.
+- **Discard.** Press `⌘⇧D` or click the trash button in the footer of the composer. In the Drafts view, press `#` or click the trash button of a row. A selection discards each selected draft. Fax asks first, and the prompt says that Gmail deletes the draft permanently. `drafts.delete` is the only call in Fax that deletes mail permanently. There is no Undo.
+- **Round trip.** A draft keeps the recipients, the subject, the text with its format, the signature as you edited it, the quote and its open or closed state, and the files. A private header `X-Fax-Draft` keeps the state that Gmail does not have. A sent mail does not have this header. A draft from Gmail web goes through the clean step of pasted HTML. If it has formats that the editor does not keep, such as colors, tables or images in the text, the footer says what a save loses.
+- **Conflicts.** Before each update, Fax compares the draft in Gmail with the last version that it saved. If you changed the draft in another app, Fax asks: open the Gmail version, or keep yours. If the draft was sent or discarded in another app, Fax offers to save your text as a new draft.
+- **Quota.** The first save costs 10 units. Each next save costs 20: 5 for a list and 15 for the update. One hour of continuous writing costs about 2,400 units, far below the limit of 6,000 units per minute. Each update uploads the files again. Open costs 20 units. The count costs 1 unit at each sync.
 
 ## Thread actions
 
@@ -331,7 +383,8 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘A` | Select each loaded row of the view |
 | `e` | Archive |
 | `⇧E` | Move to inbox |
-| `#` | Delete. In Trash: move to inbox |
+| `#` | Delete. In Trash: move to inbox. In Drafts: discard |
+| `↵` | In Drafts: open the draft |
 | `!` | Report spam. In Spam: not spam |
 | `⇧U` / `⇧I` | Mark as unread or as read |
 | `s` | Star or unstar |
@@ -355,6 +408,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘⇧O` | Open or close the quoted original |
 | `⌘⇧A` | Attach files to the message or the reply |
+| `⌘⇧D` | Discard the message or the draft |
 | `⌘R` | Sync |
 | `⌘,` | Settings: add or remove the Jev key, the update check |
 | `⌘⇧U` | Check for updates. While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
@@ -385,7 +439,10 @@ In a new message:
 - A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
 - A `cid:` image that loads after the answer opened is not in its quote.
 - An attachment of a forward that did not load has no retry. Remove it, or forward again.
-- Fax does not save drafts. A closed message is gone.
+- A change to a draft in another app shows in Fax at the next save or when you open the draft, not while you write.
+- A draft that Fax saved shows in its thread after the next sync.
+- The reply box has no discard button. Discard its draft in the Drafts view.
+- The images in the quote of a draft do not come back when you open the draft.
 - The update check works only while the repository is public. A build from source has no update key and offers only the release page.
 - After each update, macOS asks again for access to the keychain items of Fax, because a release has an ad-hoc signature. See [Updates](#updates).
 - An update changes the app only after a restart. Fax installs no update without a click.

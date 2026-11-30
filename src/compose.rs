@@ -47,12 +47,47 @@ pub struct Outgoing {
     pub inline: Vec<mime::File>,
     /// The attached files. Local files are read at send.
     pub files: Vec<Attached>,
+    /// `Some(open)` when the message has a quote. A draft keeps whether it is open.
+    pub quote: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ComposerEvent {
     Send(Outgoing),
+    /// The user closes the dialog. The app saves the draft first.
     Close,
+    /// The user changed the message.
+    Changed,
+    /// The message as it is now, after `snapshot`, for a save of the draft.
+    Snapshot(Outgoing),
+    /// The user discards the message and its draft.
+    Discard,
+    /// The answer of the user to a prompt about the draft.
+    Resolve(Resolution),
+}
+
+/// What to do with a draft that changed or went away in another app.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resolution {
+    /// Open the version of the other app. The changes of Fax go away.
+    Theirs,
+    /// Save the version of Fax over the other one.
+    Mine,
+    /// Save the text as a new draft.
+    New,
+}
+
+/// The question in the footer of the dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// Discard the message. `saved` when Gmail has a draft of it.
+    Discard { saved: bool },
+    /// A close could not save the draft.
+    NotSaved(String),
+    /// The draft changed in another app.
+    Changed,
+    /// The draft was sent or discarded in another app.
+    Gone,
 }
 
 /// Contacts that match the typed text, best match first.
@@ -92,7 +127,10 @@ struct Popup {
 }
 
 struct Confirm {
+    ask: Ask,
     focus: FocusHandle,
+    /// The next render gives the question the focus.
+    focus_next: bool,
     /// Gets the focus back when the user keeps editing.
     previous: Option<FocusHandle>,
 }
@@ -123,6 +161,12 @@ pub struct Composer {
     note: Option<String>,
     /// Demo mode attaches fixture files, and no files of the user.
     demo: bool,
+    /// The save state of the draft, such as "Saved".
+    saved: Option<String>,
+    /// Gmail has a draft of this message.
+    has_draft: bool,
+    /// What a save of an opened draft loses, such as its tables.
+    warning: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,6 +209,7 @@ impl Composer {
                     this.editor
                         .update(cx, |editor, cx| editor.focus(window, cx));
                 }
+                InputEvent::Change => cx.emit(ComposerEvent::Changed),
                 _ => {}
             },
         ));
@@ -176,7 +221,15 @@ impl Composer {
                 EditorEvent::Escape => this.escape(window, cx),
                 EditorEvent::Tab(delta) => this.tab(*delta, window, cx),
                 EditorEvent::Link(url) => this.open_link(url.clone().map(Into::into), window, cx),
-                EditorEvent::Output(parts) => this.finish_send(parts.clone(), cx),
+                EditorEvent::Output(parts) => {
+                    let message = this.outgoing(parts.clone(), cx);
+                    cx.emit(ComposerEvent::Send(message));
+                }
+                EditorEvent::Snapshot(parts) => {
+                    let message = this.outgoing(parts.clone(), cx);
+                    cx.emit(ComposerEvent::Snapshot(message));
+                }
+                EditorEvent::Edited => cx.emit(ComposerEvent::Changed),
                 EditorEvent::Attach => this.attach(window, cx),
                 EditorEvent::Drop(paths) => this.attach_paths(paths.clone(), window, cx),
             },
@@ -199,6 +252,9 @@ impl Composer {
             files: FileList::default(),
             note: None,
             demo: false,
+            saved: None,
+            has_draft: false,
+            warning: None,
             _subscriptions: subscriptions,
         }
     }
@@ -248,6 +304,79 @@ impl Composer {
         cx.notify();
     }
 
+    /// Fill the dialog with a saved draft. `files` are the files of the draft,
+    /// whose bytes can still load.
+    pub fn open_draft(
+        &mut self,
+        content: &crate::drafts::Content,
+        files: Vec<Attached>,
+        answer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.answer = answer;
+        self.waiting = false;
+        for (field, list) in [(0, &content.to), (1, &content.cc), (2, &content.bcc)] {
+            self.fields[field].chips = list.clone();
+            self.fields[field].shown |= !list.is_empty();
+        }
+        self.subject
+            .update(cx, |input, cx| input.set_value(content.subject.clone(), window, cx));
+        let signature = content.signature.clone().map(Signature::new);
+        self.editor.update(cx, |editor, cx| {
+            editor.open_draft(&content.body, signature, content.quote.clone(), window, cx)
+        });
+        self.files.add(files, cx);
+        self.has_draft = true;
+        let mut warnings = Vec::new();
+        if !content.lossy.is_empty() {
+            warnings.push(format!("A save loses the {} of this draft.", join(&content.lossy)));
+        }
+        if content.images_lost {
+            warnings.push("A save loses the images in the text of this draft.".into());
+        }
+        self.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Ask the editor for the message as it is now. It comes as
+    /// `ComposerEvent::Snapshot`.
+    pub fn snapshot(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| editor.snapshot(cx));
+    }
+
+    /// The save state that the footer shows, and whether Gmail has a draft.
+    pub fn set_saved(&mut self, text: Option<String>, has_draft: bool, cx: &mut Context<Self>) {
+        if self.saved != text || self.has_draft != has_draft {
+            self.saved = text;
+            self.has_draft = has_draft;
+            cx.notify();
+        }
+    }
+
+    /// Ask the user in the footer. The question gets the focus at the next render.
+    pub fn ask_soon(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        self.confirm = Some(Confirm {
+            ask,
+            focus: cx.focus_handle(),
+            focus_next: true,
+            previous: None,
+        });
+        cx.notify();
+    }
+
+    /// The question in the footer, if one shows.
+    pub fn asking(&self) -> Option<&Ask> {
+        self.confirm.as_ref().map(|confirm| &confirm.ask)
+    }
+
+    /// The message has content that a draft keeps.
+    pub fn has_content(&self, cx: &App) -> bool {
+        self.content(cx)
+    }
+
     /// Demo mode: the paperclip attaches fixture files.
     pub fn set_demo(&mut self) {
         self.demo = true;
@@ -273,6 +402,7 @@ impl Composer {
     pub fn add_files(&mut self, files: Vec<Attached>, cx: &mut Context<Self>) {
         self.note = None;
         self.files.add(files, cx);
+        cx.emit(ComposerEvent::Changed);
         cx.notify();
     }
 
@@ -306,6 +436,7 @@ impl Composer {
     fn remove_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.files.remove(index);
         self.note = None;
+        cx.emit(ComposerEvent::Changed);
         if !self.files.focus(index.min(self.files.files().len().saturating_sub(1)), window, cx) {
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
@@ -356,6 +487,7 @@ impl Composer {
             InputEvent::Change => {
                 self.take_addresses(field, false, window, cx);
                 self.update_popup(field, cx);
+                cx.emit(ComposerEvent::Changed);
             }
             InputEvent::PressEnter {
                 secondary: true, ..
@@ -476,6 +608,7 @@ impl Composer {
         let state = self.field(field);
         if state.input.read(cx).value().is_empty() && state.chips.pop().is_some() {
             cx.stop_propagation();
+            cx.emit(ComposerEvent::Changed);
             cx.notify();
         }
     }
@@ -547,7 +680,7 @@ impl Composer {
         cx.notify();
     }
 
-    fn has_content(&self, cx: &App) -> bool {
+    fn content(&self, cx: &App) -> bool {
         if self.answer {
             return !self.editor.read(cx).is_empty(cx);
         }
@@ -568,6 +701,45 @@ impl Composer {
         })
     }
 
+    /// The question that the footer asks before a discard.
+    fn discard(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_draft && !self.content(cx) {
+            return cx.emit(ComposerEvent::Discard);
+        }
+        let saved = self.has_draft;
+        self.ask_soon(Ask::Discard { saved }, cx);
+    }
+
+    /// The right button of a question, or Enter.
+    fn confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        cx.emit(match confirm.ask {
+            Ask::Discard { .. } | Ask::NotSaved(_) => ComposerEvent::Discard,
+            Ask::Changed => ComposerEvent::Resolve(Resolution::Mine),
+            Ask::Gone => ComposerEvent::Resolve(Resolution::New),
+        });
+        cx.notify();
+    }
+
+    /// The left button of a question. For a conflict, it is the other choice.
+    fn decline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        match confirm.ask {
+            Ask::Changed => cx.emit(ComposerEvent::Resolve(Resolution::Theirs)),
+            Ask::Gone => cx.emit(ComposerEvent::Discard),
+            _ => {
+                if let Some(previous) = confirm.previous {
+                    previous.focus(window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Escape closes the innermost open thing, then the dialog.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup.take().is_some() {
@@ -575,25 +747,20 @@ impl Composer {
         } else if self.link.take().is_some() {
             self.editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
-        } else if let Some(confirm) = self.confirm.take() {
-            if let Some(previous) = confirm.previous {
-                previous.focus(window, cx);
-            }
+        } else if matches!(self.asking(), Some(Ask::Discard { .. } | Ask::NotSaved(_))) {
+            self.decline(window, cx);
+        } else if self.confirm.is_some() {
+            // A conflict waits for a choice.
         } else {
             self.close(window, cx);
         }
         cx.notify();
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_content(cx) {
-            return cx.emit(ComposerEvent::Close);
-        }
-        let focus = cx.focus_handle();
-        let previous = window.focused(cx);
-        focus.focus(window, cx);
-        self.confirm = Some(Confirm { focus, previous });
-        cx.notify();
+    /// The app saves the draft and then closes the dialog. When it cannot
+    /// save, it asks before it discards.
+    fn close(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(ComposerEvent::Close);
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -612,14 +779,26 @@ impl Composer {
         self.editor.update(cx, |editor, cx| editor.send(cx));
     }
 
-    fn finish_send(&mut self, parts: Parts, cx: &mut Context<Self>) {
-        let addresses = |field: &AddressField| field.chips.iter().map(address).collect();
+    /// The message of the dialog with the parts of the editor. Typed text that is
+    /// a valid address counts as a recipient, so that a draft keeps it.
+    fn outgoing(&self, parts: Parts, cx: &App) -> Outgoing {
+        let addresses = |field: &AddressField| {
+            let typed = split_addresses(&field.input.read(cx).value());
+            field
+                .chips
+                .iter()
+                .cloned()
+                .chain(typed.iter().filter_map(|part| parse_address(part)))
+                .map(|recipient| address(&recipient))
+                .collect()
+        };
+        let quote = parts.quote.is_some().then_some(parts.open);
         let (text, html) = parts.mail();
         let (html, inline) = match self.editor.read(cx).quote() {
             Some(quote) => quote.embed(html),
             None => (html, Vec::new()),
         };
-        cx.emit(ComposerEvent::Send(Outgoing {
+        Outgoing {
             to: addresses(&self.fields[0]),
             cc: addresses(&self.fields[1]),
             bcc: addresses(&self.fields[2]),
@@ -628,7 +807,8 @@ impl Composer {
             html,
             inline,
             files: self.files.files().to_vec(),
-        }));
+            quote,
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -639,13 +819,14 @@ impl Composer {
             "c" if shortcut => self.show(Field::Cc, window, cx),
             "b" if shortcut => self.show(Field::Bcc, window, cx),
             "a" if shortcut => self.attach(window, cx),
+            "d" if shortcut => self.discard(window, cx),
             "enter"
                 if self
                     .confirm
                     .as_ref()
                     .is_some_and(|c| c.focus.is_focused(window)) =>
             {
-                cx.emit(ComposerEvent::Close)
+                self.confirm(cx)
             }
             _ => return,
         }
@@ -718,6 +899,15 @@ pub(crate) fn address(recipient: &Recipient) -> String {
         format!("\"{name}\" <{email}>")
     } else {
         format!("{name} <{email}>")
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn join(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -951,27 +1141,66 @@ impl Composer {
             .border_t_1()
             .border_color(p.border);
         if let Some(confirm) = &self.confirm {
+            // The question, the left choice, the right choice, and whether the
+            // right choice deletes.
+            let (question, left, right, delete) = match &confirm.ask {
+                Ask::Discard { saved: true } => (
+                    "Discard this draft? Gmail deletes it permanently.".to_string(),
+                    "Keep editing",
+                    "Discard",
+                    true,
+                ),
+                Ask::Discard { saved: false } => {
+                    ("Discard this message?".to_string(), "Keep editing", "Discard", true)
+                }
+                Ask::NotSaved(error) => (
+                    format!("Fax could not save the draft: {error}. Discard the message?"),
+                    "Keep editing",
+                    "Discard",
+                    true,
+                ),
+                Ask::Changed => (
+                    "This draft changed in Gmail.".to_string(),
+                    "Open the Gmail version",
+                    "Keep mine",
+                    false,
+                ),
+                Ask::Gone => (
+                    "This draft was sent or discarded in another app.".to_string(),
+                    "Discard",
+                    "Save as new draft",
+                    false,
+                ),
+            };
             return footer
                 .track_focus(&confirm.focus)
                 .child(
                     div()
+                        .id("compose-question")
                         .flex_1()
+                        .min_w_0()
                         .text_color(p.text_secondary)
-                        .child("Discard this message?"),
-                )
-                .child(
-                    text_button("compose-keep", "Keep editing", p)
-                        .on_click(cx.listener(|this, _, window, cx| this.escape(window, cx)))
+                        .child(question)
                         .test_support(),
                 )
                 .child(
-                    footer_button("compose-discard", "Discard")
-                        .bg(p.destructive)
-                        .border_color(p.destructive)
+                    text_button("compose-keep", left, p)
+                        .on_click(cx.listener(|this, _, window, cx| this.decline(window, cx)))
+                        .test_support(),
+                )
+                .child(
+                    footer_button("compose-discard", right)
+                        .map(|button| {
+                            let (fill, text) = if delete {
+                                (p.destructive, p.destructive_foreground)
+                            } else {
+                                (p.primary, p.primary_text)
+                            };
+                            button.bg(fill).border_color(fill).text_color(text)
+                        })
                         .shadow(p.control_shadow())
-                        .text_color(p.destructive_foreground)
                         .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Close)))
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
                         .test_support(),
                 );
         }
@@ -993,7 +1222,11 @@ impl Composer {
                 Some((problem, color))
             }
             (None, None, true) => Some(("Loading the original…".to_string(), p.text_tertiary)),
-            (None, None, false) => None,
+            (None, None, false) => self
+                .warning
+                .clone()
+                .map(|warning| (warning, p.text_secondary))
+                .or_else(|| self.saved.clone().map(|saved| (saved, p.text_tertiary))),
         };
         footer
             .child(
@@ -1005,6 +1238,11 @@ impl Composer {
             .child(
                 attach_ui::attach_button("compose-attach", p)
                     .on_click(cx.listener(|this, _, window, cx| this.attach(window, cx)))
+                    .test_support(),
+            )
+            .child(
+                crate::ui::discard_button("compose-discard-draft", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)))
                     .test_support(),
             )
             .child(div().flex_1())
@@ -1053,7 +1291,12 @@ impl Composer {
 }
 
 impl Render for Composer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(confirm) = self.confirm.as_mut().filter(|confirm| confirm.focus_next) {
+            confirm.focus_next = false;
+            confirm.previous = window.focused(cx).filter(|previous| *previous != confirm.focus);
+            confirm.focus.focus(window, cx);
+        }
         let p = palette(cx);
         let header = div()
             .flex()
@@ -1184,7 +1427,7 @@ mod tests {
     };
 
     use super::{
-        Composer, ComposerEvent, Field, Outgoing, Recipient, Suggest, address, parse_address,
+        Ask, Composer, ComposerEvent, Field, Outgoing, Recipient, Resolution, Suggest, address, parse_address,
         split_addresses,
     };
     use crate::theme;
@@ -1227,8 +1470,11 @@ mod tests {
         let events = Events::default();
         cx.update(|cx| {
             let events = events.clone();
+            // A change only starts the autosave of the app.
             cx.subscribe(&composer, move |_, event: &ComposerEvent, _| {
-                events.borrow_mut().push(event.clone())
+                if *event != ComposerEvent::Changed {
+                    events.borrow_mut().push(event.clone())
+                }
             })
             .detach();
         });
@@ -1425,20 +1671,29 @@ mod tests {
                 bcc: vec!["bcc@example.com".into()],
                 subject: "Hello".into(),
                 text: "Hi there\n\n-- \nAnn Lee".into(),
-                html: "<p style=\"margin:0 0 12px\">Hi there</p><br><div><p>Ann Lee</p></div>"
+                html: "<p style=\"margin:0 0 12px\">Hi there</p><br><div class=\"gmail_signature\"><p>Ann Lee</p></div>"
                     .into(),
                 inline: Vec::new(),
                 files: Vec::new(),
+                quote: None,
             })]
         );
     }
 
     #[gpui_kit::test]
-    fn escape_closes_and_asks_before_it_discards(cx: &mut TestAppContext) {
+    fn escape_closes_and_a_discard_asks_first(cx: &mut TestAppContext) {
         let (window, composer, events) = open(cx, None);
         input(cx, window, "zz");
+        // Escape closes the dialog. The app saves the draft first.
         press(cx, window, "escape");
-        assert!(cx.read(|cx| composer.read(cx).confirm.is_some()));
+        assert_eq!(*events.borrow(), [ComposerEvent::Close]);
+        events.borrow_mut().clear();
+        // The discard asks, and says that Gmail deletes a saved draft permanently.
+        press(cx, window, "cmd-shift-d");
+        assert_eq!(
+            cx.read(|cx| composer.read(cx).asking().cloned()),
+            Some(Ask::Discard { saved: false })
+        );
         assert!(events.borrow().is_empty());
         press(cx, window, "escape");
         assert!(cx.read(|cx| composer.read(cx).confirm.is_none()));
@@ -1446,9 +1701,29 @@ mod tests {
         assert!(step(cx, window, |window, cx| to
             .focus_handle(cx)
             .is_focused(window)));
-        press(cx, window, "escape");
+        cx.update(|cx| composer.update(cx, |composer, cx| composer.set_saved(Some("Saved".into()), true, cx)));
+        press(cx, window, "cmd-shift-d");
+        assert_eq!(
+            cx.read(|cx| composer.read(cx).asking().cloned()),
+            Some(Ask::Discard { saved: true })
+        );
         press(cx, window, "enter");
-        assert_eq!(*events.borrow(), [ComposerEvent::Close]);
+        assert_eq!(*events.borrow(), [ComposerEvent::Discard]);
+    }
+
+    #[gpui_kit::test]
+    fn a_conflict_asks_and_gives_the_choice(cx: &mut TestAppContext) {
+        let (window, composer, events) = open(cx, None);
+        cx.update(|cx| composer.update(cx, |composer, cx| composer.ask_soon(Ask::Changed, cx)));
+        // Escape does not answer the question.
+        press(cx, window, "escape");
+        assert!(events.borrow().is_empty());
+        press(cx, window, "enter");
+        assert_eq!(*events.borrow(), [ComposerEvent::Resolve(Resolution::Mine)]);
+        events.borrow_mut().clear();
+        cx.update(|cx| composer.update(cx, |composer, cx| composer.ask_soon(Ask::Gone, cx)));
+        press(cx, window, "enter");
+        assert_eq!(*events.borrow(), [ComposerEvent::Resolve(Resolution::New)]);
     }
 
     #[gpui_kit::test]
