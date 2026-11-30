@@ -200,7 +200,8 @@ impl Fax {
                             .text_size(theme::TEXT_MINI)
                             .text_color(p.text_tertiary)
                             .child(format!(
-                                "Fax saves them in {}. Only your user can read the file.",
+                                "Fax saves the client secret in the macOS keychain and the \
+                                 client ID in {}.",
                                 shown(&config::path())
                             )),
                     )

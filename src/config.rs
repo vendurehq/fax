@@ -34,10 +34,37 @@ pub enum KeySource {
 #[derive(Default, Deserialize)]
 struct File {
     google_client_id: Option<String>,
+    /// Only in a file of an older version. `load` moves it into the keychain.
     google_client_secret: Option<String>,
     typesafe_api_key: Option<String>,
     /// `false` turns the automatic update check off.
     check_for_updates: Option<bool>,
+}
+
+/// A secret in the keychain. Tests use a fake, so that no test reaches the
+/// keychain of the user.
+trait Secret {
+    fn get(&self) -> Option<String>;
+    fn set(&self, value: &str) -> Result<()>;
+    fn delete(&self) -> Result<()>;
+}
+
+impl Secret for keyring::Entry {
+    fn get(&self) -> Option<String> {
+        self.get_password().ok()
+    }
+
+    fn set(&self, value: &str) -> Result<()> {
+        Ok(self.set_password(value)?)
+    }
+
+    /// No entry is not an error.
+    fn delete(&self) -> Result<()> {
+        match self.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -49,20 +76,29 @@ pub fn path() -> PathBuf {
 }
 
 /// Load the configuration. For the Google client, the environment variables come
-/// first, then `config.json`, then the client of this build. The client id and the
-/// secret come from the same source. For the Jev key, the environment variable comes
-/// first, then `config.json`, then the keychain.
+/// first, then `config.json` with the secret in the keychain, then the client of
+/// this build. The client id and the secret come from the same source. For the Jev
+/// key, the environment variable comes first, then `config.json`, then the keychain.
 pub fn load() -> Result<Config, String> {
     let env = |name: &str| std::env::var(name).ok();
     // A test build reads no file and no keychain of the user.
     let file = if cfg!(test) {
         File::default()
     } else {
+        if let Ok(entry) = client_keychain()
+            && migrate(&path(), &entry).is_err()
+        {
+            eprintln!("fax: the client secret stays in config.json until the next start");
+        }
         read(&path())
     };
-    resolve(&env, file, BUILT_IN, || {
-        keychain().ok()?.get_password().ok()
-    })
+    resolve(
+        &env,
+        file,
+        BUILT_IN,
+        || client_keychain().ok()?.get(),
+        || keychain().ok()?.get(),
+    )
 }
 
 fn read(path: &Path) -> File {
@@ -72,10 +108,25 @@ fn read(path: &Path) -> File {
         .unwrap_or_default()
 }
 
+/// Move the client secret of an older `config.json` into the keychain: write the
+/// keychain item, then remove the secret from the file. When a step fails, the
+/// file keeps the secret, and the next start tries again.
+fn migrate(path: &Path, keychain: &dyn Secret) -> Result<()> {
+    let Some(secret) = read(path)
+        .google_client_secret
+        .filter(|secret| !secret.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    keychain.set(secret.trim())?;
+    write_fields(path, &[("google_client_secret", None)])
+}
+
 fn resolve(
     env: &dyn Fn(&str) -> Option<String>,
     file: File,
     built_in: (Option<&str>, Option<&str>),
+    client_secret: impl FnOnce() -> Option<String>,
     keychain: impl FnOnce() -> Option<String>,
 ) -> Result<Config, String> {
     let set = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
@@ -83,6 +134,13 @@ fn resolve(
         set(built_in.0.map(Into::into)),
         set(built_in.1.map(Into::into)),
     );
+    let file_id = set(file.google_client_id);
+    // A secret in the file is from a migration that failed. It comes first.
+    let file_secret = match set(file.google_client_secret) {
+        Some(secret) => Some(secret),
+        None if file_id.is_some() => set(client_secret()),
+        None => None,
+    };
     let sources = [
         (
             set(env("FAX_GOOGLE_CLIENT_ID")),
@@ -90,9 +148,9 @@ fn resolve(
             "FAX_GOOGLE_CLIENT_ID is set, but FAX_GOOGLE_CLIENT_SECRET is not",
         ),
         (
-            set(file.google_client_id),
-            set(file.google_client_secret),
-            "config.json has a client ID, but no client secret",
+            file_id,
+            file_secret,
+            "config.json has a client ID, but the keychain has no client secret",
         ),
         (
             built_in.0,
@@ -101,9 +159,9 @@ fn resolve(
         ),
     ];
     let (google_client_id, google_client_secret) =
-        match sources.into_iter().find(|(id, _, _)| id.is_some()) {
+        match sources.into_iter().find(|(id, ..)| id.is_some()) {
             Some((Some(id), Some(secret), _)) => (id, secret),
-            Some((_, _, problem)) => return Err(problem.into()),
+            Some((.., problem)) => return Err(problem.into()),
             None => return Err("No Google OAuth client".into()),
         };
     let (typesafe_api_key, jev_key_from) =
@@ -123,13 +181,28 @@ fn resolve(
     })
 }
 
-/// Write the Google client to `config.json` of the user. A test build writes no
-/// file of the user.
+/// Save the Google client: the secret in the keychain, the id in `config.json` of
+/// the user. A test build writes no file and has no keychain.
 pub fn save_client(id: &str, secret: &str) -> Result<()> {
     if cfg!(test) {
         bail!("A test build writes no configuration");
     }
-    write_client(&path(), id, secret)
+    save_client_to(&path(), &client_keychain()?, id, secret)
+}
+
+/// Write the secret, then the id. When the write of the id fails, the keychain
+/// gets its old secret again, so that the id and the secret stay one client.
+fn save_client_to(path: &Path, keychain: &dyn Secret, id: &str, secret: &str) -> Result<()> {
+    let old = keychain.get();
+    keychain.set(secret.trim())?;
+    if let Err(error) = write_client(path, id) {
+        let _ = match old {
+            Some(old) => keychain.set(&old),
+            None => keychain.delete(),
+        };
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Whether the automatic update check is on. It is on when `config.json` does not
@@ -144,22 +217,24 @@ pub fn save_update_check(on: bool) -> Result<()> {
     if cfg!(test) {
         bail!("A test build writes no configuration");
     }
-    write_fields(&path(), &[("check_for_updates", on.into())])
+    write_fields(&path(), &[("check_for_updates", Some(on.into()))])
 }
 
-fn write_client(path: &Path, id: &str, secret: &str) -> Result<()> {
+/// Write the client id, and remove a client secret of an older version.
+fn write_client(path: &Path, id: &str) -> Result<()> {
     write_fields(
         path,
         &[
-            ("google_client_id", id.trim().into()),
-            ("google_client_secret", secret.trim().into()),
+            ("google_client_id", Some(id.trim().into())),
+            ("google_client_secret", None),
         ],
     )
 }
 
-/// Set these fields in the file at `path`, and keep its other fields. Only the user
-/// can read the file (mode 0600). The new file replaces the old one in one step.
-fn write_fields(path: &Path, values: &[(&str, serde_json::Value)]) -> Result<()> {
+/// Set these fields in the file at `path`, or remove a field with `None`, and keep
+/// its other fields. Only the user can read the file (mode 0600). The new file
+/// replaces the old one in one step.
+fn write_fields(path: &Path, values: &[(&str, Option<serde_json::Value>)]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut fields = std::fs::read_to_string(path)
@@ -167,7 +242,10 @@ fn write_fields(path: &Path, values: &[(&str, serde_json::Value)]) -> Result<()>
         .and_then(|text| serde_json::from_str::<serde_json::Map<_, _>>(&text).ok())
         .unwrap_or_default();
     for (name, value) in values {
-        fields.insert((*name).into(), value.clone());
+        match value {
+            Some(value) => fields.insert((*name).into(), value.clone()),
+            None => fields.remove(*name),
+        };
     }
     let text = serde_json::to_string_pretty(&fields)?;
     if let Some(dir) = path.parent() {
@@ -193,6 +271,14 @@ fn keychain() -> Result<keyring::Entry> {
         bail!("A test build has no keychain");
     }
     Ok(keyring::Entry::new("fax", "typesafe-api-key")?)
+}
+
+/// The keychain entry of the Google client secret. A test build has none.
+fn client_keychain() -> Result<keyring::Entry> {
+    if cfg!(test) {
+        bail!("A test build has no keychain");
+    }
+    Ok(keyring::Entry::new("fax", "google-client-secret")?)
 }
 
 pub fn store_jev_key(key: &str) -> Result<()> {
@@ -245,17 +331,17 @@ mod tests {
 
     #[test]
     fn without_a_client_the_app_needs_setup() {
-        let config = resolve(&env(&[]), File::default(), NONE, || None);
+        let config = resolve(&env(&[]), File::default(), NONE, || None, || None);
         assert_eq!(config.err().unwrap(), "No Google OAuth client");
     }
 
     #[test]
     fn the_built_in_client_is_the_last_choice() {
-        let config = resolve(&env(&[]), File::default(), BUILT, || None);
+        let config = resolve(&env(&[]), File::default(), BUILT, || None, || None);
         assert_eq!(client(&config), pair("built-id", "built-secret"));
 
         let in_file = file(Some("file-id"), Some("file-secret"), None);
-        let config = resolve(&env(&[]), in_file, BUILT, || None);
+        let config = resolve(&env(&[]), in_file, BUILT, || None, || None);
         assert_eq!(client(&config), pair("file-id", "file-secret"));
 
         let variables = env(&[
@@ -263,14 +349,14 @@ mod tests {
             ("FAX_GOOGLE_CLIENT_SECRET", "env-secret"),
         ]);
         let in_file = file(Some("file-id"), Some("file-secret"), None);
-        let config = resolve(&variables, in_file, BUILT, || None);
+        let config = resolve(&variables, in_file, BUILT, || None, || None);
         assert_eq!(client(&config), pair("env-id", "env-secret"));
     }
 
     #[test]
     fn the_id_and_the_secret_come_from_one_source() {
         let variables = env(&[("FAX_GOOGLE_CLIENT_ID", "env-id")]);
-        let config = resolve(&variables, File::default(), BUILT, || None);
+        let config = resolve(&variables, File::default(), BUILT, || None, || None);
         assert!(
             config
                 .err()
@@ -279,11 +365,11 @@ mod tests {
         );
 
         let in_file = file(Some("file-id"), None, None);
-        let config = resolve(&env(&[]), in_file, BUILT, || None);
+        let config = resolve(&env(&[]), in_file, BUILT, || None, || None);
         assert!(config.err().unwrap().contains("no client secret"));
 
         let half = (Some("built-id"), None);
-        let config = resolve(&env(&[]), File::default(), half, || None);
+        let config = resolve(&env(&[]), File::default(), half, || None, || None);
         assert!(config.is_err());
     }
 
@@ -299,6 +385,7 @@ mod tests {
             file(Some(""), Some(""), Some("")),
             BUILT,
             || None,
+            || None,
         );
         assert_eq!(client(&config), pair("built-id", "built-secret"));
         assert_eq!(config.unwrap().typesafe_api_key, None);
@@ -308,21 +395,21 @@ mod tests {
     fn the_jev_key_comes_from_env_then_file_then_keychain() {
         let both = || file(Some("id"), Some("secret"), Some("file-key"));
         let variables = env(&[("TYPESAFE_API_KEY", "env-key")]);
-        let config = resolve(&variables, both(), NONE, || panic!("no keychain read")).unwrap();
+        let config = resolve(&variables, both(), NONE, || None, || panic!("no keychain read")).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("env-key"));
         assert_eq!(config.jev_key_from, Some(KeySource::Env));
 
-        let config = resolve(&env(&[]), both(), NONE, || panic!("no keychain read")).unwrap();
+        let config = resolve(&env(&[]), both(), NONE, || None, || panic!("no keychain read")).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(config.jev_key_from, Some(KeySource::File));
 
         let no_key = file(Some("id"), Some("secret"), None);
-        let config = resolve(&env(&[]), no_key, NONE, || Some("stored-key".into())).unwrap();
+        let config = resolve(&env(&[]), no_key, NONE, || None, || Some("stored-key".into())).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("stored-key"));
         assert_eq!(config.jev_key_from, Some(KeySource::Keychain));
 
         let no_key = file(Some("id"), Some("secret"), None);
-        let config = resolve(&env(&[]), no_key, NONE, || None).unwrap();
+        let config = resolve(&env(&[]), no_key, NONE, || None, || None).unwrap();
         assert_eq!(config.typesafe_api_key, None);
         assert_eq!(config.jev_key_from, None);
     }
@@ -333,49 +420,188 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, r#"{ "typesafe_api_key": "file-key" }"#).unwrap();
-        let config = resolve(&env(&[]), read(&path), BUILT, || None).unwrap();
+        let config = resolve(&env(&[]), read(&path), BUILT, || None, || None).unwrap();
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
         assert_eq!(config.google_client_id, "built-id");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn the_client_is_saved_for_the_user_only_and_keeps_the_jev_key() {
-        use std::os::unix::fs::PermissionsExt;
+    /// A keychain item in memory. `fail` makes each write fail.
+    #[derive(Default)]
+    struct Fake {
+        value: std::cell::RefCell<Option<String>>,
+        fail: bool,
+    }
 
+    impl Secret for Fake {
+        fn get(&self) -> Option<String> {
+            self.value.borrow().clone()
+        }
+
+        fn set(&self, value: &str) -> Result<()> {
+            if self.fail {
+                bail!("the keychain refused it");
+            }
+            *self.value.borrow_mut() = Some(value.into());
+            Ok(())
+        }
+
+        fn delete(&self) -> Result<()> {
+            if self.fail {
+                bail!("the keychain refused it");
+            }
+            *self.value.borrow_mut() = None;
+            Ok(())
+        }
+    }
+
+    fn temp_config() -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("fax-config-{}", rand::random::<u64>()));
         let path = dir.join("fax/config.json");
-        write_client(&path, " new-id ", "new-secret").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        (dir, path)
+    }
 
-        std::fs::write(
-            &path,
-            r#"{ "google_client_id": "old", "typesafe_api_key": "file-key" }"#,
-        )
-        .unwrap();
-        write_client(&path, "new-id", "new-secret").unwrap();
-        let config = resolve(&env(&[]), read(&path), NONE, || None).unwrap();
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The client that `load` gives for the file at `path` and this keychain.
+    fn loaded(path: &Path, keychain: &Fake) -> Result<Config, String> {
+        resolve(&env(&[]), read(path), NONE, || keychain.get(), || None)
+    }
+
+    const OLD: &str = r#"{ "google_client_id": "file-id", "google_client_secret": "file-secret",
+        "typesafe_api_key": "file-key", "check_for_updates": false }"#;
+
+    #[test]
+    fn the_client_is_saved_for_the_user_only_and_keeps_the_other_fields() {
+        let (dir, path) = temp_config();
+        let keychain = Fake::default();
+        save_client_to(&path, &keychain, " new-id ", " new-secret ").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(keychain.get().as_deref(), Some("new-secret"));
+
+        std::fs::write(&path, OLD).unwrap();
+        save_client_to(&path, &keychain, "new-id", "new-secret").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        let config = loaded(&path, &keychain).unwrap();
         assert_eq!(client(&Ok(config.clone())), pair("new-id", "new-secret"));
         assert_eq!(config.typesafe_api_key.as_deref(), Some("file-key"));
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(read(&path).check_for_updates, Some(false));
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_fails_keeps_the_old_client() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, path) = temp_config();
+        let keychain = Fake::default();
+        save_client_to(&path, &keychain, "old-id", "old-secret").unwrap();
+
+        let refused = Fake { fail: true, ..Fake::default() };
+        assert!(save_client_to(&path, &refused, "new-id", "new-secret").is_err());
+        assert_eq!(client(&loaded(&path, &keychain)), pair("old-id", "old-secret"));
+
+        // The file cannot change: the keychain gets the old secret again.
+        let folder = path.parent().unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(save_client_to(&path, &keychain, "new-id", "new-secret").is_err());
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(client(&loaded(&path, &keychain)), pair("old-id", "old-secret"));
+
+        // Without an old secret, the new one goes away.
+        let empty = Fake::default();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(save_client_to(&path, &empty, "new-id", "new-secret").is_err());
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(empty.get(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_migration_moves_the_secret_into_the_keychain() {
+        let (dir, path) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, OLD).unwrap();
+        let before = loaded(&path, &Fake::default()).unwrap();
+        assert_eq!(client(&Ok(before)), pair("file-id", "file-secret"));
+
+        let keychain = Fake::default();
+        migrate(&path, &keychain).unwrap();
+        assert_eq!(keychain.get().as_deref(), Some("file-secret"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("file-secret"), "{text}");
+        assert_eq!(mode(&path), 0o600);
+        let after = loaded(&path, &keychain).unwrap();
+        assert_eq!(client(&Ok(after.clone())), pair("file-id", "file-secret"));
+        assert_eq!(after.typesafe_api_key.as_deref(), Some("file-key"));
+        assert_eq!(read(&path).check_for_updates, Some(false));
+
+        // A second start changes nothing.
+        let unchanged = std::fs::read_to_string(&path).unwrap();
+        migrate(&path, &keychain).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unchanged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_migration_that_fails_keeps_a_usable_client() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, path) = temp_config();
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(&path, OLD).unwrap();
+
+        // The keychain refuses the secret: the file keeps it.
+        let refused = Fake { fail: true, ..Fake::default() };
+        assert!(migrate(&path, &refused).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), OLD);
+        assert_eq!(client(&loaded(&path, &refused)), pair("file-id", "file-secret"));
+
+        // The keychain has the secret, but the file cannot change: both have it.
+        let keychain = Fake::default();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(migrate(&path, &keychain).is_err());
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), OLD);
+        assert_eq!(keychain.get().as_deref(), Some("file-secret"));
+        assert_eq!(client(&loaded(&path, &keychain)), pair("file-id", "file-secret"));
+
+        // The next start completes it.
+        migrate(&path, &keychain).unwrap();
+        assert_eq!(client(&loaded(&path, &keychain)), pair("file-id", "file-secret"));
+
+        // A file that is not JSON stays as it is.
+        std::fs::write(&path, "not json").unwrap();
+        migrate(&path, &keychain).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_client_id_without_a_secret_in_the_keychain_needs_setup() {
+        let (dir, path) = temp_config();
+        save_client_to(&path, &Fake::default(), "file-id", "file-secret").unwrap();
+        let error = loaded(&path, &Fake::default()).err().unwrap();
+        assert!(error.contains("the keychain has no client secret"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn the_update_setting_keeps_the_other_fields() {
-        let dir = std::env::temp_dir().join(format!("fax-config-{}", rand::random::<u64>()));
-        let path = dir.join("config.json");
+        let (dir, path) = temp_config();
+        let keychain = Fake::default();
         assert_eq!(read(&path).check_for_updates, None);
-        write_client(&path, "id", "secret").unwrap();
-        write_fields(&path, &[("check_for_updates", false.into())]).unwrap();
+        save_client_to(&path, &keychain, "id", "secret").unwrap();
+        write_fields(&path, &[("check_for_updates", Some(false.into()))]).unwrap();
         assert_eq!(read(&path).check_for_updates, Some(false));
-        let config = resolve(&env(&[]), read(&path), NONE, || None).unwrap();
-        assert_eq!(client(&Ok(config)), pair("id", "secret"));
-        write_fields(&path, &[("check_for_updates", true.into())]).unwrap();
+        assert_eq!(client(&loaded(&path, &keychain)), pair("id", "secret"));
+        write_fields(&path, &[("check_for_updates", Some(true.into()))]).unwrap();
         assert_eq!(read(&path).check_for_updates, Some(true));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -386,6 +612,7 @@ mod tests {
         assert!(checks_updates());
         assert!(save_client("id", "secret").is_err());
         assert!(keychain().is_err());
+        assert!(client_keychain().is_err());
         assert!(store_jev_key("key").is_err());
         assert!(delete_jev_key().is_err());
     }
