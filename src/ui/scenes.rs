@@ -549,6 +549,18 @@ pub const SCENES: &[Scene] = &[
         name: "smart-jev-off",
         steps: &[Filters, JevOff],
     },
+    Scene {
+        name: "smart-log",
+        steps: &[Filters, Press("shift-h")],
+    },
+    Scene {
+        name: "smart-log-undone",
+        steps: &[Filters, Press("shift-h"), Press("enter")],
+    },
+    Scene {
+        name: "smart-hide-editor",
+        steps: &[Filters, Filter(3), Press("shift-m")],
+    },
     // Setup: the screen without a Google client, and the Jev key.
     Scene {
         name: "setup",
@@ -1494,7 +1506,7 @@ fn play(
         Loading(shown) => this.update(cx, |fax, cx| fax.show_loading(*shown, cx))?,
         AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
         Filters => this.update(cx, |fax, cx| {
-            fax.demo_smart_filters();
+            fax.demo_smart_filters(cx);
             cx.notify();
         })?,
         Filter(id) => this.update(cx, |fax, cx| fax.set_view(super::View::Smart(*id), cx))?,

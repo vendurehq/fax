@@ -593,8 +593,9 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
     }
 }
 
-/// Two smart filters for the scenes. "Trips" is on and adds the label Travel. It has
-/// the flight as an example. "Money" is a preview.
+/// Three smart filters for the scenes. "Trips" is on and adds the label Travel. It has
+/// the flight as an example. "Money" is a preview. "Builds" is on, skips the inbox
+/// and marks as read. Its example is the mail of the build bot, so that mail hides.
 pub fn smart_filters() -> Vec<crate::smart::SmartFilter> {
     use crate::smart::{Example, Mode, SmartFilter};
     let mut trips = SmartFilter::new(1, "Trips", "Bookings, flights and check-in for my trips.");
@@ -606,7 +607,16 @@ pub fn smart_filters() -> Vec<crate::smart::SmartFilter> {
     trips.mode = Mode::On;
     trips.actions.label = Some("L-travel".into());
     let money = SmartFilter::new(2, "Money", "Invoices, receipts and plan renewals that cost me money.");
-    vec![trips, money]
+    let mut builds = SmartFilter::new(3, "Builds", "Deploy and build reports of staging.");
+    builds.add_example(Example {
+        thread_id: "deploy".into(),
+        message_id: "deploy-0".into(),
+        matches: true,
+    });
+    builds.mode = Mode::On;
+    builds.actions.skip_inbox = true;
+    builds.actions.mark_read = true;
+    vec![trips, money, builds]
 }
 
 /// The Gmail filters of the fixture account.
