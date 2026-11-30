@@ -49,11 +49,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/target/release/fax-mail" "$app/Contents/MacOS/Fax"
 cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
-icon_key=""
-if [ -f "$root/assets/Fax.icns" ]; then
-    cp "$root/assets/Fax.icns" "$app/Contents/Resources/Fax.icns"
-    icon_key="<key>CFBundleIconFile</key><string>Fax</string>"
-fi
+cp "$root/assets/icon/Fax.icns" "$app/Contents/Resources/Fax.icns"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,7 +64,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
-    $icon_key
+    <key>CFBundleIconFile</key><string>Fax</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
