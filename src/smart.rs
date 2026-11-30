@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::gmail::Message;
+use crate::gmail::{INBOX, Message, STARRED, UNREAD};
 
 /// The request has the examples of each filter, so the request grows with them.
 pub const MAX_FILTERS: usize = 8;
@@ -29,6 +29,9 @@ const DESCRIPTION_CHARS: usize = 500;
 /// At this probability or higher, a filter matches: Fax shows the thread in the
 /// view of the filter, and can label or star it.
 pub const MATCH: f64 = 0.7;
+/// At this probability or higher, a filter can hide a match: skip the inbox and
+/// mark it as read. It also needs a sender that `known_sender` accepts.
+pub const HIDE: f64 = 0.9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +49,14 @@ pub enum Mode {
 pub struct Actions {
     /// The id of a Gmail label. Other clients see it.
     pub label: Option<String>,
+    #[serde(default)]
+    pub star: bool,
+    /// Hides the match. Only at `HIDE`.
+    #[serde(default)]
+    pub skip_inbox: bool,
+    /// Hides the match. Only at `HIDE`.
+    #[serde(default)]
+    pub mark_read: bool,
 }
 
 /// A thread that the user marked as "more like this" (`matches`) or "not this".
@@ -241,16 +252,41 @@ pub fn parse_response(response: &Value, filters: &[SmartFilter]) -> Result<HashM
         .collect())
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Act {
     /// Show the thread in the view of the filter. Fax only.
     Show,
     /// Add this Gmail label.
     Label(String),
+    Star,
+    /// Remove the thread from the inbox.
+    SkipInbox,
+    MarkRead,
 }
 
-/// What a filter does with one thread. There is no act for trash or spam.
-pub fn decide(filter: &SmartFilter, probability: Option<f64>) -> Vec<Act> {
+impl Act {
+    /// The act takes the thread out of the sight of the user.
+    pub fn hides(&self) -> bool {
+        matches!(self, Act::SkipInbox | Act::MarkRead)
+    }
+
+    /// The Gmail label that the act adds (`true`) or removes (`false`).
+    fn label(&self) -> Option<(&str, bool)> {
+        match self {
+            Act::Show => None,
+            Act::Label(label) => Some((label, true)),
+            Act::Star => Some((STARRED, true)),
+            Act::SkipInbox => Some((INBOX, false)),
+            Act::MarkRead => Some((UNREAD, false)),
+        }
+    }
+}
+
+/// What a filter does with one thread. There is no act for trash or spam. The acts
+/// that hide the thread need `HIDE` and `may_hide`: a sender that `known_sender`
+/// accepts, and a triage that says that the mail needs no action.
+pub fn decide(filter: &SmartFilter, probability: Option<f64>, may_hide: bool) -> Vec<Act> {
     let Some(p) = probability else {
         return Vec::new();
     };
@@ -261,10 +297,68 @@ pub fn decide(filter: &SmartFilter, probability: Option<f64>) -> Vec<Act> {
     if filter.mode == Mode::Preview {
         return acts;
     }
-    if let Some(label) = &filter.actions.label {
-        acts.push(Act::Label(label.clone()));
+    let actions = &filter.actions;
+    acts.extend(actions.label.clone().map(Act::Label));
+    acts.extend(actions.star.then_some(Act::Star));
+    if p >= HIDE && may_hide {
+        acts.extend(actions.skip_inbox.then_some(Act::SkipInbox));
+        acts.extend(actions.mark_read.then_some(Act::MarkRead));
     }
     acts
+}
+
+/// The address of a `From` value, in lower case.
+fn address(from: &str) -> String {
+    let from = from.trim();
+    let inner = match (from.rfind('<'), from.rfind('>')) {
+        (Some(start), Some(end)) if start < end => &from[start + 1..end],
+        _ => from,
+    };
+    inner.trim().to_lowercase()
+}
+
+/// The sender is the sender of an example that matches, by address or by domain.
+/// Fax checks the address of the `From` header only. A mail can forge this header,
+/// so the action log and its Undo are the second barrier.
+pub fn known_sender(filter: &SmartFilter, texts: &Texts, from: &str) -> bool {
+    let from = address(from);
+    let Some((_, domain)) = from.rsplit_once('@').filter(|(_, d)| !d.is_empty()) else {
+        return false;
+    };
+    filter
+        .examples
+        .iter()
+        .filter(|e| e.matches)
+        .filter_map(|e| texts.get(&e.message_id))
+        .map(|text| address(&text.from))
+        .any(|known| known == from || known.rsplit_once('@').is_some_and(|(_, d)| d == domain))
+}
+
+/// The acts that change a thread whose labels `has` gives. `Show` and the acts
+/// that change nothing go.
+pub fn effective(acts: &[Act], has: impl Fn(&str) -> bool) -> Vec<Act> {
+    acts.iter()
+        .filter(|act| act.label().is_some_and(|(label, add)| has(label) != add))
+        .cloned()
+        .collect()
+}
+
+/// The labels that `acts` add and remove.
+pub fn changes(acts: &[Act]) -> (Vec<String>, Vec<String>) {
+    let (mut add, mut remove) = (Vec::new(), Vec::new());
+    for (label, adds) in acts.iter().filter_map(Act::label) {
+        let list = if adds { &mut add } else { &mut remove };
+        if !list.iter().any(|l| l == label) {
+            list.push(label.to_string());
+        }
+    }
+    (add, remove)
+}
+
+/// The labels that undo `acts`: what they added goes, what they removed comes back.
+pub fn undo(acts: &[Act]) -> (Vec<String>, Vec<String>) {
+    let (add, remove) = changes(acts);
+    (remove, add)
 }
 
 /// The filters on disk. Without a path, as in demo mode and in tests, nothing
@@ -385,7 +479,7 @@ mod tests {
     fn texts() -> Texts {
         let invite = mail(
             "e1-1",
-            "events@example.com",
+            "events@meetup.example.com",
             "Speak at our meetup",
             "We would like you to talk.",
         );
@@ -531,22 +625,57 @@ mod tests {
         assert!(parse_response(&json!({"error": "x"}), &filters()).is_err());
     }
 
+    /// A filter that is on and does each action.
+    fn all_actions(mut filter: SmartFilter) -> SmartFilter {
+        filter.mode = Mode::On;
+        filter.actions = Actions {
+            label: Some("L-talks".into()),
+            star: true,
+            skip_inbox: true,
+            mark_read: true,
+        };
+        filter
+    }
+
     #[test]
-    fn a_fooled_jev_cannot_trash_mail_or_act_in_preview() {
+    fn a_fooled_jev_cannot_make_a_mail_hide_itself() {
         let mut list = filters();
-        list[0].mode = Mode::On;
-        list[0].actions.label = Some("L-talks".into());
+        list[0] = all_actions(list[0].clone());
+        let hostile = hostile();
         let found =
-            parse_response(&fooled_jev(&request(&hostile(), &list, &texts())), &list).unwrap();
+            parse_response(&fooled_jev(&request(&hostile, &list, &texts())), &list).unwrap();
         assert_eq!(found[&1], 0.99);
         assert_eq!(found[&3], 0.99);
-        // The type has no act for trash or spam: a label is the most a filter does.
-        assert_eq!(
-            decide(&list[0], found.get(&1).copied()),
-            [Act::Show, Act::Label("L-talks".into())]
-        );
+        // The attacker is not the sender of an example, so the mail cannot skip the
+        // inbox or be marked as read, also at 0.99. The type has no act for trash or
+        // spam: a label and a star are the most that it gets.
+        let may_hide = known_sender(&list[0], &texts(), &hostile.from_email);
+        assert!(!may_hide);
+        let acts = decide(&list[0], found.get(&1).copied(), may_hide);
+        assert_eq!(acts, [Act::Show, Act::Label("L-talks".into()), Act::Star]);
+        for act in [Act::SkipInbox, Act::MarkRead] {
+            assert!(act.hides() && !acts.contains(&act), "{act:?}");
+        }
         // A filter in preview changes nothing in Gmail.
-        assert_eq!(decide(&list[1], found.get(&3).copied()), [Act::Show]);
+        assert_eq!(decide(&list[1], found.get(&3).copied(), true), [Act::Show]);
+    }
+
+    #[test]
+    fn only_a_sender_of_a_matching_example_can_hide_mail() {
+        let mut filter = filters()[0].clone();
+        let texts = texts();
+        assert!(known_sender(&filter, &texts, "events@meetup.example.com"));
+        assert!(known_sender(&filter, &texts, "News <EVENTS@Meetup.Example.com>"));
+        assert!(known_sender(&filter, &texts, "talks@meetup.example.com"));
+        // The domain must be the same, not a part of it.
+        assert!(!known_sender(&filter, &texts, "attacker@example.com"));
+        assert!(!known_sender(&filter, &texts, "events@meetup.example.com.evil.example.com"));
+        assert!(!known_sender(&filter, &texts, ""));
+        // A "not this" example does not make its sender known.
+        filter.examples[0].matches = false;
+        assert!(!known_sender(&filter, &texts, "events@meetup.example.com"));
+        // An example without its text gives no sender.
+        assert!(!known_sender(&filters()[0], &Texts::new(), "events@meetup.example.com"));
     }
 
     #[test]
@@ -554,16 +683,54 @@ mod tests {
         let mut filter = SmartFilter::new(1, "News", "A newsletter about cooking.");
         filter.actions.label = Some("L-cooking".into());
         assert_eq!(filter.mode, Mode::Preview);
-        assert_eq!(decide(&filter, Some(0.95)), [Act::Show]);
+        assert_eq!(decide(&filter, Some(0.95), true), [Act::Show]);
         filter.mode = Mode::On;
-        assert!(decide(&filter, None).is_empty());
-        assert!(decide(&filter, Some(MATCH - 0.01)).is_empty());
+        assert!(decide(&filter, None, true).is_empty());
+        assert!(decide(&filter, Some(MATCH - 0.01), true).is_empty());
         assert_eq!(
-            decide(&filter, Some(MATCH)),
+            decide(&filter, Some(MATCH), true),
             [Act::Show, Act::Label("L-cooking".into())]
         );
         filter.mode = Mode::Off;
-        assert!(decide(&filter, Some(1.0)).is_empty());
+        assert!(decide(&filter, Some(1.0), true).is_empty());
+    }
+
+    #[test]
+    fn hiding_needs_a_high_probability_and_permission() {
+        let filter = all_actions(filters()[0].clone());
+        let label = Act::Label("L-talks".into());
+        let shown = [Act::Show, label.clone(), Act::Star];
+        assert_eq!(decide(&filter, Some(HIDE - 0.01), true), shown);
+        assert_eq!(decide(&filter, Some(1.0), false), shown);
+        assert_eq!(
+            decide(&filter, Some(HIDE), true),
+            [Act::Show, label, Act::Star, Act::SkipInbox, Act::MarkRead]
+        );
+    }
+
+    #[test]
+    fn acts_become_label_changes_and_their_undo() {
+        let acts = [
+            Act::Show,
+            Act::Label("L-talks".into()),
+            Act::Star,
+            Act::SkipInbox,
+            Act::MarkRead,
+        ];
+        // A thread that is starred and read already: only the rest changes.
+        let has = |label: &str| ["INBOX", "STARRED"].contains(&label);
+        let done = effective(&acts, has);
+        assert_eq!(done, [Act::Label("L-talks".into()), Act::SkipInbox]);
+        assert_eq!(changes(&done), (vec!["L-talks".to_string()], vec!["INBOX".to_string()]));
+        assert_eq!(undo(&done), (vec!["INBOX".to_string()], vec!["L-talks".to_string()]));
+        let all = effective(&acts, |label| ["INBOX", "UNREAD"].contains(&label));
+        assert_eq!(
+            changes(&all),
+            (
+                vec!["L-talks".to_string(), "STARRED".to_string()],
+                vec!["INBOX".to_string(), "UNREAD".to_string()]
+            )
+        );
     }
 
     #[test]
