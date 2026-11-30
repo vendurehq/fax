@@ -173,12 +173,14 @@ mod tests {
 
     #[test]
     fn a_public_mail_domain_is_not_a_shared_sender() {
-        let a = text("ann@gmail.com", "Lunch");
-        let b = text("ben@gmail.com", "Lunch");
+        let a = text("invented-sender-one-for-the-fax-tests@gmail.com", "Lunch");
+        let b = text("invented-sender-two-for-the-fax-tests@gmail.com", "Lunch");
         assert_eq!(common_sender(&[&a, &b]), None);
         assert_eq!(
             common_sender(&[&a, &a]),
-            Some(Sender::Address("ann@gmail.com".into()))
+            Some(Sender::Address(
+                "invented-sender-one-for-the-fax-tests@gmail.com".into()
+            ))
         );
         assert_eq!(common_sender(&[&a, &text("ann@example.com", "")]), None);
         assert_eq!(common_sender(&[]), None);

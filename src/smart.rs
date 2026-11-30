@@ -715,7 +715,12 @@ mod tests {
 
     #[test]
     fn a_public_mail_domain_needs_the_exact_address() {
-        let friend = mail("f1-1", "Sam <sam@gmail.com>", "Dinner", "See you.");
+        let friend = mail(
+            "f1-1",
+            "Sam <invented-sender-one-for-the-fax-tests@gmail.com>",
+            "Dinner",
+            "See you.",
+        );
         let texts = Texts::from([("f1-1".to_string(), ExampleText::of(&friend))]);
         let mut filter = SmartFilter::new(2, "Sam", "Mail from Sam.");
         filter.add_example(Example {
@@ -723,17 +728,21 @@ mod tests {
             message_id: "f1-1".into(),
             matches: true,
         });
-        assert!(known_sender(&filter, &texts, "sam@gmail.com"));
-        assert!(known_sender(&filter, &texts, "SAM@GMAIL.COM"));
+        let sender = "invented-sender-one-for-the-fax-tests@gmail.com";
+        assert!(known_sender(&filter, &texts, sender));
+        assert!(known_sender(&filter, &texts, &sender.to_uppercase()));
         // Anyone can have an address at a public mail provider.
-        assert!(!known_sender(&filter, &texts, "attacker@gmail.com"));
+        let other = "invented-sender-two-for-the-fax-tests@gmail.com";
+        assert!(!known_sender(&filter, &texts, other));
+        let one = "invented-sender-one-for-the-fax-tests";
+        let two = "invented-sender-two-for-the-fax-tests";
         for domain in PUBLIC_MAIL {
             let texts = Texts::from([(
                 "f1-1".to_string(),
-                ExampleText::of(&mail("f1-1", &format!("sam@{domain}"), "Hi", "")),
+                ExampleText::of(&mail("f1-1", &format!("{one}@{domain}"), "Hi", "")),
             )]);
-            assert!(!known_sender(&filter, &texts, &format!("other@{domain}")), "{domain}");
-            assert!(known_sender(&filter, &texts, &format!("sam@{domain}")), "{domain}");
+            assert!(!known_sender(&filter, &texts, &format!("{two}@{domain}")), "{domain}");
+            assert!(known_sender(&filter, &texts, &format!("{one}@{domain}")), "{domain}");
         }
     }
 
