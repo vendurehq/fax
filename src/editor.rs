@@ -205,6 +205,7 @@ fn properties(kind: Kind, p: Palette, dark: bool) -> String {
         ("scrollbar", p.scrollbar),
         ("selection", p.brand.opacity(0.36)),
         ("code", p.code),
+        ("accent", p.accent),
     ];
     let mut css = format!(
         ":root {{ color-scheme: {}; --padding: {padding}; --placeholder: {}; \

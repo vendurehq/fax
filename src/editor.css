@@ -43,13 +43,13 @@ html, body { margin: 0; background: var(--bg); -webkit-font-smoothing: antialias
 [data-fax-quote-toggle] { padding: 0 6px; border-radius: 4px; background: var(--code);
   color: var(--tertiary); font-size: 11px; line-height: 16px; letter-spacing: 1px;
   cursor: pointer; }
-[data-fax-quote-toggle]:hover { color: var(--secondary); }
+[data-fax-quote-toggle]:hover { background: var(--accent); color: var(--secondary); }
 [data-fax-quote-remove] { color: var(--tertiary); font-size: 12px; cursor: pointer; }
 [data-fax-quote-remove]:hover { color: var(--secondary); }
 [data-fax-quote]:not([data-open]) [data-fax-quote-remove],
 [data-fax-quote]:not([data-open]) [data-fax-quote-head],
 [data-fax-quote]:not([data-open]) [data-fax-quote-content] { display: none; }
-[data-fax-quote-head] { margin: 12px 0 8px; color: var(--tertiary); font-size: 13px;
+[data-fax-quote-head] { margin: 12px 0 8px; color: var(--tertiary); font-size: 14px;
   line-height: 20px; white-space: pre-line; user-select: text; }
 [data-fax-quote][data-reply] [data-fax-quote-content] { padding-left: 12px;
   border-left: 3px solid var(--border); color: var(--secondary); }
