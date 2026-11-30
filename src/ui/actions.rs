@@ -8,8 +8,8 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{Fax, ThreadMeta};
-use crate::gmail::{self, INBOX, Op, SPAM, STARRED, Source, TRASH, Thread, UNREAD};
+use super::Fax;
+use crate::gmail::{self, Fetched, INBOX, Op, SPAM, STARRED, Source, TRASH, Thread, ThreadRef, UNREAD};
 use crate::theme::{self, Palette};
 
 /// How long a notice shows.
@@ -193,7 +193,7 @@ pub(super) enum Status {
 pub(super) struct Done {
     pub(super) thread: String,
     undo: Vec<Op>,
-    /// The position and the data of the thread before the action.
+    /// The position in the list and the data of the thread before the action.
     index: usize,
     before: Thread,
     /// The meta entry before the action: `Some(bodies)`, or `None` for no entry.
@@ -228,12 +228,13 @@ impl Fax {
         let Some(plan) = plan(&kind, &self.threads[index], &name) else {
             return;
         };
+        let at = self.listed.iter().position(|r| r.id == id).unwrap_or(index);
         let action = self.next_action;
         self.next_action += 1;
         let done = Done {
             thread: id.to_string(),
             undo: plan.undo,
-            index,
+            index: at,
             before: self.threads[index].clone(),
             bodies: self.meta.get(id).map(|meta| meta.bodies),
             epoch: self.epoch,
@@ -376,8 +377,9 @@ impl Fax {
         if let Err(error) = result {
             // Gmail kept the action. Show it again as Gmail has it.
             self.edit(id, &undo_of(ops));
+            // A thread without data loads again as Gmail has it.
             let source = self.loaded.clone();
-            if !self.threads.iter().any(|t| t.id == id && in_view(t, &source)) {
+            if self.threads.iter().any(|t| t.id == id && !in_view(t, &source)) {
                 self.take_out(id);
                 if self.selected.as_deref() == Some(id) {
                     self.selected = None;
@@ -393,20 +395,24 @@ impl Fax {
         if done.leaves_inbox {
             self.removed.lock().unwrap().remove(&done.thread);
         }
-        let shown = self.threads.iter().any(|t| t.id == done.thread);
+        let listed = self.listed.iter().any(|r| r.id == done.thread);
         // The store and the fixture take the change too. They are not lists that a
-        // sync replaces.
+        // sync replaces. A listed thread whose data went loads again as Gmail has it.
         self.edit(&done.thread, &done.undo);
-        if shown || done.epoch != self.epoch {
+        if listed || done.epoch != self.epoch {
             return;
         }
         self.store.remove(&done.thread);
-        let index = done.index.min(self.threads.len());
-        self.threads.insert(index, done.before.clone());
-        if let Some(bodies) = done.bodies {
-            let history_id = String::new();
-            self.meta
-                .insert(done.thread.clone(), ThreadMeta { history_id, bodies });
+        let index = done.index.min(self.listed.len());
+        let (id, history_id) = (done.thread.clone(), String::new());
+        self.listed.insert(index, ThreadRef { id, history_id });
+        self.place(vec![Fetched {
+            thread: done.before.clone(),
+            history_id: String::new(),
+            full: done.bodies.unwrap_or(true),
+        }]);
+        if done.bodies.is_none() {
+            self.meta.remove(&done.thread);
         }
     }
 

@@ -776,6 +776,14 @@ impl Fax {
             .filter(|thread| in_view(thread, &INBOX.into()))
             .cloned()
             .collect();
+        fax.listed = fax
+            .threads
+            .iter()
+            .map(|t| crate::gmail::ThreadRef {
+                id: t.id.clone(),
+                history_id: String::new(),
+            })
+            .collect();
         // A view change filters the fixture, and the triage comes from the cache.
         for thread in &fax.threads {
             if let Some(triage) = fixture.triage.get(&thread.id) {
@@ -896,6 +904,7 @@ impl Fax {
             source: self.loaded.clone(),
             page: None,
             size: self.listed.len(),
+            fill: false,
             next: None,
             started: std::time::Instant::now(),
             tally: Arc::default(),
@@ -936,7 +945,7 @@ impl Fax {
     fn show_more(&mut self, cx: &mut Context<Self>) {
         self.start_run(Some("demo".into()), crate::gmail::PAGE_SIZE, cx);
         self.set_status("Loading older threads…", cx);
-        self.list_scroll.scroll_to_bottom();
+        self.list.scroll_to_end();
     }
 
     /// A sync of the open view whose list fails with `error`.
@@ -1001,7 +1010,7 @@ fn play(
         AllMail => this.update(cx, |fax, cx| fax.set_view(super::View::All, cx))?,
         Older(count) => this.update(cx, |fax, cx| fax.show_older(*count, cx))?,
         ListEnd => this.update(cx, |fax, cx| {
-            fax.list_scroll.scroll_to_bottom();
+            fax.list.scroll_to_end();
             cx.notify();
         })?,
         More => this.update(cx, |fax, cx| fax.show_more(cx))?,

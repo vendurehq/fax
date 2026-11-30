@@ -18,6 +18,8 @@ const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 /// Threads in a page of `threads.list`. Gmail allows up to 500 in one request, at the
 /// same cost of 10 units.
 pub const PAGE_SIZE: usize = 50;
+/// The most threads that one `threads.list` request gives: the maximum of `maxResults`.
+pub const MAX_RESULTS: usize = 500;
 const FETCH_THREADS: usize = 6;
 /// The first build of the address book reads this many sent messages.
 const SENT_MESSAGES: usize = 200;
