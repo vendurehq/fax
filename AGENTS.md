@@ -155,7 +155,7 @@ A check scene uses these steps:
 | `check-output-long` | The output of a long body |
 | `check-signature-edited` | A signature that the user edited is sent as edited |
 | `check-signature-removed` | `⌘⇧S` removes the signature, and the mail has none |
-| `check-signature-deleted` | A signature that the user selected and deleted is not sent |
+| `check-signature-deleted` | A signature that the user selected and deleted is not sent, and its empty card goes away |
 | `check-signature-late` | A signature that arrives after the composer opened goes at the end |
 | `check-signature-late-removed` | A late signature does not go in after `⌘⇧S` |
 | `check-hostile-signature` | A signature with script, `onerror`, a `javascript:` link, an iframe, a meta refresh, a form and `</script>` runs no script and keeps its text |
@@ -175,6 +175,7 @@ A check scene uses these steps:
 | `check-draft-round-trip` | A saved draft opens again with each format of the editor, its recipients, its subject and its signature. The sent mail has no `X-Fax-Draft` header |
 | `check-draft-signature-edited` | An edited signature stays edited after a save and an open |
 | `check-draft-signature-removed` | A draft without signature opens without signature |
+| `check-draft-signature-deleted` | A signature that the user selected and deleted leaves no empty card, and the draft has no signature, as after `⌘⇧S` |
 | `check-draft-quote` | A reply all draft keeps its quote and the open state of the quote |
 | `check-draft-import` | A draft from Gmail web goes through the clean step of pasted HTML |
 | `check-draft-hostile` | A hostile draft runs no script, loses its hostile parts and loads no remote image |

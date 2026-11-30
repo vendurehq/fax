@@ -890,6 +890,7 @@ pub const CHECKS: &[Scene] = &[
                     getSelection().removeAllRanges(); getSelection().addRange(r); })()"),
             Press("backspace"),
             Expect("fax.output().signature === null"),
+            Expect("!document.querySelector('[data-fax-signature]') || document.getElementById('doc').innerHTML"),
             Sends("Deleted by hand.", Sig::Removed),
             Press("cmd-enter"),
         ],
@@ -1293,6 +1294,31 @@ pub const CHECKS: &[Scene] = &[
             Press("escape"),
             OpenDraft("r-new-1"),
             Expect("!document.querySelector('[data-fax-signature]')"),
+            Sends("No signature.", Sig::Removed),
+            Press("cmd-enter"),
+        ],
+    },
+    // A signature that the user selected and deleted: a draft without
+    // signature, as after cmd-shift-s.
+    Scene {
+        name: "check-draft-signature-deleted",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Deleted"),
+            Press("tab"),
+            Type("No signature."),
+            Script("(() => { const r = document.createRange(); \
+                    r.selectNodeContents(document.querySelector('[data-fax-signature]')); \
+                    getSelection().removeAllRanges(); getSelection().addRange(r); })()"),
+            Press("backspace"),
+            Expect("!document.querySelector('[data-fax-signature]') || document.getElementById('doc').innerHTML"),
+            Save,
+            Press("escape"),
+            OpenDraft("r-new-1"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Expect("fax.output().signature === null"),
             Sends("No signature.", Sig::Removed),
             Press("cmd-enter"),
         ],

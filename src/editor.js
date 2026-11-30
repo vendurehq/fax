@@ -638,11 +638,24 @@
     }
   }
 
+  // A signature that the user emptied goes away, as after cmd-shift-s.
+  // WebKit can leave a <br> in it, so CSS :empty does not find it.
+  function dropEmptySignature() {
+    const sig = signature();
+    if (!sig || !blank(sig)) return;
+    const caretIn = sig.contains(getSelection().anchorNode);
+    sig.remove();
+    settled = true;
+    const last = bodyNodes().pop();
+    if (caretIn && last) caretTo(last, last.nodeType === 3 ? last.length : last.childNodes.length);
+  }
+
   function onInput(e) {
     if (e.inputType === 'insertText') {
       if (e.data === ' ') blockRule() || inlineRule();
       else inlineRule();
     }
+    dropEmptySignature();
     ensureParagraph();
     edited();
   }
