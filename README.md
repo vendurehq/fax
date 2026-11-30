@@ -315,6 +315,16 @@ Press `c` or click the pen icon to write a new message.
 
 The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. The reply box takes files as the composer does, with its own paperclip, `⌘⇧A` and drop. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
+## From address
+
+If your Gmail account has more than one send-as address, the composer has a From row above To, and the reply box has the From address next to its paperclip. Click it or press `⌘⇧F` to choose another address. Up, Down and Enter move in the list, and Escape closes it.
+
+- **Which address.** A new message starts with the default address of Gmail. A reply, a reply all and a forward start with the first of your addresses in the From, To or Cc of the message that they answer, else with the default address. A draft keeps its From address when it is one of your send-as addresses.
+- **Signature.** Each address has its own Gmail signature. A change of the address replaces the signature, unless you edited it. A signature that you removed with `⌘⇧S` does not come back.
+- **Headers.** The mail has `From: "Name" <address>` with the display name of the address, and `Reply-To` when the address has a reply-to address in Gmail. Fax removes line breaks from both headers, as from To and Cc.
+- **Addresses that are not ready.** Fax shows only the addresses that Gmail verified.
+- **Quota.** Fax reads the addresses and their signatures with one `settings.sendAs.list` request (1 unit) at the start.
+
 ## Reply all and forward
 
 Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients. Each link has a random token of the page, as the attachment rows have. A link, a form or a refresh in the mail does not know it, so it cannot open a composer.
@@ -409,6 +419,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧O` | Open or close the quoted original |
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘⇧D` | Discard the message or the draft |
+| `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘R` | Sync |
 | `⌘,` | Settings: add or remove the Jev key, the Undo Send time, the update check |
 | `⌘⇧U` | Check for updates. While the update notice shows: open the release page |
@@ -443,6 +454,8 @@ In a new message:
 - A draft that Fax saved shows in its thread after the next sync.
 - The reply box has no discard button. Discard its draft in the Drafts view.
 - The images in the quote of a draft do not come back when you open the draft.
+- An answer does not look at `Delivered-To`. A message that came to one of your addresses by Bcc or through a mailing list starts with the default address.
+- Fax does not add, edit or verify send-as addresses. Do that in the settings of Gmail web.
 
 ## Development
 

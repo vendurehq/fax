@@ -251,6 +251,8 @@ pub struct Editor {
     /// The document got a signature, or the user removed it. As `settled`
     /// in `editor.js`.
     settled: bool,
+    /// The user removed the signature. As `removed` in `editor.js`.
+    removed: bool,
     /// The quote that the app gave to the document.
     quote: Option<Quote>,
     /// The document got a quote, or the user removed it.
@@ -319,6 +321,7 @@ impl Editor {
             focus,
             signature: None,
             settled: false,
+            removed: false,
             quote: None,
             quoted: false,
             ready: false,
@@ -652,6 +655,7 @@ impl Editor {
             Body::Text(text) => text.update(cx, |text, cx| text.set_value("", window, cx)),
         }
         self.settled = signature.is_some();
+        self.removed = false;
         self.signature = signature;
         self.quote = None;
         self.quoted = false;
@@ -670,6 +674,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.settled = true;
+        self.removed = false;
         self.quoted = true;
         match &self.body {
             Body::Web(_) => {
@@ -704,8 +709,32 @@ impl Editor {
         cx.notify();
     }
 
+    /// The user chose another From address with `signature`. It replaces the
+    /// signature in the document when the user did not edit it. A signature that
+    /// the user edited or removed stays as it is.
+    pub fn swap_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Web(_) => {
+                let html = signature.as_ref().map(|s| s.html.as_str());
+                let arg = html.map_or("null".into(), js_string);
+                self.eval(format!("fax.swapSignature({arg})"), cx);
+                // The page tells at send whether it has this signature.
+                self.signature = signature;
+            }
+            // The text area cannot edit the signature. After a removal, it has none.
+            Body::Text(_) => {
+                if !self.removed {
+                    self.signature = signature;
+                }
+            }
+        }
+        self.settled = true;
+        cx.notify();
+    }
+
     pub fn remove_signature(&mut self, cx: &mut Context<Self>) {
         self.settled = true;
+        self.removed = true;
         match &self.body {
             Body::Web(_) => self.eval("fax.removeSignature()".into(), cx),
             Body::Text(_) => self.signature = None,

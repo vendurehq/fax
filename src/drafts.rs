@@ -186,6 +186,8 @@ pub fn lossy(html: &str) -> Vec<&'static str> {
 /// What the composer needs to open a draft.
 #[derive(Clone, Debug)]
 pub struct Content {
+    /// The address of the `From` header. It is empty when the draft has none.
+    pub from: String,
     pub to: Vec<Recipient>,
     pub cc: Vec<Recipient>,
     pub bcc: Vec<Recipient>,
@@ -227,6 +229,7 @@ pub fn content(opened: &Opened) -> Content {
         .iter()
         .partition(|attachment| !shown.iter().any(|id| attachment.content_id.as_deref() == Some(id)));
     let mut content = Content {
+        from: message.from_email.clone(),
         to: reply::addresses(&message.to),
         cc: reply::addresses(&message.cc),
         bcc: reply::addresses(&opened.bcc),
@@ -300,6 +303,7 @@ pub fn of_outgoing(message: &Outgoing, marker: &Marker) -> Content {
         _ => None,
     };
     Content {
+        from: message.from.as_deref().map(crate::gmail::parse_address).map(|(_, email)| email).unwrap_or_default(),
         to: list(&message.to),
         cc: list(&message.cc),
         bcc: list(&message.bcc),
@@ -452,6 +456,8 @@ mod tests {
             let mut quote = Quote::new(&original(), kind);
             quote.html.push_str(&format!("<img src=\"{}\">", crate::mime::cid_url("logo")));
             let message = Outgoing {
+                from: None,
+                reply_address: None,
                 to: vec!["\"Lee, Ann\" <ann@example.com>".into(), "bo@example.com".into()],
                 cc: vec!["Cy <cy@example.com>".into()],
                 bcc: Vec::new(),
@@ -491,6 +497,8 @@ mod tests {
         }
         // A new message without a quote.
         let message = Outgoing {
+            from: None,
+            reply_address: None,
             to: Vec::new(),
             cc: Vec::new(),
             bcc: Vec::new(),
@@ -527,6 +535,7 @@ mod tests {
         let to = ["ann@example.com".to_string()];
         let draft = Draft {
             from: None,
+            reply_address: None,
             marker: Some(&marker),
             to: &to,
             cc: &[],

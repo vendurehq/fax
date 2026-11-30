@@ -101,6 +101,9 @@ pub enum Step {
     Setup,
     /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
     JevOff,
+    /// Add the send-as addresses of `demo.rs`, and address the thread `invoice` to
+    /// billing@example.com. Demo mode starts without send-as addresses.
+    Aliases,
     /// Set the Undo Send hold to this many seconds. Demo mode starts with 0 (off).
     UndoSend(u64),
     /// End each Undo Send hold now, as its timer does.
@@ -758,6 +761,51 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "undo-send-settings",
         steps: &[UndoSend(20), Press("cmd-,")],
+    },
+    Scene {
+        name: "compose-from",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Invoice 2318, corrected"),
+            Press("tab"),
+            Type("Here is the corrected invoice."),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("down"),
+            Press("enter"),
+        ],
+    },
+    Scene {
+        name: "compose-from-list",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("cmd-shift-f"),
+            Press("down"),
+        ],
+    },
+    Scene {
+        name: "reply-from",
+        steps: &[
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("The corrected invoice is attached."),
+        ],
+    },
+    Scene {
+        name: "reply-from-list",
+        steps: &[
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("The corrected invoice is attached."),
+            Press("cmd-shift-f"),
+        ],
     },
 ];
 
@@ -1474,6 +1522,91 @@ pub const CHECKS: &[Scene] = &[
     },
     // Undo Send: Undo brings the message back with each part, and the send after
     // the hold has them.
+    // A change of the From address: its signature replaces the one that the user
+    // did not edit, also with none. The headers have the address and its Reply-To.
+    Scene {
+        name: "check-from",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Workshop hours"),
+            Press("tab"),
+            Body(BODY),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Alex Morgan')"),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("enter"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("enter"),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Invoices and payments')"),
+            Sends(BODY, Sig::Edited("Invoices and payments")),
+            Mail(&[
+                "From: Fernhill Billing <billing@example.com>\r\n",
+                "To: lena.fischer@example.com\r\n",
+                "!\r\nReply-To:",
+                "!Alex Morgan",
+            ]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A reply goes from the address that got the message, with its signature. A
+    // signature that the user removed does not come back with another address.
+    Scene {
+        name: "check-from-reply",
+        steps: &[
+            Aliases,
+            Open("invoice"),
+            Press("r"),
+            Type("Corrected invoice attached."),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Invoices and payments')"),
+            Sends("Corrected invoice attached.", Sig::Edited("Invoices and payments")),
+            Mail(&[
+                "threadId: invoice\r\n",
+                "From: Fernhill Billing <billing@example.com>\r\n",
+                "To: Lena Fischer <lena.fischer@example.com>\r\n",
+                "In-Reply-To: <invoice-0@example.com>\r\n",
+                "!\r\nReply-To:",
+            ]),
+            Press("cmd-enter"),
+            Press("r"),
+            Type("Hi"),
+            Press("cmd-shift-s"),
+            Press("cmd-shift-f"),
+            Press("up"),
+            Press("up"),
+            Press("enter"),
+            Expect("!document.querySelector('[data-fax-signature]')"),
+            Sends("Hi", Sig::Removed),
+            Mail(&["threadId: invoice\r\n", "From: Alex Morgan <alex.morgan@example.com>\r\n"]),
+            Press("cmd-enter"),
+        ],
+    },
+    // A signature that the user edited stays with another From address.
+    Scene {
+        name: "check-from-signature",
+        steps: &[
+            Aliases,
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Type("Workshop hours"),
+            Press("tab"),
+            Body(BODY),
+            Script(CARET_IN_SIGNATURE),
+            Type(" Jr"),
+            Press("cmd-shift-f"),
+            Press("down"),
+            Press("enter"),
+            Expect("document.querySelector('[data-fax-signature]').textContent.includes('Alex Morgan Jr')"),
+            Sends(BODY, Sig::Edited("Alex Morgan Jr")),
+            Mail(&["From: Fernhill Team <team@example.com>\r\n", "Reply-To: hello@example.com\r\n"]),
+            Press("cmd-enter"),
+        ],
+    },
     Scene {
         name: "check-undo-send",
         steps: &[
@@ -1873,6 +2006,16 @@ fn play(
         JevOff => this.update(cx, |fax, cx| {
             fax.setup.demo_key = None;
             cx.notify();
+        })?,
+        Aliases => this.update(cx, |fax, cx| {
+            let billing = |thread: &mut crate::gmail::Thread| {
+                if thread.id == "invoice" {
+                    thread.messages[0].to = "Fernhill Billing <billing@example.com>".into();
+                }
+            };
+            fax.threads.iter_mut().for_each(billing);
+            fax.fixture.iter_mut().flatten().for_each(billing);
+            fax.set_aliases(demo::aliases(), cx);
         })?,
         UndoSend(seconds) => this.update(cx, |fax, _| fax.drafts.undo_send = *seconds)?,
         Release => this.update(cx, |fax, cx| fax.release_holds(cx))?,

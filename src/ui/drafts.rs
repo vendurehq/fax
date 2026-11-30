@@ -44,7 +44,7 @@ enum Then {
     Nothing,
     /// Close the editor after the save.
     Close,
-    Send(Outgoing),
+    Send(Box<Outgoing>),
     Discard,
 }
 
@@ -455,7 +455,8 @@ impl Fax {
             return;
         };
         let empty = parts.empty;
-        let message = reply_message(&original, &self.my_addresses(), parts, quote.as_ref(), files);
+        let from = self.reply_alias(&original);
+        let message = reply_message(&original, &self.my_addresses(), from, parts, quote.as_ref(), files);
         self.snapshot(id, message, empty, cx);
     }
 
@@ -565,7 +566,7 @@ impl Fax {
             _ => None,
         };
         match then {
-            Then::Send(message) => return self.deliver(id, message, cx),
+            Then::Send(message) => return self.deliver(id, *message, cx),
             Then::Discard => return self.discard_job(id, cx),
             Then::Close => match (result, &owner) {
                 (None | Some(Ok(Outcome::Done(_))), _) => {
@@ -713,7 +714,7 @@ impl Fax {
         };
         if job.saving {
             // The send comes after the save that runs.
-            job.then = Then::Send(message);
+            job.then = Then::Send(Box::new(message));
             job.pending = None;
             return self.set_status("Sending…", cx);
         }
@@ -1234,7 +1235,7 @@ impl Fax {
         let message = held.message.clone();
         if job.saving {
             // The send comes after the save that runs, with the newest content.
-            job.then = Then::Send(message);
+            job.then = Then::Send(Box::new(message));
             job.pending = None;
             return;
         }
@@ -1365,6 +1366,7 @@ fn unix_now() -> u64 {
 pub(super) fn reply_message(
     original: &Message,
     me: &[String],
+    from: Option<&crate::gmail::Alias>,
     parts: crate::editor::Parts,
     quote: Option<&Quote>,
     files: Vec<Attached>,
@@ -1377,7 +1379,10 @@ pub(super) fn reply_message(
         Some(quote) => quote.embed(html),
         None => (html, Vec::new()),
     };
+    let (from, reply_address) = super::from::headers(from);
     Outgoing {
+        from,
+        reply_address,
         to: reply::header_items(&to),
         cc: Vec::new(),
         bcc: Vec::new(),

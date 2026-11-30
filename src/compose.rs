@@ -13,9 +13,11 @@ use gpui_kit::*;
 use crate::attach::Attached;
 use crate::demo;
 use crate::editor::{self, Editor, EditorEvent, Parts};
+use crate::gmail::Alias;
 use crate::mime;
 use crate::reply::Quote;
 use crate::ui::attach::{self as attach_ui, FileList};
+use crate::ui::from;
 use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
@@ -37,6 +39,11 @@ pub struct Recipient {
 /// The message to send. Each address is `email` or `Name <email>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outgoing {
+    /// The `From` header item of the send-as address. `None` lets Gmail use the
+    /// default one.
+    pub from: Option<String>,
+    /// The `Reply-To` address of the send-as address.
+    pub reply_address: Option<String>,
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
@@ -167,6 +174,12 @@ pub struct Composer {
     has_draft: bool,
     /// What a save of an opened draft loses, such as its tables.
     warning: Option<String>,
+    /// The send-as addresses of the account.
+    aliases: Vec<Alias>,
+    /// The From address in `aliases`.
+    from: Option<usize>,
+    /// The open list of the From addresses.
+    from_picker: Option<from::Picker>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -255,6 +268,9 @@ impl Composer {
             saved: None,
             has_draft: false,
             warning: None,
+            aliases: Vec::new(),
+            from: None,
+            from_picker: None,
             _subscriptions: subscriptions,
         }
     }
@@ -322,6 +338,8 @@ impl Composer {
         }
         self.subject
             .update(cx, |input, cx| input.set_value(content.subject.clone(), window, cx));
+        // A draft keeps its From address when it is a send-as address.
+        self.set_from(&content.from, false, cx);
         let signature = content.signature.clone().map(Signature::new);
         self.editor.update(cx, |editor, cx| {
             editor.open_draft(&content.body, signature, content.quote.clone(), window, cx)
@@ -468,6 +486,79 @@ impl Composer {
     /// The body editor. The demo scenes use it.
     pub fn editor(&self) -> &Entity<Editor> {
         &self.editor
+    }
+
+    /// The send-as addresses. The From address stays when it is in the list, or
+    /// else it is the default address.
+    pub fn set_aliases(&mut self, aliases: Vec<Alias>, cx: &mut Context<Self>) {
+        let current = self.from.and_then(|index| self.aliases.get(index)).map(|a| a.email.clone());
+        self.aliases = aliases;
+        let default = crate::gmail::default_alias(&self.aliases).map(|a| a.email.clone());
+        self.from = current
+            .or(default)
+            .and_then(|email| self.aliases.iter().position(|a| a.email.eq_ignore_ascii_case(&email)));
+        cx.notify();
+    }
+
+    /// Make `email` the From address, if it is a send-as address. With `signature`,
+    /// its signature replaces the one in the body, as after a choice of the user.
+    pub fn set_from(&mut self, email: &str, signature: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.aliases.iter().position(|a| a.email.eq_ignore_ascii_case(email)) else {
+            return;
+        };
+        if self.from == Some(index) {
+            return;
+        }
+        self.from = Some(index);
+        if signature {
+            let signature = self.aliases[index].signature.clone().map(Signature::new);
+            self.editor
+                .update(cx, |editor, cx| editor.swap_signature(signature, cx));
+        }
+        cx.notify();
+    }
+
+    /// The From address.
+    #[cfg(test)]
+    pub fn from(&self) -> Option<&str> {
+        self.from.and_then(|index| self.aliases.get(index)).map(|a| a.email.as_str())
+    }
+
+    /// `⌘⇧F` or a click: open or close the list of the From addresses.
+    fn toggle_from(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.aliases.len() < 2 {
+            return;
+        }
+        match self.from_picker.take() {
+            Some(picker) => picker.close(window, cx),
+            None => self.from_picker = Some(from::Picker::open(self.from.unwrap_or(0), window, cx)),
+        }
+        cx.notify();
+    }
+
+    fn pick_from(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = self.from_picker.take() {
+            picker.close(window, cx);
+        }
+        if let Some(email) = self.aliases.get(index).map(|a| a.email.clone()) {
+            self.set_from(&email, true, cx);
+            cx.emit(ComposerEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    fn key_in_from_list(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.aliases.len();
+        match self.from_picker.as_mut().and_then(|picker| picker.key(key, count)) {
+            Some(from::Key::Pick(index)) => self.pick_from(index, window, cx),
+            Some(from::Key::Close) => {
+                if let Some(picker) = self.from_picker.take() {
+                    picker.close(window, cx);
+                }
+            }
+            Some(from::Key::Moved) | None => {}
+        }
+        cx.notify();
     }
 
     /// The signature arrived after the dialog opened.
@@ -742,7 +833,9 @@ impl Composer {
 
     /// Escape closes the innermost open thing, then the dialog.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popup.take().is_some() {
+        if let Some(picker) = self.from_picker.take() {
+            picker.close(window, cx);
+        } else if self.popup.take().is_some() {
             // The popup is closed.
         } else if self.link.take().is_some() {
             self.editor
@@ -798,7 +891,10 @@ impl Composer {
             Some(quote) => quote.embed(html),
             None => (html, Vec::new()),
         };
+        let (from, reply_address) = from::headers(self.from.and_then(|index| self.aliases.get(index)));
         Outgoing {
+            from,
+            reply_address,
             to: addresses(&self.fields[0]),
             cc: addresses(&self.fields[1]),
             bcc: addresses(&self.fields[2]),
@@ -820,6 +916,7 @@ impl Composer {
             "b" if shortcut => self.show(Field::Bcc, window, cx),
             "a" if shortcut => self.attach(window, cx),
             "d" if shortcut => self.discard(window, cx),
+            "f" if shortcut => self.toggle_from(window, cx),
             "enter"
                 if self
                     .confirm
@@ -872,7 +969,7 @@ pub(crate) fn parse_address(text: &str) -> Option<Recipient> {
     })
 }
 
-fn valid_email(email: &str) -> bool {
+pub(crate) fn valid_email(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
@@ -1074,6 +1171,53 @@ impl Composer {
             Some(popup) => div().flex().flex_col().child(row).child(popup),
             None => row,
         }
+    }
+
+    /// The From row, when the account has more than one send-as address.
+    fn render_from(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let alias = self.aliases.get(self.from?).filter(|_| self.aliases.len() > 1)?;
+        let row = div()
+            .flex()
+            .items_center()
+            .px(PADDING_X)
+            .py(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .w(LABEL_WIDTH)
+                    .h(CHIP_HEIGHT)
+                    .text_color(p.text_tertiary)
+                    .child("From"),
+            )
+            .child(
+                div().flex().min_w_0().ml(-BUTTON_PADDING).child(
+                    from::button("compose-from", alias, p)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_from(window, cx)))
+                        .test_support(),
+                ),
+            );
+        let Some(picker) = &self.from_picker else {
+            return Some(row);
+        };
+        let list = from::list(
+            "compose-from-list",
+            &self.aliases,
+            picker,
+            p,
+            cx,
+            Self::pick_from,
+            Self::key_in_from_list,
+        )
+        .test_support();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(row)
+                .child(div().flex().pl(PADDING_X + LABEL_WIDTH).pb(px(8.)).child(list)),
+        )
     }
 
     fn render_popup(&self, popup: &Popup, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1305,6 +1449,7 @@ impl Render for Composer {
             .pt(px(8.))
             .border_b_1()
             .border_color(p.border)
+            .children(self.render_from(p, cx))
             .children(
                 FIELDS
                     .into_iter()
@@ -1666,6 +1811,8 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             [ComposerEvent::Send(Outgoing {
+                from: None,
+                reply_address: None,
                 to: vec!["Ann Lee <ann@example.com>".into()],
                 cc: vec!["Cc Person <cc@example.com>".into()],
                 bcc: vec!["bcc@example.com".into()],
@@ -1757,6 +1904,69 @@ mod tests {
         press(cx, window, "cmd-shift-s");
         // A signature that arrives again does not come back.
         cx.update(|cx| composer.update(cx, |c, cx| c.set_signature(signature(), cx)));
+        assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+    }
+
+    #[gpui_kit::test]
+    fn the_from_address_and_its_signature(cx: &mut TestAppContext) {
+        let alias = |email: &str, name: &str, signature: Option<&str>| crate::gmail::Alias {
+            email: email.into(),
+            name: name.into(),
+            reply_to: (email == "team@example.com").then(|| "help@example.com".into()),
+            signature: signature.map(Into::into),
+            default: email == "me@example.com",
+            primary: email == "me@example.com",
+        };
+        let (window, composer, events) = open(cx, Some("<p>Me</p>"));
+        // One address: no From row.
+        cx.update(|cx| {
+            composer.update(cx, |c, cx| c.set_aliases(vec![alias("me@example.com", "Ann Lee", Some("<p>Me</p>"))], cx))
+        });
+        assert!(!shown(cx, window, "compose-from"));
+        let aliases = vec![
+            alias("me@example.com", "Ann Lee", Some("<p>Me</p>")),
+            alias("team@example.com", "Halden Team", Some("<p>Team</p>")),
+            alias("billing@example.com", "", None),
+        ];
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_aliases(aliases, cx)));
+        let from = |cx: &mut TestAppContext| cx.read(|cx| composer.read(cx).from().map(String::from));
+        assert_eq!(from(cx).as_deref(), Some("me@example.com"));
+        assert!(shown(cx, window, "compose-from"));
+
+        // The key opens the list, the arrows move, Enter chooses.
+        press(cx, window, "cmd-shift-f");
+        assert!(shown(cx, window, "compose-from-list"));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert!(!shown(cx, window, "compose-from-list"));
+        assert_eq!(from(cx).as_deref(), Some("team@example.com"));
+        // Escape closes the list and not the dialog.
+        press(cx, window, "cmd-shift-f");
+        press(cx, window, "escape");
+        assert!(!shown(cx, window, "compose-from-list"));
+        assert!(events.borrow().is_empty());
+
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = match events.borrow().last() {
+            Some(ComposerEvent::Send(message)) => message.clone(),
+            other => panic!("no send: {other:?}"),
+        };
+        assert_eq!(sent.from.as_deref(), Some("Halden Team <team@example.com>"));
+        assert_eq!(sent.reply_address.as_deref(), Some("help@example.com"));
+        assert!(sent.html.contains("<p>Team</p>") && !sent.html.contains("<p>Me</p>"), "{}", sent.html);
+
+        // An address without a signature, then a signature that the user removed.
+        let editor = cx.read(|cx| composer.read(cx).editor.clone());
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_from("billing@example.com", true, cx)));
+        assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_from("me@example.com", true, cx)));
+        assert!(cx.read(|cx| editor.read(cx).has_signature()));
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        press(cx, window, "cmd-shift-s");
+        assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_from("team@example.com", true, cx)));
         assert!(!cx.read(|cx| editor.read(cx).has_signature()));
     }
 }
