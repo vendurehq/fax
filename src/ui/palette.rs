@@ -116,6 +116,7 @@ impl Fax {
             || self.setup.jev_is_open()
             || self.setup_file_is_open()
             || self.scheduled.covers()
+            || self.feedback.is_open()
             || self.discard_asked();
         if covered || self.gmail.is_none() {
             return false;
@@ -1217,6 +1218,26 @@ mod tests {
         cx.run_until_parked();
         keys(cx, window, "cmd-k");
         cx.read(|cx| assert!(!fax.read(cx).palette.is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_and_the_feedback_dialog_never_show_together(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        // The feedback dialog closes the palette.
+        keys(cx, window, "cmd-k");
+        keys(cx, window, "cmd-shift-i");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.palette.is_open());
+            assert!(fax.feedback.is_open());
+        });
+        // The palette does not open over the feedback dialog.
+        keys(cx, window, "cmd-k");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.palette.is_open());
+            assert!(fax.feedback.is_open());
+        });
     }
 
     #[gpui_kit::test]
