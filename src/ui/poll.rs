@@ -388,11 +388,8 @@ mod tests {
         });
     }
 
-    /// Lane X (`fix/bulk-delete-list`) corrects this: a list that arrives while an
-    /// action waits for Gmail puts the thread back. Remove `ignore` when that fix is
-    /// on `main`.
+    /// A list that arrives while an action waits for Gmail does not put the thread back.
     #[gpui_kit::test]
-    #[ignore = "needs the fix of fix/bulk-delete-list"]
     fn a_thread_that_an_action_took_out_does_not_come_back_with_a_check(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, false);
         with(cx, window, &fax, |fax, window, cx| {
