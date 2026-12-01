@@ -1,0 +1,79 @@
+# Writing
+
+## Editor
+
+The body of a new message and the reply box are one editor: a web view with an editable page. Your signature is part of that page. You can edit it there, and the mail has it as you edited it. The page has these rules:
+
+- The page has no script source. Only the editor script of the app runs. A Content-Security-Policy blocks all other script and all network loads except `https:` images and data URLs.
+- Nothing in the page can navigate it or open a window.
+- The editor removes script, frames, forms, event attributes and unsafe links from the signature and from pasted HTML. Pasted HTML also loses its styles.
+- The fonts are part of the app.
+
+## New messages
+
+Press `c` or click the pen icon to write a new message.
+
+- **Recipients.** Type an address in To. A comma, a semicolon, Enter or Tab turns it into a chip. A pasted list of addresses becomes several chips. Backspace in an empty field removes the last chip. An invalid address stays as red text, and Fax does not send while it is there. Click Cc or Bcc at the end of the To row to show those fields.
+- **Contacts.** While you type, Fax suggests up to 6 contacts. It reads them from the To, Cc and Bcc headers of your 200 newest sent messages and saves them in `~/Library/Caches/fax/contacts.json`. A start loads that file, so suggestions work at once. Once a day, Fax reads only the sent mail since the last refresh, up to 500 messages, the oldest first. A refresh that has more to read continues the next day. The first build takes about 200 requests at 2.5 per second, so it needs about 90 seconds after the first sign-in. Sign-out deletes the file. Arrow keys select a suggestion. Enter or Tab adds it.
+- **Markdown.** Markdown that you type becomes formatting: `**bold**` or `__bold__`, `*italic*` or `_italic_`, `` `code` ``, `[text](url)` links, `#` headings, `-` and `1.` lists, `>` quotes and ```` ``` ```` code blocks. `⌘B`, `⌘I` and `⌘K` also format. Fax sends the body as HTML with a plain-text alternative. An underscore in a word, as in `snake_case`, stays as text.
+- **Signature.** Fax reads your default Gmail signature and puts it at the end of the body. In dark mode, it is on a white card. Press `⌘⇧S`, or select it and delete it, to leave it out of this message. If the signature loads after you opened the message, Fax adds it at the end, but not after you removed it. The sent mail has the signature HTML as you left it. The plain-text part has the signature as lines of text, with each link as `text (url)`.
+- **Attachments.** Click the paperclip in the footer, press `⌘⇧A` or drop files on the message to attach them. Each file shows as a chip below the body, with its name, its size and a remove button. Tab goes from chip to chip, and Backspace removes the chip that has the focus. Fax reads a file at the send, not at attach. If the file changed or is gone, Fax does not send and names the file. Links, folders and files that Fax cannot read are refused with a message. Gmail sends at most 25 MB of files in one message, and the raw message must be below 35 MiB. Above the limit, Fax says so before the send. Share large files from Google Drive in Gmail web. The mail has only the file name, never its folder.
+- **Send and close.** The message stays open until Gmail accepts it, so a failed send loses nothing. When you close a message that has content, Fax saves it as a draft. See [Drafts](#drafts).
+
+The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. The reply box takes files as the composer does, with its own paperclip, `⌘⇧A` and drop. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
+
+## From address
+
+If your Gmail account has more than one send-as address, the composer has a From row above To, and the reply box has the From address next to its paperclip. Click it or press `⌘⇧F` to choose another address. Up, Down and Enter move in the list, and Escape closes it.
+
+- **Which address.** A new message starts with the default address of Gmail. A reply, a reply all and a forward start with the first of your addresses in the From, To or Cc of the message that they answer, else with the default address. A draft keeps its From address when it is one of your send-as addresses.
+- **Signature.** Each address has its own Gmail signature. A change of the address replaces the signature, unless you edited it. A signature that you removed with `⌘⇧S` does not come back.
+- **Headers.** The mail has `From: "Name" <address>` with the display name of the address, and `Reply-To` when the address has a reply-to address in Gmail. Fax removes line breaks from both headers, as from To and Cc.
+- **Addresses that are not ready.** Fax shows only the addresses that Gmail verified.
+- **Quota.** Fax reads the addresses and their signatures with one `settings.sendAs.list` request (1 unit) at the start.
+
+## Reply all and forward
+
+Each message of an open thread has reply, reply all and forward links next to its date. The thread header has the same buttons for the newest message. `r` and the reply box answer the newest message. The other answers open the composer, where you can change the recipients. Each link has a random token of the page, as the attachment rows have. A link, a form or a refresh in the mail does not know it, so it cannot open a composer.
+
+- **Reply all** puts the sender, or the Reply-To address, and the other To addresses in To, and the Cc addresses in Cc. Your address and duplicates are removed. An answer to your own message goes to its To and Cc.
+- **Forward** has empty recipients and the subject `Fwd: …`. The original follows the header block "Forwarded message" with From, Date, Subject, To and Cc. The attachments of the original are chips that you can remove. Their bytes load in the background, and the footer says "Loading n attachments…" until they are there. Fax does not send before. A file that did not load must be removed before the send. A reply does not carry the attachments.
+- **Thread.** Each answer and each forward stays in the thread. It has the thread id, `In-Reply-To` and `References` of the message that it answers.
+- **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL. A `cid:` image of the original that the mail view showed is in the quote, and goes with the answer as an inline part with its `Content-ID`. If you remove the image or the quote, the part is not sent.
+- **Partial thread.** While the bodies of the thread load, the composer says "Loading the original…" and does not send.
+
+## Drafts
+
+Fax saves each new message, each answer and the text of the reply box as a Gmail draft. Gmail web and the Gmail apps show the same drafts, and Fax shows the drafts that you wrote there.
+
+- **Autosave.** Fax saves 3 seconds after you stop to type, and at most each 30 seconds while you type. It also saves when you close the message or open another thread. The first save creates the draft (`drafts.create`). Each next save replaces it (`drafts.update`). Fax saves nothing for an empty message, for a message that you did not change, or when nothing changed since the last save.
+- **States.** The footer says "Saving…", "Saved", or "Not saved. Retry in N s". A failed save tries again after 5, 15 and 30 seconds, then each minute. When Fax does not know if Gmail created the draft, it looks for the draft before it creates one again. So a failed save does not make a second draft.
+- **Send.** A send waits for a save that runs. Then Fax sends the draft with its final content (`drafts.send`), and Gmail removes the draft.
+- **Drafts view.** The sidebar has Drafts with the count of your drafts. A row shows the recipients and the subject. Enter or a click opens the draft in the composer, or in the reply box of its thread when it is a reply. In a thread, a draft shows in red with "Edit draft". A draft changes no answer, no read mark and no triage. Jev does not sort a thread that has only drafts.
+- **Discard.** Press `⌘⇧D` or click the trash button in the footer of the composer. In the Drafts view, press `#` or click the trash button of a row. A selection discards each selected draft. Fax asks first, and the prompt says that Gmail deletes the draft permanently. `drafts.delete` is the only call in Fax that deletes mail permanently. There is no Undo.
+- **Round trip.** A draft keeps the recipients, the subject, the text with its format, the signature as you edited it, the quote and its open or closed state, and the files. A private header `X-Fax-Draft` keeps the state that Gmail does not have. A sent mail does not have this header. A draft from Gmail web goes through the clean step of pasted HTML. If it has formats that the editor does not keep, such as colors, tables or images in the text, the footer says what a save loses.
+- **Conflicts.** Before each update, Fax compares the draft in Gmail with the last version that it saved. If you changed the draft in another app, Fax asks: open the Gmail version, or keep yours. If the draft was sent or discarded in another app, Fax offers to save your text as a new draft.
+- **Quota.** The first save costs 10 units. Each next save costs 20: 5 for a list and 15 for the update. One hour of continuous writing costs about 2,400 units, far below the limit of 6,000 units per minute. Each update uploads the files again. Open costs 20 units. The count costs 1 unit at each sync.
+
+## Undo Send
+
+After `⌘↵`, Fax holds the message for 10 seconds before it sends it. A notice says "Sending…". Press `z` or click **Undo** to stop the send: the message opens again in the composer, with its recipients, text, signature, quote and files.
+
+- **Setting.** In the settings (`⌘,`), choose Off, 5, 10, 20 or 30 seconds. Fax writes `"undo_send_seconds"` to `config.json`. Off sends at once, as before.
+- **The message is safe.** At `⌘↵`, Fax saves the message as a Gmail draft (`drafts.create` or `drafts.update`). At the end of the hold, it sends that draft (`drafts.send`). Gmail web and the phone show the draft in Drafts while the hold runs.
+- **Quit in the hold.** Fax never sends after it closed. The message stays a draft. `~/Library/Application Support/fax/held.json` keeps the draft id and the time of each held message, with mode 0600 and no subject, address or text. At the next start, a notice says that the message was not sent, and `o` opens Drafts. Sign-out deletes the file.
+- **Failed send.** The draft stays. The notice says "Not sent. The message is in Drafts", and `o` or **Open** opens the message again.
+- **Why in Fax.** The Gmail API has no method to take back a sent message. So the hold is in Fax only, as in Gmail web, where it is in the browser.
+- **Quota.** The save costs 10 units, or 20 for a draft that exists (5 for a list and 15 for the update). The send costs 100. Undo costs nothing.
+
+## Send later
+
+Press `⌘⇧↵` or click **Send later** next to Send, in the composer or in the reply box. Choose "Tomorrow morning" (08:00), "This afternoon" (13:00, before 13:00 only), "Monday morning" (08:00), or type a date and time as `YYYY-MM-DD HH:MM`. The time is in the time zone of the Mac, and the picker shows the zone. A time in the past is not possible. A notice says "Scheduled for …", and `z` or **Undo** cancels the schedule.
+
+- **The message is a Gmail draft.** Fax saves the message as a draft and keeps the draft id, the time and the From address in `~/Library/Application Support/fax/scheduled.json`, with mode 0600 and no subject, recipient or text. Sign-out deletes the file.
+- **Fax sends it.** The Gmail API has no scheduled send. When the time comes and Fax is open, Fax reads the draft (`drafts.get`) and sends it (`drafts.send`). Gmail web and the phone show the message as a draft, not as scheduled.
+- **Changed elsewhere.** If you changed, sent or discarded the draft in another app after you scheduled it, Fax does not send it. A notice says "A scheduled message changed in a different client. It was not sent.", and `o` or **Open** opens the draft.
+- **Late.** At the start and after the Mac wakes from sleep, Fax sends a message that is late by 15 minutes or less, and the notice says the real time. For a message that is later, Fax asks: send now (`s`), change the time (`t`), or keep as a draft (`d`).
+- **Scheduled view.** The sidebar shows Scheduled with the count when a message is scheduled. A row shows the recipient, the subject and the time. `↵` opens the message in the composer and cancels the schedule, as in Gmail web. `t` changes the time, `s` sends now, and `⌫` cancels the schedule. The message then stays a draft.
+- **No double send.** Fax marks a message as sending before the request. If it does not know if Gmail sent it, it reads the draft before it tries again. A sent draft is gone from Gmail, so Fax does not send it two times.
+- **Quota.** The schedule costs the save of the draft: 10 units, or 20 for a draft that exists. The send costs 160: 60 for `drafts.get` and 100 for `drafts.send`. The Scheduled view reads each message once, for 60 units.
