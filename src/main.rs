@@ -13,6 +13,7 @@ mod gmail;
 mod hold;
 mod jev;
 mod mail_html;
+mod mail_quote;
 mod markdown;
 mod mime;
 mod net;

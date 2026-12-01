@@ -33,6 +33,7 @@ mod search;
 mod select;
 mod setup;
 mod smart;
+mod thread;
 mod undo_send;
 mod update;
 
@@ -52,6 +53,7 @@ const FEATURES: &[&[Scene]] = &[
     select::SCENES,
     setup::SCENES,
     smart::SCENES,
+    thread::SCENES,
     undo_send::SCENES,
     update::SCENES,
 ];
@@ -81,6 +83,12 @@ pub enum Step {
     /// A capture with another result fails. Write `check || value` to see
     /// the value in the failure.
     Expect(&'static str),
+    /// A JavaScript expression in the mail view that must give `true` within
+    /// five seconds and then stay `true` for one second. `R` is the shadow
+    /// root of the first mail. The mail view has JavaScript off for the mail,
+    /// but a script of the app runs. Captures only: the tests have no web
+    /// view.
+    Page(&'static str),
     /// The next parts that the open editor sends must be those of this
     /// Markdown (`markdown.rs`) and of the signature (`signature.rs`). A
     /// capture with other parts fails.
@@ -295,6 +303,13 @@ impl Fax {
                             checks.fail(format!("step {}: `{script}` gave {result}", index + 1));
                         }
                     }
+                    Page(script) => {
+                        if let Some(result) = page(&this, script, &draw, cx).await?
+                            && result != "true"
+                        {
+                            checks.fail(format!("step {}: `{script}` gave {result}", index + 1));
+                        }
+                    }
                     // A composer that closes saves first. The draft opens after a request.
                     OpenDraft(_) => {
                         while this.read_with(cx, |fax, _| fax.compose.is_some())? {
@@ -415,7 +430,7 @@ fn play(
         }
         OpenDraft(id) => this.update(cx, |fax, cx| fax.open_draft(Some((*id).into()), None, window, cx))?,
         Do(step) => this.update(cx, |fax, cx| step.play(fax, window, cx))?,
-        Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
+        Native(_) | Expect(_) | Page(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())
 }
@@ -547,6 +562,61 @@ async fn expect(
         }
         if start.elapsed() > Duration::from_secs(5) {
             return Ok(Some("no result".into()));
+        }
+        cx.background_executor().timer(FRAME).await;
+        draw();
+    }
+}
+
+/// Evaluate `script` in the mail view until it gives `true`, and then for one
+/// second more. The result is `true`, the first other result after a `true`,
+/// or the last result after five seconds. `None` without a mail view.
+async fn page(
+    this: &WeakEntity<Fax>,
+    script: &str,
+    draw: &impl Fn(),
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<String>> {
+    let script = format!(
+        "(() => {{ const R = document.querySelector('.html > div')?.shadowRoot; return ({script}); }})()"
+    );
+    let start = Instant::now();
+    let mut held: Option<Instant> = None;
+    let mut last;
+    loop {
+        let result = Arc::new(Mutex::new(None));
+        let started = this.read_with(cx, |fax, cx| {
+            let result = result.clone();
+            let web = fax.web.as_ref()?;
+            web.read(cx)
+                .raw()
+                .evaluate_script_with_callback(&script, move |value| {
+                    *result.lock().unwrap() = Some(value)
+                })
+                .ok()
+        })?;
+        if started.is_none() {
+            return Ok(None);
+        }
+        // A page that loads can drop a script. Then the next one goes.
+        let asked = Instant::now();
+        last = "no result".into();
+        while asked.elapsed() < Duration::from_secs(1) {
+            if let Some(value) = result.lock().unwrap().take() {
+                last = value;
+                break;
+            }
+            cx.background_executor().timer(FRAME).await;
+            draw();
+        }
+        match (last == "true", held) {
+            (true, None) => held = Some(Instant::now()),
+            (true, Some(since)) if since.elapsed() > Duration::from_secs(1) => {
+                return Ok(Some(last));
+            }
+            (false, Some(_)) => return Ok(Some(last)),
+            (false, None) if start.elapsed() > Duration::from_secs(5) => return Ok(Some(last)),
+            _ => {}
         }
         cx.background_executor().timer(FRAME).await;
         draw();

@@ -271,6 +271,113 @@ const SALE: &str = r#"<div style="font-family:Helvetica,Arial,sans-serif;text-al
 
 /// `count` older inbox threads, newest first, older than each thread of `fixture`.
 /// They fill the pages after the first one.
+/// Replies with quotes, as Gmail, Apple Mail and Outlook write them. The view
+/// hides the trailing quote of each reply.
+const VENUE_ASK: &str = r##"<div dir="ltr">Hi Alex,<br><br>For the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?<br><br>Theo</div>"##;
+const VENUE_REPLY: &str = r##"<div dir="ltr">The library. It has a projector and quiet rooms for the breakout groups.<br><br>Alex</div><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, 3 Nov 2026 at 10:12, Theo Brandt &lt;theo.brandt@example.com&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">Hi Alex,<br><br>For the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?<br><br>Theo</div></blockquote></div>"##;
+const VENUE_DONE: &str = r##"<div dir="ltr">Good choice. I booked the library for 12 March, from 9:00 to 17:00. The catering comes at noon.<br><br>Theo</div><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">On Mon, 3 Nov 2026 at 11:40, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">The library. It has a projector and quiet rooms for the breakout groups.<br><br>Alex</div><br><div class="gmail_quote"><div dir="ltr" class="gmail_attr">On Mon, 3 Nov 2026 at 10:12, Theo Brandt &lt;theo.brandt@example.com&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex"><div dir="ltr">Hi Alex,<br><br>For the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?<br><br>Theo</div></blockquote></div></blockquote></div>"##;
+const PHOTOS_REPLY: &str = r##"<body style="overflow-wrap: break-word; -webkit-nbsp-mode: space; line-break: after-white-space;">Thanks, they look great. I will use two of them in the report.<div><br></div><div>Lena<br><div><br><blockquote type="cite"><div>On 4 Nov 2026, at 14:05, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:</div><br class="Apple-interchange-newline"><div><div>Hi Lena,</div><div><br></div><div>Here are the photos from the kickoff. Use what you like.</div><div><br></div><div>Alex</div></div></blockquote></div><br></div></body>"##;
+const BUDGET_REPLY: &str = r##"<div class="elementToProof" style="font-family:Aptos,Calibri,Helvetica,sans-serif;font-size:12pt;color:rgb(0,0,0)">Approved. Please book the hours on project 4471.</div><div class="elementToProof" style="font-family:Aptos,Calibri,Helvetica,sans-serif;font-size:12pt;color:rgb(0,0,0)"><br>Marco</div><div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1"><div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" style="font-size:11pt" color="#000000"><b>From:</b> Alex Morgan &lt;alex.morgan@example.com&gt;<br><b>Sent:</b> Wednesday, 5 November 2026 09:30<br><b>To:</b> Marco Anand &lt;marco.anand@example.com&gt;<br><b>Subject:</b> Budget for Q1</font><div>&nbsp;</div></div><div><div>Hi Marco,</div><div><br></div><div>Can you approve 40 hours for the design work in Q1?</div><div><br></div><div>Alex</div></div>"##;
+const CHAIRS_FORWARD: &str = r##"<div dir="ltr">Alex, this is the offer that I mentioned. What do you think?<br><br>Theo<br><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">---------- Forwarded message ---------<br>From: <strong class="gmail_sendername" dir="auto">Seatwell Sales</strong> <span dir="auto">&lt;sales@example.com&gt;</span><br>Date: Mon, 10 Nov 2026 at 08:15<br>Subject: Offer for the new office chairs<br>To: &lt;theo.brandt@example.com&gt;<br></div><br><br><div>Dear Theo,<br><br>Twelve chairs of the model Arc cost 3,480 EUR, with delivery in two weeks.<br><br>Seatwell Sales</div></div></div>"##;
+
+/// A mail that tries to leave the mail view, load remote content and run
+/// script. The check scene `check-mail-view` uses it.
+const HOSTILE: &str = r##"<p id="lead">This mail tries to leave the mail view.</p>
+<meta http-equiv="refresh" content="0;url=data:text/html,HIJACK">
+<link rel="stylesheet" href="data:text/css,%23csp%7Bcolor:rgb(255,0,0)%7D">
+<p id="csp">This text is not red.</p>
+<p><a id="data-link" href="data:text/html,HIJACK">A data link</a> <a id="blank-link" href="about:blank">A blank link</a> <a id="file-link" href="file:///etc/hosts">A file link</a></p>
+<img id="remote" src="https://example.com/pixel.png" width="8" height="8" alt="">
+<img id="handler" src="cid:missing@example.com" onerror="document.title='HIJACK'" alt="">
+<img id="cid" src="cid:logo@example.com" alt="">
+<script>document.title = 'HIJACK'</script>
+<div class="gmail_quote">On Mon, 3 Nov 2026 at 09:00, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:<br><blockquote class="gmail_quote">Earlier text of the thread.</blockquote></div>"##;
+
+/// The thread of `HOSTILE`, archived.
+pub fn hostile() -> Thread {
+    let mut hostile = thread(
+        "hostile",
+        &[],
+        vec![Mail {
+            html: Some(HOSTILE),
+            ..mail(
+                ("Mallory Test", "mallory@example.com"),
+                "A mail that tries to leave the mail view",
+                at(40, 9, 0),
+                "This mail tries to leave the mail view.",
+            )
+        }
+        .with(vec![Attachment {
+            content_id: Some("logo@example.com".into()),
+            inline: true,
+            ..local("1", "logo.png", "image/png", logo())
+        }])],
+    );
+    hostile.messages[0].label_ids.retain(|label| label != "INBOX");
+    hostile
+}
+
+/// An archived thread with a body of about 3 MB and one inline image of
+/// about 4.9 MB. Its page is a `data:` URL of about 12.7 MB. The check scene
+/// `check-mail-large` uses it.
+pub fn large() -> Thread {
+    large_mail("large", 1)
+}
+
+/// An archived thread with a body of about 3 MB and four inline images of
+/// about 4.9 MB each: the most images that the mail view shows
+/// (`attachments::MAX_IMAGES`). As a `data:` URL, its page has about 38.9 MB.
+/// The check scene `check-mail-huge` uses it.
+pub fn huge() -> Thread {
+    large_mail("huge", 4)
+}
+
+/// A thread with a body of about 3 MB and `images` inline images of about
+/// 4.9 MB each. Each image is the logo, with bytes after its end.
+fn large_mail(id: &str, images: usize) -> Thread {
+    let mut html = String::new();
+    for image in 0..images {
+        html.push_str(&format!("<img src=\"cid:large-{image}@example.com\" alt=\"\">"));
+    }
+    let mut paragraph = 0;
+    while html.len() < 3_000_000 {
+        paragraph += 1;
+        html.push_str(&format!(
+            "<p>Paragraph {paragraph} of the large test mail. The text is invented.</p>"
+        ));
+    }
+    html.push_str("<p id=\"end\">The end of the large test mail.</p>");
+    let image = || {
+        let mut bytes = logo();
+        bytes.resize(4_900_000, b'.');
+        bytes
+    };
+    let mut large = thread(
+        id,
+        &[],
+        vec![
+            mail(
+                ("Pat Example", "pat@example.com"),
+                "A large mail",
+                at(41, 9, 0),
+                "A large mail.",
+            )
+            .with(
+                (0..images)
+                    .map(|index| Attachment {
+                        content_id: Some(format!("large-{index}@example.com")),
+                        inline: true,
+                        ..local(&index.to_string(), "large.png", "image/png", image())
+                    })
+                    .collect(),
+            ),
+        ],
+    );
+    large.messages[0].html = Some(html);
+    large.messages[0].label_ids.retain(|label| label != "INBOX");
+    large
+}
+
 pub fn older(count: usize) -> Vec<Thread> {
     const SENDERS: [(&str, &str); 4] = [
         ("Marco Anand", "marco.anand@example.com"),
@@ -532,6 +639,96 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
             message.label_ids.retain(|label| label != "INBOX");
         }
         threads.push(archived);
+    }
+    // Archived threads with quotes, for the scenes of the thread view.
+    let html = |html: &'static str, m: Mail| Mail { html: Some(html), ..m };
+    let theo = ("Theo Brandt", "theo.brandt@example.com");
+    let lena = ("Lena Fischer", "lena.fischer@example.com");
+    let marco = ("Marco Anand", "marco.anand@example.com");
+    let priya = ("Priya Nair", "priya.nair@example.com");
+    let andres = ("Andrés Molina", "andres.molina@example.com");
+    for mut quoted in [
+        thread(
+            "q-gmail",
+            &[],
+            vec![
+                html(VENUE_ASK, mail(theo, "Venue for the spring workshop", at(28, 10, 12),
+                    "Hi Alex,\n\nFor the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?\n\nTheo")),
+                html(VENUE_REPLY, mail(ALEX, "Re: Venue for the spring workshop", at(28, 11, 40),
+                    "The library. It has a projector and quiet rooms for the breakout groups.\n\nAlex\n\n\
+On Mon, 3 Nov 2026 at 10:12, Theo Brandt <theo.brandt@example.com> wrote:\n> Hi Alex,\n>\n> For the spring workshop we have two venues.")),
+                html(VENUE_DONE, mail(theo, "Re: Venue for the spring workshop", at(27, 9, 5),
+                    "Good choice. I booked the library for 12 March, from 9:00 to 17:00. The catering comes at noon.\n\nTheo\n\n\
+On Mon, 3 Nov 2026 at 11:40, Alex Morgan <alex.morgan@example.com> wrote:\n> The library.")),
+            ],
+        ),
+        thread(
+            "q-apple",
+            &[],
+            vec![
+                mail(ALEX, "Photos from the kickoff", at(29, 14, 5),
+                    "Hi Lena,\n\nHere are the photos from the kickoff. Use what you like.\n\nAlex"),
+                html(PHOTOS_REPLY, mail(lena, "Re: Photos from the kickoff", at(29, 16, 30),
+                    "Thanks, they look great. I will use two of them in the report.\n\nLena\n\n\
+On 4 Nov 2026, at 14:05, Alex Morgan <alex.morgan@example.com> wrote:\n\n> Hi Lena,")),
+            ],
+        ),
+        thread(
+            "q-outlook",
+            &[],
+            vec![
+                mail(ALEX, "Budget for Q1", at(30, 9, 30),
+                    "Hi Marco,\n\nCan you approve 40 hours for the design work in Q1?\n\nAlex"),
+                html(BUDGET_REPLY, mail(marco, "RE: Budget for Q1", at(30, 13, 2),
+                    "Approved. Please book the hours on project 4471.\n\nMarco\n\n\
+________________________________\nFrom: Alex Morgan <alex.morgan@example.com>\nSent: Wednesday, 5 November 2026 09:30")),
+            ],
+        ),
+        thread(
+            "q-plain",
+            &[],
+            vec![
+                mail(priya, "Design critique on Tuesday?", at(31, 11, 20),
+                    "Hi Alex,\n\nCan we move the design critique to Tuesday? Thursday is full.\n\nPriya"),
+                mail(ALEX, "Re: Design critique on Tuesday?", at(31, 12, 2),
+                    "Tuesday at 15:00 works for me.\n\nAlex\n\n\
+On Thu, 6 Nov 2026 at 11:20, Priya Nair <priya.nair@example.com> wrote:\n\
+> Hi Alex,\n>\n> Can we move the design critique to Tuesday? Thursday is full.\n>\n> Priya\n"),
+                mail(priya, "Re: Design critique on Tuesday?", at(31, 12, 30),
+                    "Great, I sent the invite for Tuesday at 15:00.\n\nPriya\n\n\
+On Thu, 6 Nov 2026 at 12:02, Alex Morgan <alex.morgan@example.com> wrote:\n\
+> Tuesday at 15:00 works for me.\n>\n> Alex\n>\n\
+> On Thu, 6 Nov 2026 at 11:20, Priya Nair <priya.nair@example.com> wrote:\n\
+>> Hi Alex,\n>>\n>> Can we move the design critique to Tuesday? Thursday is full.\n>>\n>> Priya\n"),
+            ],
+        ),
+        thread(
+            "q-inline",
+            &[],
+            vec![
+                mail(ALEX, "Three questions about the shop launch", at(32, 9, 0),
+                    "Hi Andrés,\n\nThree questions about the shop launch:\n\n1. Is the payment provider live?\n\
+2. Who writes the product texts?\n3. Can we launch on 15 January?\n\nAlex"),
+                mail(andres, "Re: Three questions about the shop launch", at(32, 10, 45),
+                    "On Fri, 7 Nov 2026 at 09:00, Alex Morgan <alex.morgan@example.com> wrote:\n\
+> 1. Is the payment provider live?\n\nYes, since Monday.\n\n\
+> 2. Who writes the product texts?\n\nAnna Lindqvist. She sends the first ten on Friday.\n\n\
+> 3. Can we launch on 15 January?\n\nYes, if the texts are ready by the 10th.\n\nAndrés"),
+            ],
+        ),
+        thread(
+            "q-forward",
+            &[],
+            vec![html(CHAIRS_FORWARD, mail(theo, "Fwd: Offer for the new office chairs", at(33, 8, 40),
+                "Alex, this is the offer that I mentioned. What do you think?\n\nTheo\n\n\
+---------- Forwarded message ---------\nFrom: Seatwell Sales <sales@example.com>\n\n\
+Dear Theo,\n\nTwelve chairs of the model Arc cost 3,480 EUR, with delivery in two weeks."))],
+        ),
+    ] {
+        for message in &mut quoted.messages {
+            message.label_ids.retain(|label| label != "INBOX");
+        }
+        threads.push(quoted);
     }
     // Trash and Spam. The inbox does not show them.
     for (id, label, from, subject, days, body) in [

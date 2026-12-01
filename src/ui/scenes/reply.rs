@@ -2,15 +2,16 @@
 
 use super::*;
 
-/// Follow a link of the mail view, as a click on it does: a control of a
-/// message header, such as `reply-all/contract-0`. The step adds the
-/// scheme and the token of the page.
-struct Link(&'static str);
+/// Follow a link of the mail view, as a click on it does: a control such as
+/// `reply-all/contract-0`, `expand/contract-0`, `collapse/contract-2` or
+/// `quote/q-gmail-2`. The step adds the scheme and the token of the page.
+pub(super) struct Link(pub(super) &'static str);
 
 impl Act for Link {
     fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
         let url = format!("fax:{}/{}", fax.files.token, self.0);
         fax.mail_link(&url, window, cx);
+        fax.fold_link(&url, cx);
     }
 }
 
