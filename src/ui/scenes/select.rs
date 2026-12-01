@@ -25,6 +25,11 @@ pub const SCENES: &[Scene] = &[
         steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("e")],
     },
     Scene {
+        name: "select-delete",
+        about: "Four selected threads in two sections moved to Trash with `#`, and the notice with Undo",
+        steps: &[Open("contract"), Press("x"), Press("shift-j"), Press("shift-j"), Press("shift-j"), Press("#")],
+    },
+    Scene {
         name: "select-all-mail",
         about: "All Mail with each row selected with `⌘A`, and actions off with their reason",
         steps: &[Do(&AllMail), Press("cmd-a")],

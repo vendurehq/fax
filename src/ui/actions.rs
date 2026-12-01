@@ -2,6 +2,7 @@
 //! changes the local data at once and sends its requests in the background. The
 //! notice at the bottom of the window can undo the last one.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -198,7 +199,8 @@ pub(super) struct Done {
     before: Thread,
     /// The meta entry before the action: `Some(bodies)`, or `None` for no entry.
     bodies: Option<bool>,
-    epoch: u64,
+    /// The view in which the action took the thread out of the list.
+    source: Source,
     pub(super) status: Status,
     /// The user undid the action. The inverse requests go when the action is done.
     undone: bool,
@@ -271,7 +273,7 @@ impl Fax {
             index: at,
             before: self.threads[index].clone(),
             bodies: self.meta.get(id).map(|meta| meta.bodies),
-            epoch: self.epoch,
+            source: self.loaded.clone(),
             status: Status::Running,
             undone: false,
             leaves_inbox: plan.leaves_inbox,
@@ -293,6 +295,34 @@ impl Fax {
             Kind::Label(label) => self.label(label).map(|l| l.name.clone()).unwrap_or_default(),
             _ => String::new(),
         }
+    }
+
+    /// Remove from a new list of the open view each thread that an action took out of
+    /// the view while Gmail has not done the action yet. Gmail lists such a thread until
+    /// its request goes, and a sync holds the requests of a bulk action.
+    pub(super) fn hold_out(&self, listed: Vec<ThreadRef>) -> Vec<ThreadRef> {
+        let running = self
+            .actions
+            .values()
+            .filter(|done| done.status == Status::Running)
+            .map(|done| done.thread.as_str());
+        let bulks = self.bulks.values().flat_map(|bulk| bulk.threads());
+        let waiting: HashSet<&str> = running
+            .chain(bulks.filter(|(_, waiting)| *waiting).map(|(id, _)| id))
+            .collect();
+        let out = |id: &str| {
+            let stored = self.store.get(id).map(|stored| &stored.thread);
+            let thread = self.threads.iter().find(|t| t.id == id).or(stored);
+            waiting.contains(id) && thread.is_some_and(|t| !in_view(t, &self.loaded))
+        };
+        listed.into_iter().filter(|r| !out(&r.id)).collect()
+    }
+
+    /// The threads of the actions that run, and of the action that the notice can undo.
+    pub(super) fn acted(&self) -> Vec<String> {
+        let single = self.actions.values().map(|done| done.thread.as_str());
+        let bulks = self.bulks.values().flat_map(|bulk| bulk.threads()).map(|(id, _)| id);
+        single.chain(bulks).map(str::to_string).collect()
     }
 
     /// Change the local data of a thread, in the view and in the store, and mark it as
@@ -427,7 +457,8 @@ impl Fax {
     }
 
     /// Put the thread back as it was before the action. When it left the list, it goes
-    /// back to its place, unless a sync replaced the list since then.
+    /// back to its place, unless the user opened another view since then. A sync while
+    /// the action ran did not list it again (`hold_out`).
     pub(super) fn revert(&mut self, done: &Done) {
         if done.leaves_inbox {
             self.removed.lock().unwrap().remove(&done.thread);
@@ -436,7 +467,7 @@ impl Fax {
         // The store and the fixture take the change too. They are not lists that a
         // sync replaces. A listed thread whose data went loads again as Gmail has it.
         self.edit(&done.thread, &done.undo);
-        if listed || done.epoch != self.epoch {
+        if listed || done.source != self.loaded {
             return;
         }
         self.store.remove(&done.thread);
@@ -450,6 +481,10 @@ impl Fax {
         }]);
         if done.bodies.is_none() {
             self.meta.remove(&done.thread);
+        }
+        // A sync since the action took the triage of the thread out of the view.
+        if let Some(triage) = self.cache.get(&done.thread, &done.before.last().id) {
+            self.triage.insert(done.thread.clone(), triage);
         }
     }
 
