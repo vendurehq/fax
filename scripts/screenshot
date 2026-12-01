@@ -32,7 +32,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --quiet --manifest-path "$root/Cargo.toml" || exit 1
 bin="$root/target/debug/fax-mail"
-[ "$scenes" = " all" ] && scenes=$("$bin" --scenes)
+[ "$scenes" = " all" ] && scenes=$("$bin" --scenes | cut -f1)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 log=$(mktemp)

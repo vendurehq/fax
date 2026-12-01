@@ -1,0 +1,42 @@
+//! Updates. Demo mode sends no request: a check offers the next minor version.
+
+use super::*;
+
+/// Show the update notice in this state: `installing`, `installed`, or
+/// `link` for an update that Fax cannot install. Nothing is downloaded or
+/// written.
+struct Update(&'static str);
+
+impl Act for Update {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.demo_update(self.0, cx);
+    }
+}
+
+pub const SCENES: &[Scene] = &[
+    Scene {
+        name: "update",
+        about: "A check with `⌘⇧U` found a newer version: the notice in the sidebar",
+        steps: &[Open("contract"), Press("cmd-shift-u")],
+    },
+    Scene {
+        name: "update-settings",
+        about: "The settings dialog (`⌘,`) after that check: the version, the automatic check and Check now",
+        steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,")],
+    },
+    Scene {
+        name: "update-installing",
+        about: "The notice while an update downloads and Fax checks it",
+        steps: &[Open("contract"), Do(&Update("installing"))],
+    },
+    Scene {
+        name: "update-installed",
+        about: "The notice after the install: Restart",
+        steps: &[Open("contract"), Do(&Update("installed"))],
+    },
+    Scene {
+        name: "update-link",
+        about: "An update that Fax cannot install, for example from a read-only place: the reason and the release page",
+        steps: &[Open("contract"), Do(&Update("link"))],
+    },
+];
