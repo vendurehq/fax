@@ -188,7 +188,7 @@ Fax keeps these files on your Mac: `config.json` with the client ID and the sett
 
 Fax asks GitHub for the latest release of `vendurehq/fax` at the start and then once a day while it runs (`GET https://api.github.com/repos/vendurehq/fax/releases/latest`). When the release is newer than the running version, a notice at the bottom of the sidebar shows the version, "Release notes", which opens the release page in your browser, and **Install**.
 
-- **Check now.** Press `⌘⇧U`, or click **Check now** in the settings (`⌘,`). The status line says when Fax is up to date.
+- **Check now.** Choose **Fax › Check for Updates…** in the menu bar, press `⌘⇧U`, or click **Check now** in the settings (**Fax › Settings…**, `⌘,`). The status line says when Fax is up to date. The menu item does the same as `⌘⇧U`: while the notice shows, it installs or opens the release page, and after the install it restarts. On the setup screen it does nothing.
 - **Install.** Click **Install** or press `⌘⇧U` while the notice shows. Fax never installs without this click. It downloads `Fax.tar.gz` and `Fax.tar.gz.sig` of the release (not the disk image, which is for the first install) from `github.com/vendurehq/fax/releases/download/` into a private temporary folder (mode 0700), at most 150 MB and 5 minutes. Then it checks, and stops at the first failure with the old version in place:
   1. The Ed25519 signature of the release key, over the version and the SHA-256 of the archive, with the public key in this build. TLS and the GitHub address alone do not decide. The version is part of the signed data, so an old archive cannot come back under a new number. The version must be newer than the running one.
   2. The archive: only files and folders inside `Fax.app/`. Fax refuses links, absolute paths, `..`, duplicate paths and more than 10,000 entries or 400 MB.
@@ -503,10 +503,11 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘R` | Sync |
-| `⌘,` | Settings: add or remove the Jev key, the Undo Send time, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
-| `⌘⇧U` | Check for updates. While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
+| `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
+| `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
 | `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
