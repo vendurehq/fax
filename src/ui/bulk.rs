@@ -38,6 +38,12 @@ impl Bulk {
     pub(super) fn running(&self) -> bool {
         self.running
     }
+
+    /// The threads of the action, each with `true` while its requests did not go yet.
+    pub(super) fn threads(&self) -> impl Iterator<Item = (&str, bool)> {
+        let items = self.items.iter();
+        items.map(|item| (item.done.thread.as_str(), item.state == State::Waiting))
+    }
 }
 
 struct Item {

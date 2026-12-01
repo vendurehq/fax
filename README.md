@@ -46,7 +46,7 @@ On first launch, add your own OAuth client with [Google setup](#google-setup). A
 
 [State](#state) · [Google setup](#google-setup) · [Configuration](#configuration) · [Jev](#jev) · [Privacy](#privacy)
 
-[Smart filters](#smart-filters) · [Search](#search) · [New messages](#new-messages) · [Keys](#keys) · [Limits](#limits) · [Development](#development) · [License](#license)
+[Smart filters](#smart-filters) · [Search](#search) · [New messages](#new-messages) · [Feedback](#feedback) · [Keys](#keys) · [Limits](#limits) · [Development](#development) · [License](#license)
 
 ## State
 
@@ -116,7 +116,7 @@ Fax reads the Google client from the first source that has a client ID:
 
 The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. The sign-out button removes it.
 
-In the settings (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json` and `scheduled.json`. They keep the Jev key, `check_for_updates` and `undo_send_seconds`. A client of the environment variables or of the build cannot be removed there.
+In the settings (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json` and `scheduled.json`. They keep the Jev key, `check_for_updates`, `undo_send_seconds` and `show_images`. A client of the environment variables or of the build cannot be removed there.
 
 ### Setup file
 
@@ -178,11 +178,14 @@ Fax has no server. It sends data to these services only:
 
 - **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there.
 - **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](#triage).
-- **Image hosts**: remote images of a mail load only when you click the image button of the thread. The images of your Gmail signature load in the editor.
+- **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
 - **GitHub**: the update check, and the download of a release after you click Install. See [Updates](#updates).
+- **Feedback** goes to GitHub only through your browser. **Open in GitHub** opens a new issue of the public repository `vendurehq/fax` with your text and this system data: the Fax version, the macOS version, the architecture, the appearance (dark or light) and the kind of the open view (such as "inbox" or "search, thread open", never a label name or a query). The dialog shows the exact line before you submit. Nothing is public until you create the issue in GitHub. See [Feedback](#feedback).
 
-Fax keeps these files on your Mac: `config.json` with the client ID and the settings, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token, the client secret and the Jev key are in the keychain. Fax writes a setup file only when you export one, to the place that you choose. An import reads only the file that you choose or drop, and does not keep its path. Fax writes no mail content to its log on stderr.
+A remote image tells its sender that you opened the mail, and when. The request also gives the image host your IP address, which shows your approximate location, and the user agent of macOS WebKit. Fax sends no referrer and no cookie from an earlier session. Many newsletters use a tracking pixel for this. Turn off **Show images in mails** in the settings (`⌘,`) to stop it. Then the image button of a thread shows the images of that thread only.
+
+Fax keeps these files on your Mac: `config.json` with the client ID and the settings, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token, the client secret and the Jev key are in the keychain. Fax writes a setup file only when you export one, to the place that you choose. An import reads only the file that you choose or drop, and does not keep its path. Fax writes no mail content to its log on stderr. When Fax stops because of an internal error, it writes the place in its source code (file, line and column), the version, the time and the thread name to `~/Library/Application Support/fax/panic.log` (mode 0600, the 5 newest entries). The file has no mail content, no account data and no error text. Sign-out keeps it. Send it with a crash report, or delete it.
 
 ## Updates
 
@@ -334,7 +337,11 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
 A WKWebView shows the mail of the open thread. Mail is untrusted, so the view has these rules:
 
 - JavaScript is off.
-- A Content-Security-Policy blocks all network loads. Remote images stay blocked until you click the image button in the thread header. That choice applies to the open thread only.
+- A Content-Security-Policy blocks all network loads except `https:` images. An `http:` image does not load.
+- **Show images in mails** in the settings (`⌘,`) is on by default. Then an open mail loads its remote `https:` images: `img`, `srcset` and CSS images such as `background-image`. Off, the page permits no remote image. The image button in the thread header hides or shows the images of the open thread only. The setting is `"show_images": false` in `config.json`. A file without the field means on. A change applies to the open thread at once.
+- A thread in Spam never loads remote images, with the setting on or off, and has no image button. A thread in Trash follows the setting.
+- A closed message and a hidden quote are not in the page. Their images load only when you open them.
+- An image request sends no referrer (`no-referrer`). The mail view has its own web view storage that macOS does not save, so an image host gets no cookie of an earlier session.
 - A click on a link opens the default browser.
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
 - A `cid:` image shows when it is a PNG, JPEG, GIF or WebP file of at most 5 MB, and the images of one thread together are at most 20 MB. Fax checks the type from the bytes, and puts the image into the page as a `data:` URL before the page loads. An SVG part never goes into the page, because SVG can hold script and links. Fax lists it as an attachment.
@@ -459,6 +466,14 @@ Select several conversations and use the keys of the thread actions on all of th
 - **Rules.** The selection belongs to the open view. A sync and a next page keep it. A thread that leaves the view leaves the selection. A view change or a new search clears it. In All Mail and in a search, the archived threads stay and stay selected.
 - **Undo and failures.** One notice and one Undo cover the whole set. Undo before the requests are done stops the requests that did not go yet. When Gmail refuses some threads, only those go back as they were, and the notice says how many failed, for example "12 conversations archived. 2 failed". The status line has the first error.
 
+## Feedback
+
+`⌘⇧I` opens a small dialog. Choose Bug, Idea or Other, write the feedback and press `⌘↵` or click **Open in GitHub**. Your browser opens a new issue of `vendurehq/fax` with the form "Feedback" (`.github/ISSUE_TEMPLATE/feedback.yml`). The title is the kind and the first line of the text, at most 80 characters. You create the issue there with your GitHub account, so the issue is public. Fax has no GitHub token and sends nothing itself.
+
+- A link can be only about 4,000 bytes long. When the text is longer, the dialog says so before you submit. Fax then copies the text to the pasteboard, and the issue asks you to paste it.
+- `Esc` closes the dialog. The text stays until you quit Fax. Fax writes no file for it.
+- While the composer is open, `⌘⇧I` does nothing: the dialog cannot show above the composer.
+
 ## Keys
 
 | Key | Action |
@@ -506,12 +521,13 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘R` | Sync |
-| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
+| `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |
 | `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
-| `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `Esc` | Close the feedback dialog, then a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 

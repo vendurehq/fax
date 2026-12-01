@@ -390,6 +390,7 @@ impl Fax {
             )
             .child(body)
             .child(self.render_send_settings(p, cx))
+            .child(self.render_image_settings(p, cx))
             .child(self.render_setup_file_settings(p, cx))
             .child(self.render_update_settings(p, cx));
         Some(
