@@ -18,13 +18,22 @@ use crate::net;
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// `gmail.modify`: read, label, archive and send. It does not permit permanent
-/// deletion. `gmail.settings.basic`: create a Gmail filter for a smart filter.
-const SCOPES: [&str; 2] = [
+/// deletion. `gmail.settings.basic`: create a Gmail filter for a smart filter. A
+/// token without one of them needs a new sign-in.
+const REQUIRED: [&str; 2] = [
     "https://www.googleapis.com/auth/gmail.modify",
     "https://www.googleapis.com/auth/gmail.settings.basic",
 ];
+/// The scope of the photo. A sign-in from before Fax asked for it does not have it.
+/// Then the photo is missing, and the sign-in stays.
+pub const PROFILE_SCOPE: &str = "https://www.googleapis.com/auth/userinfo.profile";
 /// The error when a stored token has fewer scopes than Fax asks for now.
 pub const NEW_PERMISSION: &str = "Fax needs a new permission. Sign in again.";
+
+/// The scopes that a sign-in asks for, with spaces between them.
+fn scope() -> String {
+    format!("{} {PROFILE_SCOPE}", REQUIRED.join(" "))
+}
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The keychain entry of the refresh token. A test build has none, so that no test
@@ -56,13 +65,13 @@ struct TokenResponse {
     scope: Option<String>,
 }
 
-/// A token that lacks a scope of Fax needs a new sign-in. A token whose answer has
-/// no scopes passes, and a request without the scope fails on its own.
+/// A token that lacks a required scope of Fax needs a new sign-in. A token whose
+/// answer has no scopes passes, and a request without the scope fails on its own.
 fn check_scope(granted: Option<&str>) -> Result<()> {
     let Some(granted) = granted else {
         return Ok(());
     };
-    if SCOPES.iter().all(|scope| granted.split_whitespace().any(|g| g == *scope)) {
+    if REQUIRED.iter().all(|scope| granted.split_whitespace().any(|g| g == *scope)) {
         Ok(())
     } else {
         bail!(NEW_PERMISSION)
@@ -94,7 +103,7 @@ pub fn begin_login(config: &Config) -> Result<Login> {
          &code_challenge={challenge}&state={state}",
         net::encode(&config.google_client_id),
         net::encode(&redirect_uri),
-        net::encode(&SCOPES.join(" ")),
+        net::encode(&scope()),
     );
     Ok(Login {
         listener,
@@ -180,6 +189,8 @@ pub struct Auth {
     config: Config,
     refresh_token: String,
     access: Mutex<Option<(String, Instant)>>,
+    /// The scopes of the last access token.
+    scope: Mutex<String>,
 }
 
 impl Auth {
@@ -188,6 +199,7 @@ impl Auth {
             config,
             refresh_token,
             access: Mutex::new(None),
+            scope: Mutex::default(),
         }
     }
 
@@ -215,8 +227,19 @@ impl Auth {
         // Refresh one minute early.
         let expires = Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60));
         *access = Some((tokens.access_token.clone(), expires));
+        *self.scope.lock().unwrap() = tokens.scope.unwrap_or_default();
         Ok(tokens.access_token)
     }
+
+    /// True when the session has `scope`.
+    pub fn permits(&self, scope: &str) -> Result<bool> {
+        self.access_token()?;
+        Ok(granted(&self.scope.lock().unwrap(), scope))
+    }
+}
+
+fn granted(scopes: &str, scope: &str) -> bool {
+    scopes.split_whitespace().any(|granted| granted == scope)
 }
 
 #[cfg(test)]
@@ -229,9 +252,24 @@ mod tests {
         assert!(error.contains("Sign in again"));
         let both = "https://www.googleapis.com/auth/gmail.settings.basic \
                     https://www.googleapis.com/auth/gmail.modify";
+        // The scope of the photo is not required: a sign-in without it stays.
         assert!(super::check_scope(Some(both)).is_ok());
+        let photo = format!("{both} {}", super::PROFILE_SCOPE);
+        assert!(super::check_scope(Some(&photo)).is_ok());
+        let photo_only = format!("{old} {}", super::PROFILE_SCOPE);
+        assert!(super::check_scope(Some(&photo_only)).is_err());
         // Google sends the scopes with each token. Without them, Fax tries the request.
         assert!(super::check_scope(None).is_ok());
+    }
+
+    #[test]
+    fn a_sign_in_asks_for_three_scopes_and_no_other() {
+        assert_eq!(
+            super::scope(),
+            "https://www.googleapis.com/auth/gmail.modify \
+             https://www.googleapis.com/auth/gmail.settings.basic \
+             https://www.googleapis.com/auth/userinfo.profile"
+        );
     }
 
     #[test]
@@ -240,5 +278,14 @@ mod tests {
         assert_eq!(super::stored_refresh_token(), None);
         // This deletes nothing.
         super::sign_out();
+    }
+
+    #[test]
+    fn an_old_sign_in_does_not_have_the_profile_scope() {
+        let old = "https://www.googleapis.com/auth/gmail.modify";
+        assert!(!super::granted(old, super::PROFILE_SCOPE));
+        assert!(!super::granted("", super::PROFILE_SCOPE));
+        let new = format!("{old} {}", super::PROFILE_SCOPE);
+        assert!(super::granted(&new, super::PROFILE_SCOPE));
     }
 }

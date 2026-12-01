@@ -106,6 +106,10 @@ impl Fax {
     /// The send-as addresses arrived. The default one gives the signature.
     pub(super) fn set_aliases(&mut self, aliases: Vec<Alias>, cx: &mut Context<Self>) {
         let signature = crate::gmail::default_alias(&aliases).and_then(|alias| alias.signature.clone());
+        // The primary address gives the name of the account in the sidebar.
+        self.me_name = crate::gmail::primary_alias(&aliases)
+            .map(|alias| alias.name.clone())
+            .unwrap_or_default();
         self.aliases = aliases;
         if let Some(compose) = &self.compose {
             let aliases = self.aliases.clone();
@@ -398,6 +402,7 @@ mod tests {
         let inline = HashMap::new();
         let page = Page {
             token: TOKEN,
+            me: "",
             inline: &inline,
         };
         let page = document(&thread, false, |_| String::new(), &page);
