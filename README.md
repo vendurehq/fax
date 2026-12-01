@@ -46,7 +46,7 @@ On first launch, add your own OAuth client with [Google setup](#google-setup). A
 
 [State](#state) · [Google setup](#google-setup) · [Configuration](#configuration) · [Jev](#jev) · [Privacy](#privacy)
 
-[Smart filters](#smart-filters) · [Search](#search) · [New messages](#new-messages) · [Keys](#keys) · [Limits](#limits) · [Development](#development) · [License](#license)
+[Smart filters](#smart-filters) · [Search](#search) · [New messages](#new-messages) · [Feedback](#feedback) · [Keys](#keys) · [Limits](#limits) · [Development](#development) · [License](#license)
 
 ## State
 
@@ -181,6 +181,7 @@ Fax has no server. It sends data to these services only:
 - **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
 - **GitHub**: the update check, and the download of a release after you click Install. See [Updates](#updates).
+- **Feedback** goes to GitHub only through your browser. **Open in GitHub** opens a new issue of the public repository `vendurehq/fax` with your text and this system data: the Fax version, the macOS version, the architecture, the appearance (dark or light) and the kind of the open view (such as "inbox" or "search, thread open", never a label name or a query). The dialog shows the exact line before you submit. Nothing is public until you create the issue in GitHub. See [Feedback](#feedback).
 
 A remote image tells its sender that you opened the mail, and when. The request also gives the image host your IP address, which shows your approximate location, and the user agent of macOS WebKit. Fax sends no referrer and no cookie from an earlier session. Many newsletters use a tracking pixel for this. Turn off **Show images in mails** in the settings (`⌘,`) to stop it. Then the image button of a thread shows the images of that thread only.
 
@@ -462,6 +463,14 @@ Select several conversations and use the keys of the thread actions on all of th
 - **Rules.** The selection belongs to the open view. A sync and a next page keep it. A thread that leaves the view leaves the selection. A view change or a new search clears it. In All Mail and in a search, the archived threads stay and stay selected.
 - **Undo and failures.** One notice and one Undo cover the whole set. Undo before the requests are done stops the requests that did not go yet. When Gmail refuses some threads, only those go back as they were, and the notice says how many failed, for example "12 conversations archived. 2 failed". The status line has the first error.
 
+## Feedback
+
+`⌘⇧I` opens a small dialog. Choose Bug, Idea or Other, write the feedback and press `⌘↵` or click **Open in GitHub**. Your browser opens a new issue of `vendurehq/fax` with the form "Feedback" (`.github/ISSUE_TEMPLATE/feedback.yml`). The title is the kind and the first line of the text, at most 80 characters. You create the issue there with your GitHub account, so the issue is public. Fax has no GitHub token and sends nothing itself.
+
+- A link can be only about 4,000 bytes long. When the text is longer, the dialog says so before you submit. Fax then copies the text to the pasteboard, and the issue asks you to paste it.
+- `Esc` closes the dialog. The text stays until you quit Fax. Fax writes no file for it.
+- While the composer is open, `⌘⇧I` does nothing: the dialog cannot show above the composer.
+
 ## Keys
 
 | Key | Action |
@@ -512,9 +521,10 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
+| `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |
 | `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
-| `Esc` | Close a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `Esc` | Close the feedback dialog, then a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 

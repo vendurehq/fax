@@ -1,0 +1,18 @@
+# The feedback dialog of the app (⌘⇧I) opens this form with the query
+# parameters `title`, `feedback` and `system`. Keep the ids of the fields.
+name: Feedback
+description: A bug, an idea or other feedback about Fax.
+labels: ["feedback"]
+body:
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Feedback
+      description: What works badly, or what do you want?
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: The Fax version, the macOS version, the architecture, the appearance and the open view.

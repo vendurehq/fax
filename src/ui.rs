@@ -39,6 +39,7 @@ mod files;
 mod filter_list;
 mod fold;
 pub(crate) mod from;
+mod feedback;
 mod images;
 mod label_edit;
 mod labels;
@@ -350,6 +351,7 @@ pub struct Fax {
     /// The dialog to create, rename or delete a label.
     label_edit: Option<label_edit::Dialog>,
     filter_list: Option<filter_list::FilterList>,
+    feedback: feedback::Feedback,
     search: search::Search,
     smart: smart::Smart,
     /// The setup screen and the Jev dialog.
@@ -454,6 +456,7 @@ impl Fax {
             picker: None,
             label_edit: None,
             filter_list: None,
+            feedback: feedback::Feedback::default(),
             search: search::Search::default(),
             smart: smart::Smart::default(),
             setup: setup::Setup::default(),
@@ -2259,6 +2262,11 @@ impl Fax {
         if self.setup_file_key(event, window, cx) {
             return;
         }
+        // Stop the key, or AppKit also gives it to the app menu.
+        if modifiers.platform && modifiers.shift && key == "i" && self.compose.is_none() {
+            self.open_feedback(window, cx);
+            return cx.stop_propagation();
+        }
         if modifiers.platform && modifiers.alt && key == "r" {
             return self.reveal_saved(cx);
         }
@@ -2418,6 +2426,9 @@ impl Fax {
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.feedback.is_open() {
+            return self.close_feedback(window, cx);
+        }
         if self.close_later(window, cx) {
             return;
         }
@@ -3861,6 +3872,7 @@ impl Render for Fax {
                 && !self.setup_file_is_open()
                 && self.label_edit.is_none()
                 && self.filter_list.is_none()
+                && !self.feedback.is_open()
                 && !self.scheduled.covers()
                 && self.view != View::Scheduled
                 && self.selection.is_empty();
@@ -3876,6 +3888,9 @@ impl Render for Fax {
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &menu::CheckForUpdates, _, cx| {
                 this.check_for_updates(cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SendFeedback, window, cx| {
+                this.open_feedback(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::OpenSettings, window, cx| {
                 this.open_settings(window, cx);
@@ -3894,7 +3909,8 @@ impl Render for Fax {
             return root
                 .child(self.render_welcome(p, cx))
                 .children(self.render_jev(p, cx))
-                .children(self.render_setup_file(p, cx));
+                .children(self.render_setup_file(p, cx))
+                .children(self.render_feedback(p, cx));
         }
         root.child(self.render_sidebar(p, cx))
             .child(
@@ -3927,6 +3943,7 @@ impl Render for Fax {
             .children(self.render_filters(p, cx))
             .children(self.render_late(p, cx))
             .children(self.render_later(p, cx))
+            .children(self.render_feedback(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
