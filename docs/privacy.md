@@ -1,0 +1,22 @@
+# Privacy
+
+Fax sends data to these services only:
+
+- **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there.
+- **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](triage.md#triage).
+- **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
+- **Your browser** opens the links that you click.
+- **GitHub**: the update check, and the download of a release after you click Install. See [Updates](updates.md).
+- **Feedback** goes to GitHub only through your browser. **Open in GitHub** opens a new issue of the public repository `vendurehq/fax` with your text and this system data: the Fax version, the macOS version, the architecture, the appearance (dark or light) and the kind of the open view (such as "inbox" or "search, thread open", never a label name or a query). The dialog shows the exact line before you submit. Nothing is public until you create the issue in GitHub. See [Feedback](#feedback).
+
+A remote image tells its sender that you opened the mail, and when. The request also gives the image host your IP address, which shows your approximate location, and the user agent of macOS WebKit. Fax sends no referrer and no cookie from an earlier session. Many newsletters use a tracking pixel for this. Turn off **Show images in mails** in the settings (`⌘,`) to stop it. Then the image button of a thread shows the images of that thread only.
+
+Fax keeps these files on your Mac: `config.json` with the client ID and the settings, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token, the client secret and the Jev key are in the keychain. Fax writes a setup file only when you export one, to the place that you choose. An import reads only the file that you choose or drop, and does not keep its path. Fax writes no mail content to its log on stderr. When Fax stops because of an internal error, it writes the place in its source code (file, line and column), the version, the time and the thread name to `~/Library/Application Support/fax/panic.log` (mode 0600, the 5 newest entries). The file has no mail content, no account data and no error text. Sign-out keeps it. Send it with a crash report, or delete it.
+
+## Feedback
+
+`⌘⇧I` opens a small dialog. Choose Bug, Idea or Other, write the feedback and press `⌘↵` or click **Open in GitHub**. Your browser opens a new issue of `vendurehq/fax` with the form "Feedback" (`.github/ISSUE_TEMPLATE/feedback.yml`). The title is the kind and the first line of the text, at most 80 characters. You create the issue there with your GitHub account, so the issue is public. Fax has no GitHub token and sends nothing itself.
+
+- A link can be only about 4,000 bytes long. When the text is longer, the dialog says so before you submit. Fax then copies the text to the pasteboard, and the issue asks you to paste it.
+- `Esc` closes the dialog. The text stays until you quit Fax. Fax writes no file for it.
+- While the composer is open, `⌘⇧I` does nothing: the dialog cannot show above the composer.

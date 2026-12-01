@@ -70,6 +70,6 @@ The script prints `ok` or `FAIL` for each scene, and exits with status 1 if a ch
 
 ## Builds and CI
 
-- `scripts/build-app` builds and signs `dist/Fax.app`. `README.md` lists its variables. Do not run the bundle in an agent session: it opens a visible window. Check it with `codesign --verify`, `plutil -lint` and a listing.
+- `scripts/build-app` builds and signs `dist/Fax.app`. `docs/setup.md` lists its variables. Do not run the bundle in an agent session: it opens a visible window. Check it with `codesign --verify`, `plutil -lint` and a listing.
 - A build can carry a Google client from `FAX_GOOGLE_CLIENT_ID` and `FAX_GOOGLE_CLIENT_SECRET` at compile time (`option_env!` in `src/config.rs`). Never print these values, and never put a Jev key into a build.
 - `.github/workflows/ci.yml` runs `cargo test`, `cargo clippy --all-targets -- -D warnings` and a release build as three parallel jobs (`test`, `clippy` and `release-build`), on each pull request and each push to `main`. Each job has a cache of the cargo registry and the compiled dependencies (`Swatinem/rust-cache`). Only a push to `main` saves it. Pin each action by its commit SHA.

@@ -1,0 +1,67 @@
+# Keys
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `↓` / `↑` | Next or previous thread |
+| `x` | Select or deselect the open row |
+| `⇧J` / `⇧K`, `⇧↓` / `⇧↑` | Extend the selection |
+| `⌘A` | Select each loaded row of the view |
+| `e` | Archive |
+| `⇧E` | Move to inbox |
+| `#` | Delete. In Trash: move to inbox. In Drafts: discard |
+| `↵` | In Drafts: open the draft. In Scheduled: open the message and cancel its schedule |
+| `!` | Report spam. In Spam: not spam |
+| `⇧U` / `⇧I` | Mark as unread or as read |
+| `s` | Star or unstar. In Scheduled, or in the question about a late message: send now |
+| `t` | In Scheduled, or in the question about a late message: change the time |
+| `⌫` | In Scheduled: cancel the schedule. The message stays a draft |
+| `d` | In the question about a late message: keep as a draft |
+| `l` | Labels |
+| `m` | More like this: add the open thread to a smart filter as an example, or make a new filter |
+| `n` | Not this: in the view of a smart filter, the open thread does not match |
+| `⇧M` | Edit the smart filter of the open view |
+| `⇧H` | Show what the smart filters did, with Undo |
+| `⇧Y` | Sync smart filters across Macs: turn on, review a change (Enter accepts, `d` declines), turn off (`t`) |
+| `⌘⇧E` | In the smart filter editor, suggest a description from the examples |
+| `⌘⇧G` | In the smart filter editor, save it and make a Gmail filter for the sender of its examples |
+| `⇧L` | New label |
+| `⇧R` / `⇧D` | Rename or delete the label of the open view |
+| `⇧F` | Filters |
+| `;` | Open each message of the thread, or close all but the newest |
+| `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
+| `⌥⌘R` | Show the saved file in Finder while its notice shows |
+| `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
+| `o` | While a notice about a message that was not sent shows: open the message, or Drafts. While the notice about a changed scheduled message shows: open the draft |
+| `r` | Reply to the newest message in the reply box |
+| `a` | Reply all to the newest message |
+| `f` | Forward the newest message |
+| `c` | New message |
+| `/` | Search |
+| `⌘K` | Search palette. In the composer and in the reply box: add a link |
+| `Tab` | In the search palette: complete the filter of the last word |
+| `⌘↵` | Send the message or the reply |
+| `⌘⇧↵` | Send the message or the reply later: choose a time |
+| `⌘⇧S` | Remove the signature from the message or the reply |
+| `⌘⇧O` | Open or close the quoted original |
+| `⌘⇧A` | Attach files to the message or the reply |
+| `⌘⇧D` | Discard the message or the draft |
+| `⌘⇧F` | Choose the From address of the message or the reply |
+| `⌘R` | Sync |
+| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘O` | In the settings or on the setup screen: import a setup file |
+| `⌘S` | In the settings: export a setup file |
+| `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |
+| `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
+| `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
+| `Esc` | Close the feedback dialog, then a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+
+In a new message:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `⇧Tab` | Next or previous field: To, Cc, Bcc, Subject, body, file chips. In the body, they indent list items |
+| `⌫` | On a file chip: remove the file |
+| `⌘⇧C` / `⌘⇧B` | Show Cc or Bcc |
+| `⌘B` / `⌘I` / `⌘E` | Bold, italic or inline code |
+| `⌘K` | Add, change or remove a link. Enter applies it. With no selection, the URL becomes the link text |
+| `Esc` | Close the suggestions or the link field, then close the message |

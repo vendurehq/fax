@@ -20,8 +20,8 @@ fn shown(path: &std::path::Path) -> String {
     }
 }
 
-/// The README section with the steps in Google Cloud.
-const GUIDE: &str = "https://github.com/vendurehq/fax#google-setup";
+/// The section of `docs/setup.md` with the steps in Google Cloud.
+const GUIDE: &str = "https://github.com/vendurehq/fax/blob/main/docs/setup.md#google-setup";
 
 const STEPS: [&str; 6] = [
     "In the Google Cloud console, create a project.",

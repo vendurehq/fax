@@ -1,6 +1,6 @@
 //! Updates. Fax asks the GitHub Releases API of its repository for the
 //! latest release, and offers a release that is newer than the running
-//! version. See "Updates" in `README.md` and `RELEASING.md`.
+//! version. See `docs/updates.md` and `RELEASING.md`.
 
 pub mod archive;
 pub mod sign;
