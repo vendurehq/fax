@@ -108,15 +108,7 @@ impl Fax {
         }
         let covered = self.compose.is_some()
             || self.reply.read(cx).page_focused(window)
-            || self.picker.is_some()
-            || self.files.picker.is_some()
-            || self.label_edit.is_some()
-            || self.filter_list.is_some()
-            || self.smart.covers()
-            || self.setup.jev_is_open()
-            || self.setup_file_is_open()
-            || self.scheduled.covers()
-            || self.feedback.is_open()
+            || self.dialog_open()
             || self.discard_asked();
         if covered || self.gmail.is_none() {
             return false;

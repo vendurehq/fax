@@ -2515,6 +2515,21 @@ impl Fax {
         }
         self.focus.focus(window, cx);
     }
+
+    /// A dialog covers the mail. The web views hide, and `⌘K` does not open the
+    /// palette. Add each new dialog here.
+    fn dialog_open(&self) -> bool {
+        self.palette.is_open()
+            || self.feedback.is_open()
+            || self.picker.is_some()
+            || self.files.picker.is_some()
+            || self.label_edit.is_some()
+            || self.filter_list.is_some()
+            || self.smart.covers()
+            || self.setup.jev_is_open()
+            || self.setup_file_is_open()
+            || self.scheduled.covers()
+    }
 }
 
 /// The status for a failed send. When the connection broke or Gmail failed, Gmail may
@@ -3904,16 +3919,7 @@ impl Render for Fax {
         let visible =
             self.selected_thread().is_some()
                 && self.compose.is_none()
-                && self.picker.is_none()
-                && !self.palette.is_open()
-                && self.files.picker.is_none()
-                && !self.smart.covers()
-                && !self.setup.jev_is_open()
-                && !self.setup_file_is_open()
-                && self.label_edit.is_none()
-                && self.filter_list.is_none()
-                && !self.feedback.is_open()
-                && !self.scheduled.covers()
+                && !self.dialog_open()
                 && self.view != View::Scheduled
                 && self.selection.is_empty();
         if let Some(web) = &self.web {
