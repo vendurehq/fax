@@ -46,6 +46,8 @@ struct File {
     check_for_updates: Option<bool>,
     /// The Undo Send hold in seconds. 0 is off. See `crate::hold`.
     undo_send_seconds: Option<u64>,
+    /// `false` keeps the remote images of a mail blocked until a click.
+    show_images: Option<bool>,
 }
 
 /// A secret in the keychain. Tests use a fake, so that no test reaches the
@@ -264,6 +266,21 @@ pub fn save_undo_send(seconds: u64) -> Result<()> {
     write_fields(&path(), &[("undo_send_seconds", Some(seconds.into()))])
 }
 
+/// Whether an open mail loads its remote images. It is on when `config.json`
+/// does not turn it off. A test build reads no file of the user.
+pub fn shows_images() -> bool {
+    cfg!(test) || read(&path()).show_images != Some(false)
+}
+
+/// Turn the remote images of mail on or off in `config.json`. A test build
+/// writes no file of the user.
+pub fn save_show_images(on: bool) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("show_images", Some(on.into()))])
+}
+
 /// Write the client id, and remove a client secret of an older version.
 fn write_client(path: &Path, id: &str) -> Result<()> {
     write_fields(
@@ -359,6 +376,7 @@ mod tests {
             typesafe_api_key: key.map(Into::into),
             check_for_updates: None,
             undo_send_seconds: None,
+            show_images: None,
         }
     }
 
@@ -712,7 +730,23 @@ mod tests {
     }
 
     #[test]
+    fn images_show_unless_the_file_turns_them_off() {
+        let (dir, path) = temp_config();
+        assert_eq!(read(&path).show_images, None);
+        write_fields(&path, &[("google_client_id", Some("id".into()))]).unwrap();
+        assert_eq!(read(&path).show_images, None);
+        write_fields(&path, &[("show_images", Some(false.into()))]).unwrap();
+        assert_eq!(read(&path).show_images, Some(false));
+        assert_eq!(read(&path).google_client_id.as_deref(), Some("id"));
+        write_fields(&path, &[("show_images", Some(true.into()))]).unwrap();
+        assert_eq!(read(&path).show_images, Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_test_build_writes_no_user_file_and_has_no_keychain() {
+        assert!(save_show_images(false).is_err());
+        assert!(shows_images());
         assert!(save_update_check(false).is_err());
         assert!(checks_updates());
         assert!(save_undo_send(30).is_err());
