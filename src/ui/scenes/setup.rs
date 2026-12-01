@@ -1,6 +1,6 @@
 //! Setup: the screen without a Google client, the Jev key and the setup
-//! file. In demo mode, `⌘O` reads no file and shows the setup file of demo
-//! mode, and an export or an import saves nothing.
+//! file. In demo mode, `⌘O` and a drop read no file and show the setup file
+//! of `ui/setup_file.rs`, and an export or an import saves nothing.
 
 use super::*;
 
@@ -16,6 +16,7 @@ impl Act for Setup {
 }
 
 /// Remove the Jev key of demo mode. Demo mode starts with a key in the
+/// keychain. The settings dialog (`⌘,`) adds or removes the key without the
 /// keychain.
 pub(super) struct JevOff;
 

@@ -15,7 +15,8 @@ impl Act for Profile {
 }
 
 /// Show the invented photo of `demo::photo` as the photo of the account.
-/// Demo mode starts without a photo.
+/// Demo mode starts without a photo, and a test build and a capture send no
+/// request for it.
 struct Photo;
 
 impl Act for Photo {

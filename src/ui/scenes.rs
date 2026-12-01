@@ -86,7 +86,8 @@ pub enum Step {
     /// capture with other parts fails.
     Sends(&'static str, Sig),
     /// A real key event, as AppKit sends it to the window: a key such as
-    /// `cmd-b`, or `text:` and the characters. Captures only.
+    /// `cmd-b`, or `text:` and the characters. It tests the key path from
+    /// AppKit through GPUI to the page. Captures only.
     Native(&'static str),
     /// The next message that the app sends must contain each of these
     /// texts: its headers, the thread id and the two parts, as
@@ -112,6 +113,7 @@ pub trait Act: Sync {
 pub enum Sig {
     /// `demo::SIGNATURE`, as the app gave it.
     Default,
+    /// No signature.
     Removed,
     /// An edited signature. Its text and HTML contain this text.
     Edited(&'static str),

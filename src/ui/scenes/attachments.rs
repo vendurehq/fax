@@ -2,7 +2,9 @@
 //! `cid:` image, a save that loads, and the notice after a save. Files on an
 //! outgoing message: the chips in the composer and in the reply box, a
 //! forward whose files load, the limit of Gmail, and the inline image of a
-//! quote.
+//! quote. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and
+//! opens no panel, and a save writes into `fax-demo/Downloads` in the
+//! temporary folder, not into `~/Downloads`.
 
 use super::*;
 

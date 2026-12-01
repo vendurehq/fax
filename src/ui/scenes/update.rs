@@ -1,4 +1,5 @@
 //! Updates. Demo mode sends no request: a check offers the next minor version.
+//! Install writes no file, and Restart does not quit.
 
 use super::*;
 

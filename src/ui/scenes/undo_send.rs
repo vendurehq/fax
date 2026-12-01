@@ -1,4 +1,4 @@
-//! Undo Send.
+//! Undo Send. Demo mode has no network, so the send after a hold fails.
 
 use super::*;
 

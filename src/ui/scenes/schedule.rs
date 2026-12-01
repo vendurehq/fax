@@ -1,10 +1,13 @@
-//! Schedule Send and the Scheduled view.
+//! Schedule Send and the Scheduled view. In a scene and in a test, the
+//! schedule stays in memory and writes no file.
 
 use super::from::Aliases;
 use super::*;
 
-/// Set the clock of Schedule Send to today at 09:30 plus this many seconds,
-/// and check the scheduled messages. Demo mode starts with the real clock.
+/// Set the clock of Schedule Send to today at 09:30 in the local time zone
+/// plus this many seconds, and check the scheduled messages. A scheduled
+/// message whose time comes goes to the outbox of demo mode, as `Mail`
+/// checks it. Demo mode starts with the real clock.
 struct Clock(i64);
 
 impl Act for Clock {
@@ -13,7 +16,8 @@ impl Act for Clock {
     }
 }
 
-/// Schedule the drafts of `demo::scheduled` after the clock.
+/// Put the two scheduled drafts of `demo::scheduled` into Gmail of demo mode
+/// and into the schedule, relative to the clock.
 struct Scheduled;
 
 impl Act for Scheduled {
