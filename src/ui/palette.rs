@@ -919,6 +919,34 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_scroll_over_the_rows_keeps_the_palette_working(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "halden");
+        wait(cx, DEBOUNCE + super::DEMO_DELAY);
+        let delta = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-400.)));
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(gpui_kit::SharedString::from("palette-club"), delta, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        keys(cx, window, "down");
+        assert_eq!(rows(cx, &fax).1, 1);
+    }
+
+    #[gpui_kit::test]
+    fn cmd_k_opens_the_palette_with_the_app_menu(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        cx.update(crate::menu::set);
+        keys(cx, window, "cmd-k");
+        cx.read(|cx| assert!(fax.read(cx).palette.is_open()));
+        keys(cx, window, "escape c");
+        cx.run_until_parked();
+        keys(cx, window, "cmd-k");
+        cx.read(|cx| assert!(!fax.read(cx).palette.is_open()));
+    }
+
+    #[gpui_kit::test]
     fn cmd_k_does_not_open_over_the_composer(cx: &mut TestAppContext) {
         let (window, fax) = demo(cx);
         keys(cx, window, "c");
