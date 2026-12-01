@@ -129,6 +129,19 @@ impl Fax {
         .detach();
     }
 
+    /// Why a restart for an update must wait: a sync step that runs writes a
+    /// record before it saves the state, and the editor holds changes that are
+    /// not saved.
+    pub(super) fn smart_blocks_restart(&self) -> Option<&'static str> {
+        if self.smart.sync.busy {
+            return Some("Wait until the smart filters are synced, then restart");
+        }
+        self.smart
+            .editor
+            .is_some()
+            .then_some("Save or close the smart filter first, then restart")
+    }
+
     fn sync_done<T>(
         &mut self,
         state: SyncState,
@@ -962,5 +975,47 @@ impl Fax {
             })
             .child(dialog),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use crate::ui::View;
+    use crate::ui::tests::{inbox, press};
+
+    #[gpui_kit::test]
+    fn a_sync_that_runs_or_an_open_editor_blocks_the_restart(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let restart = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                fax.update(cx, |fax, cx| {
+                    fax.update_key(cx);
+                    fax.status.to_string()
+                })
+            })
+        };
+        let filter = cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_update("installed", cx);
+                fax.demo_smart_filters(cx);
+                fax.smart.store.filters[0].id
+            })
+        });
+        // A sync step writes a record, then saves the state. A restart between
+        // the two leaves a record that this Mac does not know as its own.
+        cx.update(|cx| fax.update(cx, |fax, _| fax.smart.sync.busy = true));
+        assert_eq!(restart(cx), "Wait until the smart filters are synced, then restart");
+        cx.update(|cx| fax.update(cx, |fax, _| fax.smart.sync.busy = false));
+
+        // The editor holds changes that are not saved.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(filter), cx)));
+        press(cx, window, "shift-m");
+        assert!(cx.read(|cx| fax.read(cx).smart.editor.is_some()));
+        assert_eq!(restart(cx), "Save or close the smart filter first, then restart");
+        press(cx, window, "escape");
+        assert_eq!(restart(cx), "Demo mode does not restart");
     }
 }

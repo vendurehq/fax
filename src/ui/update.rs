@@ -220,6 +220,9 @@ impl Fax {
         if schedule.asked().is_some() {
             return self.set_status("Answer the question about the late message first", cx);
         }
+        if let Some(text) = self.smart_blocks_restart() {
+            return self.set_status(text, cx);
+        }
         if self.fixture.is_some() {
             return self.set_status("Demo mode does not restart", cx);
         }
