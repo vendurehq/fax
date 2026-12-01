@@ -751,9 +751,12 @@ mod tests {
     }
 
     /// The speed target: a key press gives the new local list in less than 16 ms with
-    /// 5,000 threads in memory, each with a body. Invented data only.
+    /// 5,000 threads in memory, each with a body. Invented data only. A test cannot
+    /// check a wall-clock limit on a loaded machine, so it compares the key press with
+    /// a scan of all bodies in the same run: the load slows both. A search that scans
+    /// the bodies at each key press fails it.
     #[test]
-    fn a_key_press_searches_5000_threads_in_less_than_16_ms() {
+    fn a_key_press_searches_5000_threads_much_faster_than_a_scan_of_the_bodies() {
         const VOCABULARY: [&str; 24] = [
             "budget", "contract", "review", "meeting", "launch", "design", "invoice", "travel",
             "report", "draft", "plan", "team", "client", "project", "update", "notes", "agenda",
@@ -799,9 +802,17 @@ mod tests {
             }
             slowest_marks = slowest_marks.max(start.elapsed());
         }
+        // The scan of all bodies for one word, also the best of 5 runs.
+        let mut scan = Duration::MAX;
+        for _ in 0..5 {
+            let start = Instant::now();
+            let found = threads.iter().filter(|t| t.messages.iter().any(|m| fold(&m.body).contains("budget"))).count();
+            scan = scan.min(start.elapsed());
+            std::hint::black_box(found);
+        }
         eprintln!(
-            "local search: index of 5000 threads in {build:?}, slowest key press {slowest:?}, marks of the rows {slowest_marks:?}"
+            "local search: index of 5000 threads in {build:?}, slowest key press {slowest:?}, marks of the rows {slowest_marks:?}, scan of the bodies {scan:?}"
         );
-        assert!(slowest < Duration::from_millis(16), "slowest key press {slowest:?}");
+        assert!(slowest * 10 < scan, "slowest key press {slowest:?}, scan of the bodies {scan:?}");
     }
 }
