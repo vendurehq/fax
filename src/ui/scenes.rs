@@ -105,6 +105,9 @@ pub enum Step {
     /// `on` (in sync), `remote` (a change waits), `conflict` (both Macs changed
     /// "Trips") or `fork` (two records after the same record).
     Sync(&'static str),
+    /// Show the update notice in this state: `installing`, `installed`, or `link`
+    /// for an update that Fax cannot install. Nothing is downloaded or written.
+    Update(&'static str),
     /// Add the send-as addresses of `demo.rs`, and address the thread `invoice` to
     /// billing@example.com. Demo mode starts without send-as addresses.
     Aliases,
@@ -747,6 +750,18 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "update-settings",
         steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,")],
+    },
+    Scene {
+        name: "update-installing",
+        steps: &[Open("contract"), Update("installing")],
+    },
+    Scene {
+        name: "update-installed",
+        steps: &[Open("contract"), Update("installed")],
+    },
+    Scene {
+        name: "update-link",
+        steps: &[Open("contract"), Update("link")],
     },
     // Labels and filters.
     Scene {
@@ -2169,6 +2184,7 @@ fn play(
             fax.demo_sync(kind, cx);
             cx.notify();
         })?,
+        Update(state) => this.update(cx, |fax, cx| fax.demo_update(state, cx))?,
         Aliases => this.update(cx, |fax, cx| {
             let billing = |thread: &mut crate::gmail::Thread| {
                 if thread.id == "invoice" {

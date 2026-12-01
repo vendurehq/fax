@@ -1344,6 +1344,14 @@ impl Fax {
         self.deliver(id, message, cx);
     }
 
+    /// A message waits in the Undo Send hold, or its send after the hold runs.
+    pub(super) fn send_held(&self) -> bool {
+        self.drafts.jobs.values().any(|job| {
+            let state = job.held.as_ref().map(|held| held.state);
+            matches!(state, Some(hold::State::Holding(_) | hold::State::Sending))
+        })
+    }
+
     /// Demo mode: end each hold now.
     pub(super) fn release_holds(&mut self, cx: &mut Context<Self>) {
         let holds: Vec<(u64, hold::State)> = self
