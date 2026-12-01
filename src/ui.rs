@@ -38,6 +38,7 @@ mod files;
 mod filter_list;
 mod fold;
 pub(crate) mod from;
+mod images;
 mod label_edit;
 mod labels;
 pub(crate) mod later;
@@ -327,8 +328,11 @@ pub struct Fax {
     /// The URL of the page that `load_mail` loaded last, without its fragment.
     /// The mail view loads no other page.
     page: Rc<RefCell<String>>,
-    /// Remote images of the selected thread load.
+    /// The state of the image button of the selected thread. It starts as
+    /// `show_images`. See `images.rs`.
     images: bool,
+    /// The setting "Show images in mails".
+    show_images: bool,
     /// Threads that the user archived, deleted or marked as spam. Jev does not
     /// label them again.
     removed: Arc<Mutex<HashSet<String>>>,
@@ -438,7 +442,8 @@ impl Fax {
             reply_picker: None,
             web: None,
             page: Rc::default(),
-            images: false,
+            images: true,
+            show_images: true,
             removed: Arc::default(),
             actions: HashMap::new(),
             next_action: 0,
@@ -514,6 +519,7 @@ impl Fax {
         self.load_aliases(gmail.clone(), cx);
         self.load_photo(gmail, cx);
         self.drafts.undo_send = crate::config::undo_send_seconds();
+        self.show_images = crate::config::shows_images();
         self.drafts.held = crate::hold::Records::load();
         self.unsent_at_start(cx);
         self.load_schedule(cx);
@@ -1830,7 +1836,7 @@ impl Fax {
         // The text of the reply box saves as a draft before the box resets.
         self.close_reply(cx);
         self.selected = Some(id.to_string());
-        self.images = false;
+        self.images = self.show_images;
         self.reply_from = None;
         self.reply_picker = None;
         let signature = self.reply_signature();
@@ -1987,14 +1993,15 @@ impl Fax {
             quotes: &quotes,
         };
         if let (Some(web), Some(thread)) = (&self.web, thread) {
+            let images = self.remote_images(thread);
             let page = if self.partial(&thread.id) {
                 let mut loading = thread.clone();
                 for message in &mut loading.messages {
                     message.body = "Loading…".into();
                 }
-                mail_html::document(&loading, self.images, short_date, &page)
+                mail_html::document(&loading, images, short_date, &page)
             } else {
-                mail_html::document(thread, self.images, short_date, &page)
+                mail_html::document(thread, images, short_date, &page)
             };
             // A page from a `data:` URL scrolls to the element of its fragment
             // when it loads. The mail view has no script to scroll. A larger
@@ -3629,14 +3636,23 @@ impl Fax {
                         ";",
                     ))
                 })
-                .child(
-                    icon_button("images", if self.images { "image-off" } else { "image" }, p)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                // Mail in Spam never loads remote images.
+                .when(!thread.has_label(SPAM), |header| {
+                    let (icon_name, tip) = if self.images {
+                        ("image-off", "Hide images")
+                    } else {
+                        ("image", "Show images")
+                    };
+                    header.child(with_tip(
+                        icon_button("images", icon_name, p).on_click(cx.listener(|this, _, _, cx| {
                             this.images = !this.images;
                             this.load_mail(cx);
                             cx.notify();
                         })),
-                )
+                        tip,
+                        "",
+                    ))
+                })
                 .child(with_tip(
                     icon_button("reply", "reply", p).on_click(cx.listener(
                         |this, _, window, cx| {

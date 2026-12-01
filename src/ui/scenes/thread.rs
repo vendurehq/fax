@@ -1,5 +1,5 @@
 //! The conversation view: the open and closed messages of a thread, the
-//! hidden quotes, and the checks of the mail view.
+//! hidden quotes, the image setting, and the checks of the mail view.
 
 use super::reply::Link;
 use super::search::AllMail;
@@ -17,6 +17,23 @@ impl Act for Add {
         fax.sync(cx);
     }
 }
+
+/// Set "Show images in mails". Demo mode writes no file.
+struct ShowImages(bool);
+
+impl Act for ShowImages {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.set_show_images(self.0, cx);
+    }
+}
+
+/// The page of a capture permits no remote image, with each state of the
+/// setting, and the remote image of the mail did not load.
+const NO_REMOTE_IMAGE: &str = "document.querySelector('meta[http-equiv=Content-Security-Policy]').content \
+    === \"default-src 'none'; style-src 'unsafe-inline'; img-src data:\" \
+    && document.querySelector('meta[name=referrer]').content === 'no-referrer' \
+    && R.getElementById('remote').complete && R.getElementById('remote').naturalWidth === 0 \
+    && performance.getEntriesByType('resource').every((e) => !/^https?:/.test(e.name))";
 
 /// Click the element of this CSS selector in the mail view once: in the
 /// shadow root of the first mail, or else in the page. Captures only.
@@ -80,23 +97,30 @@ pub const SCENES: &[Scene] = &[
         about: "A forward: the forwarded message shows",
         steps: &[Do(&AllMail), Open("q-forward")],
     },
+    Scene {
+        name: "thread-images-off",
+        about: "An HTML mail with \"Show images in mails\" off: the image button of the header shows the images of this thread",
+        steps: &[Do(&ShowImages(false)), Open("weekly")],
+    },
+    Scene {
+        name: "settings-images-off",
+        about: "The settings dialog (`⌘,`) with \"Show images in mails\" off",
+        steps: &[Do(&ShowImages(false)), Open("weekly"), Press("cmd-,")],
+    },
     // The mail view shows only the page that the app loaded. A mail cannot
     // navigate it, load a remote image or a style, or run script.
     Scene {
         name: "check-mail-view",
-        about: "A mail cannot move the mail view to another page with a `data:`, `about:blank` or `file:` link or a meta refresh. The CSP blocks a remote image and a style from a `data:` URL, a `cid:` image shows, script does not run, and the `•••` control works",
+        about: "A mail cannot move the mail view to another page with a `data:`, `about:blank` or `file:` link or a meta refresh. In a capture, the CSP blocks a remote image with \"Show images in mails\" on and off, and blocks a style from a `data:` URL. A `cid:` image shows, script does not run, and the `•••` control works",
         steps: &[
             Do(&AllMail),
             Do(&Add(demo::hostile)),
             Open("hostile"),
             Page(OWN_PAGE),
             Page("location.hash === '#m-hostile-0' || location.hash"),
-            Page(
-                "document.querySelector('meta[http-equiv=Content-Security-Policy]').content \
-                 === \"default-src 'none'; style-src 'unsafe-inline'; img-src data:\"",
-            ),
+            // The setting is on.
+            Page(NO_REMOTE_IMAGE),
             Page("getComputedStyle(R.getElementById('csp')).color !== 'rgb(255, 0, 0)'"),
-            Page("R.getElementById('remote').complete && R.getElementById('remote').naturalWidth === 0"),
             Page("R.getElementById('cid').src.startsWith('data:image/png') && R.getElementById('cid').naturalWidth > 0"),
             Page("document.title !== 'HIJACK'"),
             Do(&Click("#data-link")),
@@ -112,6 +136,8 @@ pub const SCENES: &[Scene] = &[
                  .some(div => div.shadowRoot.textContent.includes('Earlier text')) || location.hash",
             ),
             Page("document.title !== 'HIJACK'"),
+            Do(&ShowImages(false)),
+            Page(NO_REMOTE_IMAGE),
         ],
     },
     // A page of 12.7 MB as a `data:` URL: a body of 3 MB and an inline image
