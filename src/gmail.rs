@@ -64,6 +64,9 @@ const LABELS_CREATE: u32 = 5;
 const LABELS_PATCH: u32 = 5;
 const LABELS_DELETE: u32 = 5;
 const FILTERS_LIST: u32 = 1;
+const FILTERS_CREATE: u32 = 5;
+const MESSAGE_INSERT: u32 = 25;
+const MESSAGE_TRASH: u32 = 20;
 const THREAD_MODIFY: u32 = 10;
 const THREAD_TRASH: u32 = 20;
 const THREAD_UNTRASH: u32 = 10;
@@ -170,6 +173,11 @@ impl Thread {
             .find(|m| !m.is_draft())
             .or(self.messages.last())
             .expect("a thread has a message")
+    }
+
+    /// Each message of the thread is a draft. Smart filters do not use such a thread.
+    pub fn only_drafts(&self) -> bool {
+        self.messages.iter().all(Message::is_draft)
     }
 
     /// The newest draft of the thread.
@@ -1392,6 +1400,40 @@ impl Gmail {
     pub fn filters(&self) -> Result<Vec<Filter>> {
         let list: Value = self.get(FILTERS_LIST, "/settings/filters", &[])?;
         Ok(parse_filters(&list))
+    }
+
+    /// `messages.list` of one label, without spam and trash: the ids only.
+    pub fn messages_with_label(&self, label: &str, max: usize) -> Result<Vec<String>> {
+        let max = max.to_string();
+        let query = [("labelIds", label), ("maxResults", max.as_str())];
+        let list: Value = self.get(MESSAGES_LIST, "/messages", &query)?;
+        Ok(list["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// `messages.insert`: put a message into the mailbox. It sends nothing.
+    pub fn insert_message(&self, raw: &str, labels: &[String]) -> Result<String> {
+        let body = json!({ "raw": URL_SAFE.encode(raw), "labelIds": labels });
+        let inserted: Value = self.post(MESSAGE_INSERT, "/messages", body)?;
+        inserted["id"]
+            .as_str()
+            .map(str::to_string)
+            .context("message without id")
+    }
+
+    /// `messages.trash`: move one message to the trash. It deletes nothing.
+    pub fn trash_message(&self, id: &str) -> Result<()> {
+        let _: Value = self.post(MESSAGE_TRASH, &format!("/messages/{id}/trash"), json!({}))?;
+        Ok(())
+    }
+
+    /// `settings.filters.create`. It needs `gmail.settings.basic`.
+    pub fn create_filter(&self, filter: &Filter) -> Result<Filter> {
+        self.post(FILTERS_CREATE, "/settings/filters", serde_json::to_value(filter)?)
     }
 
     /// A `PATCH` with the JSON `body`, or a `DELETE` without a body. It is not

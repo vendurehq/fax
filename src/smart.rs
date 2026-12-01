@@ -24,8 +24,8 @@ pub const MAX_FILTERS: usize = 8;
 pub const MAX_EXAMPLES: usize = 6;
 /// The part of the body of an example that goes to Jev.
 const EXCERPT_CHARS: usize = 500;
-const NAME_CHARS: usize = 40;
-const DESCRIPTION_CHARS: usize = 500;
+pub const NAME_CHARS: usize = 40;
+pub const DESCRIPTION_CHARS: usize = 500;
 /// At this probability or higher, a filter matches: Fax shows the thread in the
 /// view of the filter, and can label or star it.
 pub const MATCH: f64 = 0.7;
@@ -103,6 +103,10 @@ pub struct SmartFilter {
     /// an older revision is out of date.
     #[serde(default)]
     pub revision: u32,
+    /// The hiding actions came through sync and wait until the user saves the
+    /// filter in the editor on this machine.
+    #[serde(default)]
+    pub unconfirmed: bool,
 }
 
 /// The answer of Jev for one filter and one message.
@@ -116,7 +120,7 @@ pub struct Answer {
 }
 
 /// Remove control characters and cut to `limit` characters.
-fn clean(text: &str, limit: usize) -> String {
+pub fn clean(text: &str, limit: usize) -> String {
     text.chars()
         .filter(|c| !c.is_control())
         .take(limit)
@@ -137,6 +141,7 @@ impl SmartFilter {
             actions: Actions::default(),
             mode: Mode::Preview,
             revision: 0,
+            unconfirmed: false,
         }
     }
 
@@ -300,7 +305,7 @@ pub fn decide(filter: &SmartFilter, probability: Option<f64>, may_hide: bool) ->
     let actions = &filter.actions;
     acts.extend(actions.label.clone().map(Act::Label));
     acts.extend(actions.star.then_some(Act::Star));
-    if p >= HIDE && may_hide {
+    if p >= HIDE && may_hide && !filter.unconfirmed {
         acts.extend(actions.skip_inbox.then_some(Act::SkipInbox));
         acts.extend(actions.mark_read.then_some(Act::MarkRead));
     }
@@ -308,7 +313,7 @@ pub fn decide(filter: &SmartFilter, probability: Option<f64>, may_hide: bool) ->
 }
 
 /// The address of a `From` value, in lower case.
-fn address(from: &str) -> String {
+pub fn address(from: &str) -> String {
     let from = from.trim();
     let inner = match (from.rfind('<'), from.rfind('>')) {
         (Some(start), Some(end)) if start < end => &from[start + 1..end],
@@ -317,9 +322,29 @@ fn address(from: &str) -> String {
     inner.trim().to_lowercase()
 }
 
+/// Domains of public mail providers. Anyone can have an address there, so for
+/// these domains only the exact address is a known sender.
+pub const PUBLIC_MAIL: [&str; 14] = [
+    "gmail.com",
+    "googlemail.com",
+    "outlook.com",
+    "hotmail.com",
+    "live.com",
+    "yahoo.com",
+    "icloud.com",
+    "me.com",
+    "proton.me",
+    "protonmail.com",
+    "gmx.de",
+    "gmx.net",
+    "web.de",
+    "aol.com",
+];
+
 /// The sender is the sender of an example that matches, by address or by domain.
-/// Fax checks the address of the `From` header only. A mail can forge this header,
-/// so the action log and its Undo are the second barrier.
+/// A domain of a public mail provider must match by address. Fax checks the
+/// address of the `From` header only. A mail can forge this header, so the action
+/// log and its Undo are the second barrier.
 pub fn known_sender(filter: &SmartFilter, texts: &Texts, from: &str) -> bool {
     let from = address(from);
     let Some((_, domain)) = from.rsplit_once('@').filter(|(_, d)| !d.is_empty()) else {
@@ -331,7 +356,11 @@ pub fn known_sender(filter: &SmartFilter, texts: &Texts, from: &str) -> bool {
         .filter(|e| e.matches)
         .filter_map(|e| texts.get(&e.message_id))
         .map(|text| address(&text.from))
-        .any(|known| known == from || known.rsplit_once('@').is_some_and(|(_, d)| d == domain))
+        .any(|known| {
+            known == from
+                || (!PUBLIC_MAIL.contains(&domain)
+                    && known.rsplit_once('@').is_some_and(|(_, d)| d == domain))
+        })
 }
 
 /// The acts that change a thread whose labels `has` gives. `Show` and the acts
@@ -396,8 +425,14 @@ impl SmartStore {
     }
 
     /// The next free id.
+    /// A random id, so that two machines that sync do not give one id to two filters.
     pub fn next_id(&self) -> u32 {
-        self.filters.iter().map(|f| f.id + 1).max().unwrap_or(1)
+        loop {
+            let id = rand::random::<u32>() % 1_000_000_000 + 1;
+            if self.get(id).is_none() {
+                return id;
+            }
+        }
     }
 
     pub fn can_add(&self) -> bool {
@@ -679,6 +714,39 @@ mod tests {
     }
 
     #[test]
+    fn a_public_mail_domain_needs_the_exact_address() {
+        let friend = mail(
+            "f1-1",
+            "Sam <invented-sender-one-for-the-fax-tests@gmail.com>",
+            "Dinner",
+            "See you.",
+        );
+        let texts = Texts::from([("f1-1".to_string(), ExampleText::of(&friend))]);
+        let mut filter = SmartFilter::new(2, "Sam", "Mail from Sam.");
+        filter.add_example(Example {
+            thread_id: "f1".into(),
+            message_id: "f1-1".into(),
+            matches: true,
+        });
+        let sender = "invented-sender-one-for-the-fax-tests@gmail.com";
+        assert!(known_sender(&filter, &texts, sender));
+        assert!(known_sender(&filter, &texts, &sender.to_uppercase()));
+        // Anyone can have an address at a public mail provider.
+        let other = "invented-sender-two-for-the-fax-tests@gmail.com";
+        assert!(!known_sender(&filter, &texts, other));
+        let one = "invented-sender-one-for-the-fax-tests";
+        let two = "invented-sender-two-for-the-fax-tests";
+        for domain in PUBLIC_MAIL {
+            let texts = Texts::from([(
+                "f1-1".to_string(),
+                ExampleText::of(&mail("f1-1", &format!("{one}@{domain}"), "Hi", "")),
+            )]);
+            assert!(!known_sender(&filter, &texts, &format!("{two}@{domain}")), "{domain}");
+            assert!(known_sender(&filter, &texts, &format!("{one}@{domain}")), "{domain}");
+        }
+    }
+
+    #[test]
     fn decides_by_mode_and_probability() {
         let mut filter = SmartFilter::new(1, "News", "A newsletter about cooking.");
         filter.actions.label = Some("L-cooking".into());
@@ -778,14 +846,13 @@ mod tests {
         let file = directory("save").join("data/smart_filters.json");
         let mut store = SmartStore::load_from(file.clone());
         assert!(store.filters.is_empty());
-        assert_eq!(store.next_id(), 1);
         store.filters = filters();
         store.save();
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(!saved.contains("Speak at our meetup") && saved.contains("e1-1"));
         let loaded = SmartStore::load_from(file.clone());
         assert_eq!(loaded.filters, filters());
-        assert_eq!(loaded.next_id(), 4);
+        assert!(loaded.get(loaded.next_id()).is_none());
         assert!(!file.with_extension("json.tmp").exists());
         loaded.delete();
         assert!(!file.exists());
