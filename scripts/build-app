@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Fax.app: a release binary in an app bundle, signed. See README.md.
+# Build Fax.app: a release binary in an app bundle, signed. See docs/setup.md.
 #
 #   scripts/build-app [--out <dir>]
 #
