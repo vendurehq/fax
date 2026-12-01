@@ -354,6 +354,7 @@ mod tests {
             from_email: "alex@example.com".into(),
             to: "Ann Lee <ann@example.com>".into(),
             cc: "bo@example.com".into(),
+            bcc: String::new(),
             subject: "Re: Plan".into(),
             date: 1_700_000_000_000,
             snippet: String::new(),

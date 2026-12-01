@@ -20,6 +20,7 @@ mod mime;
 mod net;
 mod oauth;
 mod panic_log;
+mod recipients;
 mod reply;
 mod schedule;
 mod signature;

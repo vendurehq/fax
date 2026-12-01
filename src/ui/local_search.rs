@@ -529,6 +529,7 @@ mod tests {
             from_email: from.1.into(),
             to: "Alex Morgan <alex.morgan@example.com>".into(),
             cc: String::new(),
+            bcc: String::new(),
             subject: subject.into(),
             date,
             snippet: snippet.into(),

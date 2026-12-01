@@ -382,6 +382,7 @@ mod tests {
             from_email: "ann@example.com".into(),
             to: String::new(),
             cc: String::new(),
+            bcc: String::new(),
             subject: "Plan".into(),
             date: 0,
             snippet: String::new(),
@@ -403,9 +404,11 @@ mod tests {
         let page = Page {
             token: TOKEN,
             me: "",
+            address: "",
             inline: &inline,
             expanded: &Default::default(),
             quotes: &Default::default(),
+            recipients: &Default::default(),
         };
         let page = document(&thread, false, |_| String::new(), &page);
         let urls = fax_urls(&page);

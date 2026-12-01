@@ -215,6 +215,7 @@ mod tests {
             from_email: from.into(),
             to: to.into(),
             cc: cc.into(),
+            bcc: String::new(),
             id: "m".into(),
             from_name: String::new(),
             subject: String::new(),
