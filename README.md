@@ -25,6 +25,7 @@
 - Sort the 50 newest inbox threads into "Action required" and "Everything else" with optional [Jev](#jev).
 - Move through threads with `j` and `k`, archive with `e`, and undo the last action with `z` while its notice shows.
 - Search with `/` and Gmail operators such as `from:` and `has:attachment`.
+- Find a thread with `⌘K`: the mail in memory shows at once, and the results of Gmail follow.
 - Write a new message with `c`. Type Markdown for headings, lists, links and code, with your Gmail signature below.
 - Reply all with `a`, forward with `f`, and attach files with `⌘⇧A`.
 - Describe a smart filter in plain words. Preview its matches before you turn on its label and other actions.
@@ -290,6 +291,19 @@ Press `/` or click the magnifier in the header of the list to open the search fi
 - **Jev.** A search does not start Jev.
 - **Actions.** Each thread action works in the results. A thread that you archive stays in the results, unless the query has `in:inbox`. A thread that you delete or mark as spam leaves them, unless the query includes the trash or the spam. Other changes, for example a read mark in a search for `is:unread`, show at once, and the thread stays until the next sync.
 
+### Search palette
+
+Press `⌘K` to open the search palette over the window. Type a query. The palette shows the threads that Fax has in memory at once, at each key. After a pause of 300 ms, Fax sends the same query to Gmail unchanged. The results of Gmail go below the local results when they arrive. A row is never shown twice, and no row moves, so the highlighted row stays under the cursor. The line at the bottom says "Searching Gmail…", the number of results from Gmail, or the error of Gmail. A new key drops the request of the old query.
+
+- **Keys.** `↓` / `↑` or `⌃N` / `⌃P` move. `↵` opens the thread. `Tab`, or `↵` on a filter row, completes the filter. `⌘↵` opens the results view `Search: <query>` with all results of Gmail. `Esc` or a second `⌘K` closes the palette, and the focus goes back to where it was.
+- **Open.** A thread of the open view opens in place. Another thread opens in the results view of the query, at the top of its list, also when Gmail does not list it. `Esc` on the list then goes back to the view before the search.
+- **Filters.** With an empty field, the palette shows the section "Filters": each operator that the local search and Gmail both know, with an example. `↵` or a click puts the operator into the field, with the cursor after the colon. When the last word starts the name of an operator (for example `fr`), the operator row shows above the threads. The first thread keeps the highlight, so `↵` opens it, and `Tab` completes the operator. After an operator, the rows show values from the loaded mail: the senders for `from:` and `to:`, your labels for `label:`, and the values of `in:`, `is:` and `has:`. The operators that apply show as chips below the field. An unknown or invalid operator gets no chip.
+- **Marks.** A row marks the words of the sender, the subject and the text line that a word of the query starts.
+- **Local matches.** Each word of the query must be the start of a word in the sender, the subject, the snippets or a loaded body, without case and without accents. Threads from the sender come first, then from the subject, then from the text, and then the newest first. The local search knows `from:`, `to:`, `subject:`, `is:unread`, `is:starred`, `has:attachment`, `label:`, `in:inbox`, `in:sent`, `in:starred`, `in:drafts`, `in:spam`, `in:trash` and `in:anywhere`, and `after:` and `before:` with a date as `2026/01/31` or `2026-01-31` (the start of that day in local time. Gmail can use another time zone, so a thread near midnight can differ). A query with another operator, a `-` term, quotes, parentheses or `OR` shows the results of Gmail only, and the palette says so.
+- **What is in memory.** The threads of the open view (at most 300) and of the views that you opened before (at most 500). A thread from a sync has its headers and its snippet. Its bodies are in memory only after you opened it. So the local results are good for recent mail. Old mail comes from Gmail.
+- **Not in the palette.** The palette does not start Jev, has no thread actions and no commands, and leaves out spam and trash unless the query names them. In the composer and in the reply box, `⌘K` adds a link. Press `Esc` first to leave the reply box. The palette does not open over the composer or a dialog, the feedback dialog included. `⌘⇧I` closes the palette and opens the feedback dialog.
+- **Quota.** A Gmail search of the palette is one `threads.list` with `maxResults` 10 (10 units), and 40 units for the headers of each result that Fax does not have in memory: 10 to 410 units. The bodies load only when you open a thread (120 units).
+
 ## Older threads
 
 A view loads 50 threads first. When you scroll to 30 rows before the end of the list, or move there with `j` or `↓`, Fax loads the next page of 50 with the `nextPageToken` of Gmail. Loading rows show at the end of the list while it loads. Paging goes on until Gmail sends no token, in the inbox, in each label, in All Mail and in the results of a search. The views of Jev (Action required, Everything else, the categories) show the first page only and do not page.
@@ -513,6 +527,8 @@ Select several conversations and use the keys of the thread actions on all of th
 | `f` | Forward the newest message |
 | `c` | New message |
 | `/` | Search |
+| `⌘K` | Search palette. In the composer and in the reply box: add a link |
+| `Tab` | In the search palette: complete the filter of the last word |
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧↵` | Send the message or the reply later: choose a time |
 | `⌘⇧S` | Remove the signature from the message or the reply |
@@ -546,6 +562,8 @@ In a new message:
 - The open view keeps the data of at most 300 threads. Far rows load again when you scroll to them.
 - Jev sorts the 50 newest threads of the inbox only.
 - Fax keeps no list of recent searches.
+- The search palette finds locally only the threads in memory. Gmail web searches its full index at once, and suggests contacts and operators while you type. Fax has no index on disk.
+- Gmail matches whole words, and the local search of the palette matches the start of a word. So `invo` can show a thread from memory that Gmail does not list for `invo`.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
 - `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
 - Fax does not change or delete Gmail filters. It creates a Gmail filter only for the sender of a smart filter (`⌘⇧G`).

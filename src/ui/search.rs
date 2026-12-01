@@ -15,7 +15,7 @@ use crate::theme::{self, Palette};
 pub(super) struct Search {
     field: Option<Field>,
     /// The view before the first search, for the way back.
-    back: Option<View>,
+    pub(super) back: Option<View>,
     /// The query that Gmail did not accept.
     refused: Option<String>,
 }
