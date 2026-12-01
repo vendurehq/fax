@@ -32,6 +32,41 @@ const PASTE: &str = "fax.paste('<meta charset=utf-8><div style=\"font-family:Com
     <img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" alt=\"dot\"><script>window.faxHostile=4</script></div>\
     <ul><li>one</li><li>two</li></ul><p>A <a href=\"https://example.com\">safe link</a>.</p>', '')";
 
+/// Real key events of the keys that edit or move the caret, after the
+/// steps that open an editor. Each key must do its function and put no
+/// character into the text: the AppKit value of Delete is U+007F and the
+/// values of the arrow keys, Forward Delete, Home and End are in U+F700 to
+/// U+F8FF.
+macro_rules! control_keys {
+    ($($open:expr),* $(,)?) => {
+        &[
+            $($open,)*
+            Native("text:Hi thanks"),
+            Native("backspace"),
+            Native("left"),
+            Native("left"),
+            Native("delete"),
+            Native("right"),
+            Native("home"),
+            Native("end"),
+            Native("alt-left"),
+            Native("text:X"),
+            Native("shift-left"),
+            Native("backspace"),
+            Native("down"),
+            Native("up"),
+            Native("up"),
+            Native("text:A"),
+            Expect(
+                "(() => { const t = document.getElementById('doc').textContent;\
+                 return (fax.output().text === 'AHi thak'\
+                 && !/[\\u0000-\\u0009\\u000b-\\u001f\\u007f\\ue000-\\uf8ff]/.test(t))\
+                 || JSON.stringify(fax.output().text) + ' ' + JSON.stringify(t); })()",
+            ),
+        ]
+    };
+}
+
 pub const SCENES: &[Scene] = &[
     // Each input rule, typed key by key.
     Scene {
@@ -378,5 +413,23 @@ pub const SCENES: &[Scene] = &[
             ),
             Native("cmd-enter"),
         ],
+    },
+    // Delete, Forward Delete, the arrow keys, Home and End as real key
+    // events, in the composer and in the reply box, each with the signature.
+    Scene {
+        name: "check-control-keys",
+        about: "Real Delete, Forward Delete, arrow, Home and End keys in the composer body: no character in the text",
+        steps: control_keys![
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Control keys"),
+            Press("tab"),
+        ],
+    },
+    Scene {
+        name: "check-control-keys-reply",
+        about: "Real Delete, Forward Delete, arrow, Home and End keys in the reply box: no character in the text",
+        steps: control_keys![Open("contract"), Press("r")],
     },
 ];
