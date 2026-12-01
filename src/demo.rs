@@ -280,6 +280,104 @@ const PHOTOS_REPLY: &str = r##"<body style="overflow-wrap: break-word; -webkit-n
 const BUDGET_REPLY: &str = r##"<div class="elementToProof" style="font-family:Aptos,Calibri,Helvetica,sans-serif;font-size:12pt;color:rgb(0,0,0)">Approved. Please book the hours on project 4471.</div><div class="elementToProof" style="font-family:Aptos,Calibri,Helvetica,sans-serif;font-size:12pt;color:rgb(0,0,0)"><br>Marco</div><div id="appendonsend"></div><hr style="display:inline-block;width:98%" tabindex="-1"><div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" style="font-size:11pt" color="#000000"><b>From:</b> Alex Morgan &lt;alex.morgan@example.com&gt;<br><b>Sent:</b> Wednesday, 5 November 2026 09:30<br><b>To:</b> Marco Anand &lt;marco.anand@example.com&gt;<br><b>Subject:</b> Budget for Q1</font><div>&nbsp;</div></div><div><div>Hi Marco,</div><div><br></div><div>Can you approve 40 hours for the design work in Q1?</div><div><br></div><div>Alex</div></div>"##;
 const CHAIRS_FORWARD: &str = r##"<div dir="ltr">Alex, this is the offer that I mentioned. What do you think?<br><br>Theo<br><br><div class="gmail_quote gmail_quote_container"><div dir="ltr" class="gmail_attr">---------- Forwarded message ---------<br>From: <strong class="gmail_sendername" dir="auto">Seatwell Sales</strong> <span dir="auto">&lt;sales@example.com&gt;</span><br>Date: Mon, 10 Nov 2026 at 08:15<br>Subject: Offer for the new office chairs<br>To: &lt;theo.brandt@example.com&gt;<br></div><br><br><div>Dear Theo,<br><br>Twelve chairs of the model Arc cost 3,480 EUR, with delivery in two weeks.<br><br>Seatwell Sales</div></div></div>"##;
 
+/// A mail that tries to leave the mail view, load remote content and run
+/// script. The check scene `check-mail-view` uses it.
+const HOSTILE: &str = r##"<p id="lead">This mail tries to leave the mail view.</p>
+<meta http-equiv="refresh" content="0;url=data:text/html,HIJACK">
+<link rel="stylesheet" href="data:text/css,%23csp%7Bcolor:rgb(255,0,0)%7D">
+<p id="csp">This text is not red.</p>
+<p><a id="data-link" href="data:text/html,HIJACK">A data link</a> <a id="blank-link" href="about:blank">A blank link</a> <a id="file-link" href="file:///etc/hosts">A file link</a></p>
+<img id="remote" src="https://example.com/pixel.png" width="8" height="8" alt="">
+<img id="handler" src="cid:missing@example.com" onerror="document.title='HIJACK'" alt="">
+<img id="cid" src="cid:logo@example.com" alt="">
+<script>document.title = 'HIJACK'</script>
+<div class="gmail_quote">On Mon, 3 Nov 2026 at 09:00, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:<br><blockquote class="gmail_quote">Earlier text of the thread.</blockquote></div>"##;
+
+/// The thread of `HOSTILE`, archived.
+pub fn hostile() -> Thread {
+    let mut hostile = thread(
+        "hostile",
+        &[],
+        vec![Mail {
+            html: Some(HOSTILE),
+            ..mail(
+                ("Mallory Test", "mallory@example.com"),
+                "A mail that tries to leave the mail view",
+                at(40, 9, 0),
+                "This mail tries to leave the mail view.",
+            )
+        }
+        .with(vec![Attachment {
+            content_id: Some("logo@example.com".into()),
+            inline: true,
+            ..local("1", "logo.png", "image/png", logo())
+        }])],
+    );
+    hostile.messages[0].label_ids.retain(|label| label != "INBOX");
+    hostile
+}
+
+/// An archived thread with a body of about 3 MB and one inline image of
+/// about 4.9 MB. Its page is a `data:` URL of about 12.7 MB. The check scene
+/// `check-mail-large` uses it.
+pub fn large() -> Thread {
+    large_mail("large", 1)
+}
+
+/// An archived thread with a body of about 3 MB and four inline images of
+/// about 4.9 MB each: the most images that the mail view shows
+/// (`attachments::MAX_IMAGES`). As a `data:` URL, its page has about 38.9 MB.
+/// The check scene `check-mail-huge` uses it.
+pub fn huge() -> Thread {
+    large_mail("huge", 4)
+}
+
+/// A thread with a body of about 3 MB and `images` inline images of about
+/// 4.9 MB each. Each image is the logo, with bytes after its end.
+fn large_mail(id: &str, images: usize) -> Thread {
+    let mut html = String::new();
+    for image in 0..images {
+        html.push_str(&format!("<img src=\"cid:large-{image}@example.com\" alt=\"\">"));
+    }
+    let mut paragraph = 0;
+    while html.len() < 3_000_000 {
+        paragraph += 1;
+        html.push_str(&format!(
+            "<p>Paragraph {paragraph} of the large test mail. The text is invented.</p>"
+        ));
+    }
+    html.push_str("<p id=\"end\">The end of the large test mail.</p>");
+    let image = || {
+        let mut bytes = logo();
+        bytes.resize(4_900_000, b'.');
+        bytes
+    };
+    let mut large = thread(
+        id,
+        &[],
+        vec![
+            mail(
+                ("Pat Example", "pat@example.com"),
+                "A large mail",
+                at(41, 9, 0),
+                "A large mail.",
+            )
+            .with(
+                (0..images)
+                    .map(|index| Attachment {
+                        content_id: Some(format!("large-{index}@example.com")),
+                        inline: true,
+                        ..local(&index.to_string(), "large.png", "image/png", image())
+                    })
+                    .collect(),
+            ),
+        ],
+    );
+    large.messages[0].html = Some(html);
+    large.messages[0].label_ids.retain(|label| label != "INBOX");
+    large
+}
+
 pub fn older(count: usize) -> Vec<Thread> {
     const SENDERS: [(&str, &str); 4] = [
         ("Marco Anand", "marco.anand@example.com"),

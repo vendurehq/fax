@@ -42,6 +42,9 @@ pub enum Step {
     /// Add this many older threads to the inbox of the fixture, and sync the open view.
     /// Jev has sorted those of the first page.
     Older(usize),
+    /// Add the thread that this function gives to the fixture, and sync the
+    /// open view.
+    Add(fn() -> crate::gmail::Thread),
     /// Scroll the list to its end.
     ListEnd,
     /// Show the open view while its next page loads, scrolled to the end.
@@ -56,6 +59,13 @@ pub enum Step {
     /// A JavaScript expression in the open editor that must give `true`.
     /// A capture with another result fails.
     Expect(&'static str),
+    /// A JavaScript expression in the mail view that must give `true` within
+    /// five seconds and then stay `true` for one second. `R` is the shadow
+    /// root of the first mail. Captures only: the tests have no web view.
+    Page(&'static str),
+    /// Click the element of this CSS selector in the mail view once: in the
+    /// shadow root of the first mail, or else in the page. Captures only.
+    Click(&'static str),
     /// The next parts that the open editor sends must be those of this
     /// Markdown and of the signature. A capture with other parts fails.
     Sends(&'static str, Sig),
@@ -178,6 +188,10 @@ other teams and puts them in the shared folder.\n\n\
 Please read the notes and add what is missing. I will send the final \
 version on Monday morning.\n\n\
 Thanks to everyone for the good work.\n";
+
+/// The mail view shows the page that the app loaded, and the first mail in it.
+const OWN_PAGE: &str = "location.href.startsWith('data:text/html;charset=utf-8;base64,') \
+    && !!R && !!R.getElementById('lead') && !document.body.textContent.includes('HIJACK')";
 
 pub const SCENES: &[Scene] = &[
     Scene {
@@ -1808,6 +1822,72 @@ pub const CHECKS: &[Scene] = &[
             Clock(22 * 3600 + 30 * 60),
         ],
     },
+    // The mail view shows only the page that the app loaded. A mail cannot
+    // navigate it, load a remote image or a style, or run script.
+    Scene {
+        name: "check-mail-view",
+        steps: &[
+            AllMail,
+            Add(demo::hostile),
+            Open("hostile"),
+            Page(OWN_PAGE),
+            Page("location.hash === '#m-hostile-0' || location.hash"),
+            Page(
+                "document.querySelector('meta[http-equiv=Content-Security-Policy]').content \
+                 === \"default-src 'none'; style-src 'unsafe-inline'; img-src data:\"",
+            ),
+            Page("getComputedStyle(R.getElementById('csp')).color !== 'rgb(255, 0, 0)'"),
+            Page("R.getElementById('remote').complete && R.getElementById('remote').naturalWidth === 0"),
+            Page("R.getElementById('cid').src.startsWith('data:image/png') && R.getElementById('cid').naturalWidth > 0"),
+            Page("document.title !== 'HIJACK'"),
+            Click("#data-link"),
+            Page(OWN_PAGE),
+            Click("#blank-link"),
+            Page(OWN_PAGE),
+            Click("#file-link"),
+            Page(OWN_PAGE),
+            // A `fax:` control of the page goes to the app: the quote opens.
+            Click("a.dots"),
+            Page(
+                "location.hash === '#q-hostile-0' && [...document.querySelectorAll('.html > div')] \
+                 .some(div => div.shadowRoot.textContent.includes('Earlier text')) || location.hash",
+            ),
+            Page("document.title !== 'HIJACK'"),
+        ],
+    },
+    // A page of 12.7 MB as a `data:` URL: a body of 3 MB and an inline image
+    // of 4.9 MB.
+    Scene {
+        name: "check-mail-large",
+        steps: &[
+            AllMail,
+            Add(demo::large),
+            Open("large"),
+            Page("location.href.length > 12000000 || location.href.length"),
+            Page("location.hash === '#m-large-0' || location.hash"),
+            Page("!!R.getElementById('end')"),
+            Page(
+                "[...R.querySelectorAll('img')].filter(i => i.src.startsWith('data:image/png') \
+                 && i.complete && i.naturalWidth > 0).length === 1",
+            ),
+        ],
+    },
+    // A page that is too large for a `data:` URL: a body of 3 MB and four
+    // inline images of 4.9 MB. It loads with `load_html`, at its top.
+    Scene {
+        name: "check-mail-huge",
+        steps: &[
+            AllMail,
+            Add(demo::huge),
+            Open("huge"),
+            Page("location.href === 'about:blank' || location.href.slice(0, 40)"),
+            Page("!!R.getElementById('end')"),
+            Page(
+                "[...R.querySelectorAll('img')].filter(i => i.src.startsWith('data:image/png') \
+                 && i.complete && i.naturalWidth > 0).length === 4",
+            ),
+        ],
+    },
     // A signature that the user edited stays with another From address.
     Scene {
         name: "check-from-signature",
@@ -1972,6 +2052,22 @@ impl Fax {
                     }
                     Expect(script) => {
                         if let Some(result) = expect(&this, script, &draw, cx).await?
+                            && result != "true"
+                        {
+                            checks.fail(format!("step {}: `{script}` gave {result}", index + 1));
+                        }
+                    }
+                    Click(selector) => this.read_with(cx, |fax, cx| {
+                        let script = format!(
+                            "{{ const R = document.querySelector('.html > div')?.shadowRoot; \
+                             (R?.querySelector('{selector}') ?? document.querySelector('{selector}')).click(); }}"
+                        );
+                        if let Some(web) = &fax.web {
+                            web.read(cx).raw().evaluate_script(&script).ok();
+                        }
+                    })?,
+                    Page(script) => {
+                        if let Some(result) = page(&this, script, &draw, cx).await?
                             && result != "true"
                         {
                             checks.fail(format!("step {}: `{script}` gave {result}", index + 1));
@@ -2168,6 +2264,12 @@ fn play(
         })?,
         Filter(id) => this.update(cx, |fax, cx| fax.set_view(super::View::Smart(*id), cx))?,
         Older(count) => this.update(cx, |fax, cx| fax.show_older(*count, cx))?,
+        Add(thread) => this.update(cx, |fax, cx| {
+            if let Some(fixture) = &mut fax.fixture {
+                fixture.push(thread());
+            }
+            fax.sync(cx);
+        })?,
         ListEnd => this.update(cx, |fax, cx| {
             fax.list.scroll_to_end();
             cx.notify();
@@ -2273,7 +2375,7 @@ fn play(
         Clock(seconds) => this.update(cx, |fax, cx| fax.demo_clock(*seconds, cx))?,
         Scheduled => this.update(cx, |fax, cx| fax.demo_scheduled(cx))?,
         Changes(id) => this.update(cx, |fax, _| fax.demo_change_draft(id))?,
-        Native(_) | Expect(_) => unreachable!("the scene loop plays it"),
+        Native(_) | Expect(_) | Page(_) | Click(_) => unreachable!("the scene loop plays it"),
     }
     Ok(())
 }
@@ -2405,6 +2507,61 @@ async fn expect(
         }
         if start.elapsed() > Duration::from_secs(5) {
             return Ok(Some("no result".into()));
+        }
+        cx.background_executor().timer(FRAME).await;
+        draw();
+    }
+}
+
+/// Evaluate `script` in the mail view until it gives `true`, and then for one
+/// second more. The result is `true`, the first other result after a `true`,
+/// or the last result after five seconds. `None` without a mail view.
+async fn page(
+    this: &WeakEntity<Fax>,
+    script: &str,
+    draw: &impl Fn(),
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<String>> {
+    let script = format!(
+        "(() => {{ const R = document.querySelector('.html > div')?.shadowRoot; return ({script}); }})()"
+    );
+    let start = Instant::now();
+    let mut held: Option<Instant> = None;
+    let mut last;
+    loop {
+        let result = Arc::new(Mutex::new(None));
+        let started = this.read_with(cx, |fax, cx| {
+            let result = result.clone();
+            let web = fax.web.as_ref()?;
+            web.read(cx)
+                .raw()
+                .evaluate_script_with_callback(&script, move |value| {
+                    *result.lock().unwrap() = Some(value)
+                })
+                .ok()
+        })?;
+        if started.is_none() {
+            return Ok(None);
+        }
+        // A page that loads can drop a script. Then the next one goes.
+        let asked = Instant::now();
+        last = "no result".into();
+        while asked.elapsed() < Duration::from_secs(1) {
+            if let Some(value) = result.lock().unwrap().take() {
+                last = value;
+                break;
+            }
+            cx.background_executor().timer(FRAME).await;
+            draw();
+        }
+        match (last == "true", held) {
+            (true, None) => held = Some(Instant::now()),
+            (true, Some(since)) if since.elapsed() > Duration::from_secs(1) => {
+                return Ok(Some(last));
+            }
+            (false, Some(_)) => return Ok(Some(last)),
+            (false, None) if start.elapsed() > Duration::from_secs(5) => return Ok(Some(last)),
+            _ => {}
         }
         cx.background_executor().timer(FRAME).await;
         draw();
