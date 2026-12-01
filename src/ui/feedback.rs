@@ -679,6 +679,49 @@ mod tests {
         assert!(!is_open(cx, &fax));
     }
 
+    fn act(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, action: impl gpui_kit::Action) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(action), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_item_opens_the_dialog_but_not_over_the_composer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(crate::menu::set);
+        press(cx, window, "c");
+        act(cx, window, crate::menu::SendFeedback);
+        assert!(!is_open(cx, &fax));
+        cx.update_window(window, |_, _, cx| fax.update(cx, |fax, cx| fax.close_composer(cx)))
+            .unwrap();
+        act(cx, window, crate::menu::SendFeedback);
+        assert!(is_open(cx, &fax));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_shift_i_runs_one_time_with_the_menu_keys(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(crate::menu::set);
+        // The keys that GPUI also gave to the menu action.
+        let menu = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = menu.clone();
+        let _keys = cx.update(|cx| {
+            cx.observe_keystrokes(move |event, _, _| {
+                if event.action.as_ref().is_some_and(|a| a.partial_eq(&crate::menu::SendFeedback)) {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        press(cx, window, "cmd-shift-i");
+        assert!(is_open(cx, &fax));
+        assert_eq!(menu.get(), 0, "the key handler runs, and the menu action does not");
+        type_text(cx, window, "One");
+        cx.read(|cx| assert_eq!(fax.read(cx).feedback_text(cx), "One"));
+    }
+
     #[gpui_kit::test]
     fn a_long_feedback_shows_the_notice(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);

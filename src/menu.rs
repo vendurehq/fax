@@ -4,17 +4,19 @@ use gpui_kit::*;
 
 actions!(
     fax,
-    [About, CheckForUpdates, OpenSettings, Hide, HideOthers, ShowAll, Quit]
+    [About, CheckForUpdates, SendFeedback, OpenSettings, Hide, HideOthers, ShowAll, Quit]
 );
 
 /// Set the menu bar. `main.rs` calls it for the app with a visible window,
-/// not for a capture. `ui::Fax` handles `CheckForUpdates` and `OpenSettings`.
+/// not for a capture. `ui::Fax` handles `CheckForUpdates`, `SendFeedback` and
+/// `OpenSettings`.
 pub fn set(cx: &mut App) {
     cx.bind_keys([
-        // `Fax::key_down` keeps `⌘⇧U` and `⌘,`, and stops them, so that AppKit
-        // does not also give them to the menu. No element has the context
-        // "menu", so these two bindings only show the keys in the menu.
+        // `Fax::key_down` keeps `⌘⇧U`, `⌘⇧I` and `⌘,`, and stops them, so that
+        // AppKit does not also give them to the menu. No element has the
+        // context "menu", so these three bindings only show the keys in the menu.
         KeyBinding::new("cmd-shift-u", CheckForUpdates, Some("menu")),
+        KeyBinding::new("cmd-shift-i", SendFeedback, Some("menu")),
         KeyBinding::new("cmd-,", OpenSettings, Some("menu")),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
@@ -30,6 +32,7 @@ pub fn set(cx: &mut App) {
         items: vec![
             MenuItem::action("About Fax", About),
             MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::action("Send Feedback…", SendFeedback),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),

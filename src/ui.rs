@@ -2255,6 +2255,7 @@ impl Fax {
         if self.setup_file_key(event, window, cx) {
             return;
         }
+        // Stop the key, or AppKit also gives it to the app menu.
         if modifiers.platform && modifiers.shift && key == "i" && self.compose.is_none() {
             self.open_feedback(window, cx);
             return cx.stop_propagation();
@@ -3868,6 +3869,9 @@ impl Render for Fax {
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &menu::CheckForUpdates, _, cx| {
                 this.check_for_updates(cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SendFeedback, window, cx| {
+                this.open_feedback(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::OpenSettings, window, cx| {
                 this.open_settings(window, cx);
