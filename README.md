@@ -317,6 +317,14 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
 - A `cid:` image shows when it is a PNG, JPEG, GIF or WebP file of at most 5 MB, and the images of one thread together are at most 20 MB. Fax checks the type from the bytes, and puts the image into the page as a `data:` URL before the page loads. An SVG part never goes into the page, because SVG can hold script and links. Fax lists it as an attachment.
 
+## Conversation view
+
+- **Closed messages.** A thread opens with its newest message, its unread messages and its drafts open. In the results of a search, the messages whose sender or text contains each word of the query are also open. Each other message is one row: the sender, the start of its text, a paperclip when it has files, and the date. A click on a row opens the message. A click on the header of an open message closes it, but the last open message stays open. `;` or the button in the thread header opens each message, and when each one is open, closes all but the newest. A closed row has no reply controls. Open the message to answer it, or use `r`, `a` or `f` for the newest message.
+- **Place.** When a thread opens, the view shows the first open message that is unread, or else the newest message. After a click on a control, the view shows that message or that control at the top.
+- **Hidden quotes.** Fax hides the quote at the end of a message: the earlier message that a reply quotes, with its attribution line ("On … wrote:"). `•••` shows it below the control and hides it again. Fax finds the quotes of Gmail (`gmail_quote`), Apple Mail (`blockquote type=cite`), Outlook (`#appendonsend`, `#divRplyFwdMsg`, the header block with From and Sent), Yahoo (`yahoo_quoted`) and Thunderbird (`moz-cite-prefix`), and in plain text an attribution line with `>` lines to the end. A quote with text of the author after it or between its parts stays, a forward stays, and a message that is only a quote stays. Reply, reply all and forward quote the complete message.
+- **Session only.** Fax keeps the open messages and the open quotes of each thread until it quits. A message that arrives in the open thread is open. No file keeps the state.
+- **No script.** The mail view has no JavaScript. Each control is a link with the token of the page, so a mail cannot make a control. A click loads the page again from a `data:` URL whose fragment is the message or the control.
+
 ## Attachments
 
 The attachments of a message show as rows below its body: an icon for the type, the name and the size. An image that the mail shows with `cid:` has no row. The paperclip button in the thread header and the key `v` open the file list of the thread.
@@ -455,6 +463,7 @@ Select several conversations and use the keys of the thread actions on all of th
 | `⇧L` | New label |
 | `⇧R` / `⇧D` | Rename or delete the label of the open view |
 | `⇧F` | Filters |
+| `;` | Open each message of the thread, or close all but the newest |
 | `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
