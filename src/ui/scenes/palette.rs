@@ -50,7 +50,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "palette-complete",
-        about: "The last word starts an operator: the operator is the first row and highlighted, the threads follow, Tab Complete in the footer",
+        about: "The last word starts an operator: the operator row is above the threads, the first thread is highlighted, Tab Complete in the footer",
         steps: &[Do(&SlowGmail), Press("cmd-k"), Type("halden to")],
     },
     Scene {

@@ -190,15 +190,22 @@ impl Fax {
             return;
         }
         finder.completions = completions;
-        finder.highlight = 0;
-        finder.scroll.scroll_to_item(0);
+        let changed = text != finder.text;
+        if changed {
+            finder.query = Query::parse(&text);
+            finder.rows = finder.index.search(&finder.query);
+            finder.text = text;
+        }
+        // A word can start the name of an operator by chance ("invoice"), so `↵` opens
+        // the first thread. The values of an operator ("from:") stay first.
+        let values = !value.ends_with(char::is_whitespace)
+            && value.split_whitespace().last().is_some_and(|word| word.contains(':'));
+        finder.highlight = if values || finder.rows.is_empty() { 0 } else { finder.completions.len() };
+        finder.scroll.scroll_to_item(finder.highlight);
         cx.notify();
-        if text == finder.text {
+        if !changed {
             return;
         }
-        finder.query = Query::parse(&text);
-        finder.rows = finder.index.search(&finder.query);
-        finder.text = text;
         finder.generation += 1;
         finder.current.store(finder.generation, Ordering::Relaxed);
         finder.remote = if finder.query.is_empty() { Remote::Idle } else { Remote::Searching };
@@ -486,6 +493,7 @@ impl Fax {
             Remote::Done(count) => (format!("{count} results from Gmail").into(), p.text_tertiary),
             Remote::Failed(error) => (format!("Gmail: {error}").into(), p.destructive_text),
         };
+        let completing = finder.highlight < finder.completions.len();
         div()
             .flex()
             .flex_none()
@@ -497,13 +505,16 @@ impl Fax {
             .border_color(p.border)
             .text_size(theme::TEXT_MINI)
             .child(div().flex_1().min_w_0().truncate().text_color(color).child(text))
-            .when(!finder.completions.is_empty(), |line| {
+            .when(!completing && !finder.completions.is_empty(), |line| {
                 line.child(kbd("Tab", p)).child(div().text_color(p.text_tertiary).child("Complete"))
             })
-            .child(kbd("↵", p))
-            .child(div().text_color(p.text_tertiary).child("Open"))
-            .child(kbd("⌘↵", p))
-            .child(div().text_color(p.text_tertiary).child("All results"))
+            .when(completing || !finder.rows.is_empty(), |line| {
+                line.child(kbd("↵", p))
+                    .child(div().text_color(p.text_tertiary).child(if completing { "Complete" } else { "Open" }))
+            })
+            .when(!finder.text.is_empty(), |line| {
+                line.child(kbd("⌘↵", p)).child(div().text_color(p.text_tertiary).child("All results"))
+            })
     }
 
     /// The row of a completion: the operator, what it does, and an example.
@@ -639,7 +650,7 @@ impl Fax {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(p.text)
+                                .text_color(p.text_secondary)
                                 .child(marked(last.subject.clone(), &subject_words, p)),
                         )
                         .children(labels),
@@ -1079,6 +1090,55 @@ mod tests {
         assert!(!rows(cx, &fax).0.is_empty());
     }
 
+    /// Type `text`. An operator row is first, and the first thread has the highlight.
+    /// Enter opens that thread.
+    fn enter_opens_the_first_thread(cx: &mut TestAppContext, text: &str) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, text);
+        let (ids, highlight, _) = rows(cx, &fax);
+        let completions = field(cx, &fax).1;
+        assert!(!completions.is_empty());
+        assert!(!ids.is_empty());
+        assert_eq!(highlight, completions.len());
+        keys(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.palette.is_open());
+            assert_eq!(fax.selected.as_deref(), Some(ids[0].as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn enter_opens_the_thread_while_invoice_is_typed(cx: &mut TestAppContext) {
+        // "in" is the start of "invoice" and the name of `in:`.
+        enter_opens_the_first_thread(cx, "in");
+    }
+
+    #[gpui_kit::test]
+    fn enter_opens_the_thread_after_workshop_in(cx: &mut TestAppContext) {
+        enter_opens_the_first_thread(cx, "workshop in");
+    }
+
+    #[gpui_kit::test]
+    fn tab_completes_the_operator_row_that_has_no_highlight(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "workshop in");
+        keys(cx, window, "tab");
+        assert_eq!(field(cx, &fax).0, "workshop in:");
+    }
+
+    #[gpui_kit::test]
+    fn up_then_enter_completes_the_operator_row(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "workshop in");
+        keys(cx, window, "up enter");
+        assert_eq!(field(cx, &fax).0, "workshop in:");
+        cx.read(|cx| assert!(fax.read(cx).palette.is_open()));
+    }
+
     #[gpui_kit::test]
     fn tab_completes_the_last_word_and_the_mail_rows_stay(cx: &mut TestAppContext) {
         let (window, fax) = demo(cx);
@@ -1088,7 +1148,9 @@ mod tests {
         typed(cx, window, " ha");
         // The operator is the first row. The rows of the threads follow it.
         assert_eq!(field(cx, &fax).1, ["has:attachment"]);
-        assert_eq!(rows(cx, &fax).1, 0);
+        // Tab completes the operator row, also when a thread has the highlight.
+        let (ids, highlight, _) = rows(cx, &fax);
+        assert_eq!(highlight, if ids.is_empty() { 0 } else { 1 });
         keys(cx, window, "tab");
         let (text, completions) = field(cx, &fax);
         assert_eq!(text, "halden has:attachment");
@@ -1105,24 +1167,6 @@ mod tests {
         keys(cx, window, "enter");
         assert_eq!(field(cx, &fax).0, "halden has:attachment from:club@example.com ");
         cx.read(|cx| assert!(fax.read(cx).palette.is_open()));
-    }
-
-    #[gpui_kit::test]
-    fn down_moves_from_the_completions_to_the_threads(cx: &mut TestAppContext) {
-        let (window, fax) = demo(cx);
-        keys(cx, window, "cmd-k");
-        typed(cx, window, "halden");
-        typed(cx, window, " to");
-        let (ids, ..) = rows(cx, &fax);
-        assert_eq!(field(cx, &fax).1, ["to:"]);
-        assert!(!ids.is_empty());
-        // Row 0 is the completion, row 1 the first thread.
-        keys(cx, window, "down enter");
-        cx.read(|cx| {
-            let fax = fax.read(cx);
-            assert!(!fax.palette.is_open());
-            assert_eq!(fax.selected.as_deref(), Some(ids[0].as_str()));
-        });
     }
 
     #[gpui_kit::test]
