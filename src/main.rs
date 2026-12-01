@@ -12,6 +12,7 @@ mod focus_guard;
 mod gmail;
 mod hold;
 mod jev;
+mod key_log;
 mod mail_html;
 mod mail_quote;
 mod markdown;
@@ -112,6 +113,7 @@ fn main() {
             focus_guard::forbid_activation();
         }
         gpui_kit::init(cx);
+        key_log::install(cx);
         // A capture has no menu bar.
         if !background {
             menu::set(cx);

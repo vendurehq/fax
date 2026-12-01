@@ -599,6 +599,7 @@
   // Edit menu, so WebKit gets no copy:, paste: or undo: from a menu. The
   // script does these commands itself.
   function onKey(e) {
+    lastKey = { key: e.key, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey };
     const cmd = e.metaKey;
     const key = e.key.toLowerCase();
     if (e.key === 'Escape') {
@@ -664,6 +665,67 @@
     edited();
   }
 
+  // AppKit gives a key that it cannot interpret as text: the character of
+  // the key. Delete is U+007F, which WebKit changes to U+0008, and the
+  // arrow keys, Forward Delete, Home, End, Page Up and Page Down are in
+  // U+F700 to U+F7FF, the range that Apple keeps for function keys. Such
+  // text is one character. U+F8FF is the Apple logo, which a user types
+  // with Option-Shift-K. The script does the function of the key, and
+  // drops the other characters of these ranges and the control characters
+  // other than tab and line break.
+  //
+  // The text has no modifiers. A keydown of the same key just before it
+  // gives them: Shift extends the selection, Option moves by word, Command
+  // to the line or document boundary. Without that keydown, the key moves
+  // without them.
+  const keys = {
+    0x7f: 'Backspace', 0x08: 'Backspace', 0xf728: 'Delete',
+    0xf700: 'ArrowUp', 0xf701: 'ArrowDown', 0xf702: 'ArrowLeft', 0xf703: 'ArrowRight',
+    0xf729: 'Home', 0xf72b: 'End', 0xf72c: 'PageUp', 0xf72d: 'PageDown',
+  };
+  let lastKey = null;
+
+  function keyAction(key, m) {
+    const sel = getSelection();
+    const unit = m.metaKey ? 'lineboundary' : m.altKey ? 'word' : 'character';
+    const extend = m.shiftKey ? 'extend' : 'move';
+    switch (key) {
+      // Through the delete commands of a real key, so the input rules, the
+      // signature, the quote and undo see a normal edit.
+      case 'Backspace':
+      case 'Delete':
+        if (unit !== 'character' && sel.isCollapsed) {
+          sel.modify('extend', key === 'Delete' ? 'forward' : 'backward', unit);
+        }
+        document.execCommand(key === 'Delete' ? 'forwardDelete' : 'delete');
+        break;
+      case 'ArrowLeft': sel.modify(extend, 'backward', unit); break;
+      case 'ArrowRight': sel.modify(extend, 'forward', unit); break;
+      case 'ArrowUp':
+        sel.modify(extend, 'backward', m.metaKey ? 'documentboundary' : m.altKey ? 'paragraphboundary' : 'line');
+        break;
+      case 'ArrowDown':
+        sel.modify(extend, 'forward', m.metaKey ? 'documentboundary' : m.altKey ? 'paragraphboundary' : 'line');
+        break;
+      case 'Home': sel.modify(extend, 'backward', 'lineboundary'); break;
+      case 'End': sel.modify(extend, 'forward', 'lineboundary'); break;
+      case 'PageUp': document.scrollingElement.scrollBy(0, -innerHeight); break;
+      case 'PageDown': document.scrollingElement.scrollBy(0, innerHeight); break;
+    }
+  }
+
+  function onBeforeInput(e) {
+    if (e.inputType !== 'insertText' || !e.data || e.data.length !== 1) return;
+    const c = e.data.charCodeAt(0);
+    const control = c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d;
+    if (!control && c !== 0x7f && (c < 0xf700 || c > 0xf7ff)) return;
+    e.preventDefault();
+    const key = keys[c];
+    const down = lastKey && lastKey.key === key ? lastKey : {};
+    lastKey = null;
+    if (key) keyAction(key, down);
+  }
+
   // Pasted HTML keeps its structure and loses its styles. Plain text keeps
   // its line breaks.
   function paste(html, plain) {
@@ -697,6 +759,7 @@
     document.execCommand('defaultParagraphSeparator', false, 'p');
     ensureParagraph();
     doc.addEventListener('keydown', onKey);
+    doc.addEventListener('beforeinput', onBeforeInput);
     doc.addEventListener('input', onInput);
     doc.addEventListener('mousedown', onMouseDown);
     doc.addEventListener('paste', (e) => onTransfer(e.clipboardData, e));

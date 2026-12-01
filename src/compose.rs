@@ -1719,6 +1719,19 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn forward_delete_and_left_edit_the_subject(cx: &mut TestAppContext) {
+        let (window, composer, _) = open(cx, None);
+        let subject = cx.read(|cx| composer.read(cx).subject.clone());
+        step(cx, window, |window, cx| subject.update(cx, |subject, cx| subject.focus(window, cx)));
+        input(cx, window, "Hello");
+        press(cx, window, "left");
+        press(cx, window, "left");
+        press(cx, window, "delete");
+        input(cx, window, "X");
+        cx.read(|cx| assert_eq!(subject.read(cx).value(), "HelXo"));
+    }
+
     /// One UI step in its own update, so events reach the subscribers
     /// before the test looks at them.
     fn step<R>(

@@ -98,7 +98,11 @@ pub enum Step {
     /// capture with other parts fails.
     Sends(&'static str, Sig),
     /// A real key event, as AppKit sends it to the window: a key such as
-    /// `cmd-b`, or `text:` and the characters. It tests the key path from
+    /// `cmd-b`, `backspace`, `delete` (forward delete), `alt-left`, `home`,
+    /// or `text:` and the characters. `insert:` and a hexadecimal code point
+    /// sends `insertText:` with that character to the first responder,
+    /// without a key event, as AppKit does with a key that it cannot
+    /// interpret. It tests the key path from
     /// AppKit through GPUI to the page. Captures only.
     Native(&'static str),
     /// The next message that the app sends must contain each of these
@@ -452,11 +456,14 @@ fn js(s: &str) -> String {
 }
 
 /// Send a key down and a key up as `NSApplication` does for the key
-/// window: first `performKeyEquivalent:` for a key with Command, then
-/// `sendEvent:`. The first responder gets it, also when it is a web view.
+/// window: first `performKeyEquivalent:` for a key with Command, Control or
+/// Function, then `sendEvent:`. The first responder gets it, also when it is a web view.
 fn native(view: *mut objc2::runtime::AnyObject, spec: &str) -> Result<()> {
     // SAFETY: the live view of the window, on the main thread.
     let ns_window: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![view, window] };
+    if let Some(hex) = spec.strip_prefix("insert:") {
+        return native_insert(ns_window, hex);
+    }
     match spec.strip_prefix("text:") {
         Some(text) => {
             for c in text.chars() {
@@ -467,6 +474,38 @@ fn native(view: *mut objc2::runtime::AnyObject, spec: &str) -> Result<()> {
             let (mods, key) = spec.rsplit_once('-').unwrap_or(("", spec));
             native_key(ns_window, mods, key)?;
         }
+    }
+    Ok(())
+}
+
+/// Send `insertText:replacementRange:` with the code point `hex` to the
+/// first responder, without a key event. AppKit does this when it cannot
+/// interpret a key: then the text gets the character of the key, such as
+/// U+F702 for the left arrow key.
+fn native_insert(ns_window: *mut objc2::runtime::AnyObject, hex: &str) -> Result<()> {
+    use objc2::runtime::AnyObject;
+    use objc2::{Encode, Encoding, class, msg_send};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSRange(usize, usize);
+    // SAFETY: the layout of `NSRange`.
+    unsafe impl Encode for NSRange {
+        const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+    }
+    let code = u32::from_str_radix(hex, 16)?;
+    let c = char::from_u32(code).ok_or_else(|| anyhow::anyhow!("no character U+{hex}"))?;
+    let mut utf16 = [0u16; 2];
+    let utf16 = c.encode_utf16(&mut utf16);
+    // SAFETY: AppKit calls on the live window, on the main thread.
+    unsafe {
+        let text: *mut AnyObject =
+            msg_send![class!(NSString), stringWithCharacters: utf16.as_ptr(), length: utf16.len()];
+        let responder: *mut AnyObject = msg_send![ns_window, firstResponder];
+        anyhow::ensure!(!responder.is_null(), "the window has no first responder");
+        // `NSNotFound`: replace the selection.
+        let none = NSRange(isize::MAX as usize, 0);
+        let _: () = msg_send![responder, insertText: text, replacementRange: none];
     }
     Ok(())
 }
@@ -482,31 +521,44 @@ fn native_key(ns_window: *mut objc2::runtime::AnyObject, mods: &str, key: &str) 
     unsafe impl Encode for CGPoint {
         const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
     }
-    /// `NSEventModifierFlagCommand` and `NSEventModifierFlagShift`.
-    const COMMAND: usize = 1 << 20;
+    /// `NSEventModifierFlag…`: Shift, Control, Option, Command, NumericPad
+    /// and Function.
     const SHIFT: usize = 1 << 17;
+    const CONTROL: usize = 1 << 18;
+    const OPTION: usize = 1 << 19;
+    const COMMAND: usize = 1 << 20;
+    const NUMERIC_PAD: usize = 1 << 21;
+    const FUNCTION: usize = 1 << 23;
     /// `NSEventTypeKeyDown` and `NSEventTypeKeyUp`.
     const KEY_DOWN: usize = 10;
     const KEY_UP: usize = 11;
-    let (characters, code): (&str, u16) = match key {
-        "enter" => ("\r", 36),
-        "escape" => ("\u{1b}", 53),
-        "tab" => ("\t", 48),
-        "b" => ("b", 11),
-        "i" => ("i", 34),
-        "k" => ("k", 40),
-        "," => (",", 43),
-        // NSLeftArrowFunctionKey and NSRightArrowFunctionKey.
-        "left" => ("\u{f702}", 123),
-        "right" => ("\u{f703}", 124),
-        key => (key, 0),
+    // The characters, the key code and the flags that AppKit gives each key.
+    // An arrow key also has the flags NumericPad and Function.
+    let arrow = NUMERIC_PAD | FUNCTION;
+    let (characters, code, mut flags): (&str, u16, usize) = match key {
+        "enter" => ("\r", 36, 0),
+        "escape" => ("\u{1b}", 53, 0),
+        "tab" => ("\t", 48, 0),
+        // The key that macOS names Delete.
+        "backspace" => ("\u{7f}", 51, 0),
+        // NSDeleteFunctionKey: the forward delete key.
+        "delete" => ("\u{f728}", 117, FUNCTION),
+        "home" => ("\u{f729}", 115, FUNCTION),
+        "end" => ("\u{f72b}", 119, FUNCTION),
+        "up" => ("\u{f700}", 126, arrow),
+        "down" => ("\u{f701}", 125, arrow),
+        "left" => ("\u{f702}", 123, arrow),
+        "right" => ("\u{f703}", 124, arrow),
+        "b" => ("b", 11, 0),
+        "i" => ("i", 34, 0),
+        "k" => ("k", 40, 0),
+        "," => (",", 43, 0),
+        key => (key, 0, 0),
     };
-    let mut flags = 0;
-    if mods.contains("cmd") {
-        flags |= COMMAND;
-    }
-    if mods.contains("shift") {
-        flags |= SHIFT;
+    for (name, flag) in [("cmd", COMMAND), ("shift", SHIFT), ("alt", OPTION), ("ctrl", CONTROL)] {
+        if mods.split('-').any(|m| m == name) {
+            flags |= flag;
+        }
     }
     let string = |s: &str| -> *mut AnyObject {
         let s = std::ffi::CString::new(s).expect("no NUL in a key");
@@ -529,7 +581,10 @@ fn native_key(ns_window: *mut objc2::runtime::AnyObject, mods: &str, key: &str) 
                 isARepeat: false,
                 keyCode: code];
             anyhow::ensure!(!event.is_null(), "AppKit gave no key event");
-            let handled: Bool = if kind == KEY_DOWN && flags & COMMAND != 0 {
+            // First offer a key with Command, Control or Function to the
+            // window as a key equivalent. GPUI expects this path for a key
+            // with Function, such as an arrow key.
+            let handled: Bool = if kind == KEY_DOWN && flags & (COMMAND | CONTROL | FUNCTION) != 0 {
                 msg_send![ns_window, performKeyEquivalent: event]
             } else {
                 Bool::NO
