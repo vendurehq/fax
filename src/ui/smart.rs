@@ -19,6 +19,7 @@ use crate::smart::{
     Act, Actions, Answer, Example, ExampleText, MATCH, Mode, SmartFilter, SmartStore, Texts,
     changes, decide, effective, known_sender,
 };
+use crate::smart_suggest::{Sender, common_sender, gmail_filter};
 use crate::theme::{self, Palette};
 
 const ROW_HEIGHT: Pixels = px(32.);
@@ -34,14 +35,21 @@ pub(super) struct Smart {
     picker: Option<Picker>,
     /// The changes that the filters made in Gmail.
     pub(super) log: crate::smart_log::Log,
+    /// Demo mode and the tests: the Gmail filters that Fax made in this session.
+    pub(super) created: Vec<crate::filters::Filter>,
     /// The log shows, with this entry highlighted.
     pub(super) log_view: Option<usize>,
+    /// Sync across Macs (`⇧Y`).
+    pub(super) sync: super::smart_sync::SyncPanel,
 }
 
 impl Smart {
     /// A dialog covers the window, so the web view must hide.
     pub(super) fn covers(&self) -> bool {
-        self.editor.is_some() || self.picker.is_some() || self.log_view.is_some()
+        self.editor.is_some()
+            || self.picker.is_some()
+            || self.log_view.is_some()
+            || self.sync.view.is_some()
     }
 
     pub(super) fn picker_open(&self) -> bool {
@@ -117,9 +125,11 @@ impl Fax {
             .collect()
     }
 
-    /// A filter changed: save it, load the texts of new examples, and ask Jev again.
-    fn smart_changed(&mut self, cx: &mut Context<Self>) {
+    /// A filter changed: save it, load the texts of new examples, ask Jev again,
+    /// and sync it when sync is on.
+    pub(super) fn smart_changed(&mut self, cx: &mut Context<Self>) {
         self.smart.store.save();
+        self.sync_smart(cx);
         self.load_examples(cx);
         if self.fixture.is_some() && self.jev_key().is_some() {
             self.demo_answers(cx);
@@ -228,6 +238,7 @@ impl Fax {
             .threads
             .iter()
             .filter(|t| first.contains(t.id.as_str()) && !removed.contains(&t.id))
+            .filter(|t| !t.only_drafts())
             .filter_map(|t| Some((t.clone(), self.smart_answer(id, t)?)))
             .filter(|(_, a)| a.probability >= MATCH && !a.acted)
             .collect();
@@ -274,6 +285,9 @@ impl Fax {
         let Some(thread) = self.selected.clone() else {
             return;
         };
+        if self.threads.iter().any(|t| t.id == thread && t.only_drafts()) {
+            return self.set_status("A draft cannot be an example of a smart filter", cx);
+        }
         self.smart.picker = Some(Picker {
             thread,
             highlight: 0,
@@ -430,6 +444,8 @@ impl Fax {
             let (n, d) = (filter.name.clone(), filter.description.clone());
             name.update(cx, |input, cx| input.set_value(n, window, cx));
             description.update(cx, |input, cx| input.set_value(d, window, cx));
+        } else if let Some(text) = self.suggestion(&examples) {
+            description.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         let save =
             |this: &mut Fax, event: &InputEvent, window: &mut Window, cx: &mut Context<Fax>| {
@@ -473,6 +489,109 @@ impl Fax {
             confirm_delete: false,
             _events: events,
         });
+        cx.notify();
+    }
+
+    /// A description from local rules over the matching examples: their sender, their
+    /// Jev category and their subject words. See `crate::smart_suggest`.
+    fn suggestion(&self, examples: &[Example]) -> Option<String> {
+        let matching: Vec<&Example> = examples.iter().filter(|e| e.matches).collect();
+        let texts = self.example_texts(examples);
+        let categories: Vec<&str> = matching
+            .iter()
+            .filter_map(|e| self.triage.get(&e.thread_id).map(|t| t.category.name()))
+            .collect();
+        let category = categories
+            .first()
+            .copied()
+            .filter(|c| categories.len() == matching.len() && categories.iter().all(|x| x == c));
+        crate::smart_suggest::suggest(&texts.iter().collect::<Vec<_>>(), category)
+    }
+
+    /// The texts of the matching examples that loaded, or that a loaded thread has.
+    fn example_texts(&self, examples: &[Example]) -> Vec<ExampleText> {
+        examples
+            .iter()
+            .filter(|e| e.matches)
+            .filter_map(|e| {
+                self.smart.texts.get(&e.message_id).cloned().or_else(|| {
+                    let thread = self.threads.iter().find(|t| t.id == e.thread_id)?;
+                    let message = thread.messages.iter().find(|m| m.id == e.message_id)?;
+                    Some(ExampleText::of(message))
+                })
+            })
+            .collect()
+    }
+
+    /// The sender that the examples in the editor share, and the Gmail filter for it
+    /// with the actions in the editor. No action gives no filter.
+    fn editor_gmail_filter(&self) -> Option<(Sender, Option<crate::filters::Filter>)> {
+        let editor = self.smart.editor.as_ref()?;
+        let texts = self.example_texts(&editor.examples);
+        let texts: Vec<&ExampleText> = texts.iter().collect();
+        let sender = common_sender(&texts)?;
+        let actions = Actions {
+            label: editor.label.clone(),
+            star: editor.star,
+            skip_inbox: editor.skip_inbox,
+            mark_read: editor.mark_read,
+        };
+        Some((sender, gmail_filter(&texts, &actions)))
+    }
+
+    /// `⌘⇧G` in the editor: save the smart filter, then make a Gmail filter for the
+    /// sender of its examples (`settings.filters.create`, 5 units). The Filters
+    /// dialog shows it.
+    pub(super) fn create_gmail_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, Some(filter))) = self.editor_gmail_filter() else {
+            return;
+        };
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        if !self.editor_complete(cx) {
+            return;
+        }
+        self.save_editor(window, cx);
+        if self.config.is_err() {
+            self.smart.created.push(filter);
+            self.open_filters(window, cx);
+            return self.set_status("Gmail filter created", cx);
+        }
+        self.set_status("Creating the Gmail filter…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let session = gmail.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { gmail.create_filter(&filter) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if !this.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, &session)) {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        this.open_filters(window, cx);
+                        this.set_status("Gmail filter created", cx);
+                    }
+                    Err(error) => this.set_status(format!("Gmail filter not created: {error}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `⌘⇧E` in the editor: put the suggested description into the field.
+    pub(super) fn suggest_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.smart.editor else {
+            return;
+        };
+        let Some(text) = self.suggestion(&editor.examples) else {
+            return;
+        };
+        let description = editor.description.clone();
+        description.update(cx, |input, cx| input.set_value(text, window, cx));
         cx.notify();
     }
 
@@ -525,6 +644,8 @@ impl Fax {
                 }
                 filter.mode = editor.mode;
                 filter.actions = actions;
+                // A save here confirms the hiding actions that came through sync.
+                filter.unconfirmed = false;
                 (filter.id, !was_on && filter.mode == Mode::On)
             }
             None => {
@@ -593,6 +714,7 @@ impl Fax {
         self.cache.forget(id);
         self.cache.save();
         self.smart.store.save();
+        self.sync_smart(cx);
         if self.view == View::Smart(id) {
             self.set_view(View::Inbox, cx);
         }
@@ -686,6 +808,18 @@ impl Fax {
                     "⇧H",
                 ))
             })
+            .when(
+                !self.smart.store.filters.is_empty() || self.smart.sync.state.on,
+                |title| {
+                    title.child(with_tip(
+                        icon_button("smart-sync-open", "cloud", p)
+                            .size_5()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_sync(cx))),
+                        "Sync smart filters",
+                        "⇧Y",
+                    ))
+                },
+            )
             .when(self.smart.store.can_add(), |title| {
                 title.child(with_tip(
                     icon_button("smart-new", "plus", p)
@@ -698,6 +832,7 @@ impl Fax {
                 ))
             });
         let mut items = vec![title.into_any_element()];
+        items.extend(self.render_sync_notice(p, cx));
         if self.jev_key().is_none() {
             items.push(
                 div()
@@ -1029,6 +1164,10 @@ impl Fax {
             .child(icon("plus", p.text_tertiary))
             .on_click(cx.listener(|this, _, window, cx| this.new_filter_label(window, cx)))
         });
+        let unconfirmed = editor
+            .id
+            .and_then(|id| self.smart.store.get(id))
+            .is_some_and(|f| f.unconfirmed);
         type Flag = fn(&mut Editor) -> &mut bool;
         let flags: [(&str, &str, bool, Flag); 3] = [
             ("star", "Star", editor.star, |e| &mut e.star),
@@ -1148,13 +1287,50 @@ impl Fax {
             ))
             .child(field(
                 "What mail is it? Jev reads this.",
-                boxed(
-                    Textarea::new(&editor.description)
-                        .appearance(false)
-                        .text_size(theme::TEXT_SMALL)
-                        .into_any_element(),
-                    px(0.),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(boxed(
+                        Textarea::new(&editor.description)
+                            .appearance(false)
+                            .text_size(theme::TEXT_SMALL)
+                            .into_any_element(),
+                        px(0.),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(theme::TEXT_MINI)
+                            .text_color(p.text_tertiary)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child("Fax can suggest a description from the examples."),
+                            )
+                            .child(
+                                div()
+                                    .id("smart-suggest")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .h_6()
+                                    .px_2()
+                                    .rounded(theme::RADIUS_6)
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.suggest_description(window, cx)
+                                    }))
+                                    .child(icon("sparkles", p.text_tertiary))
+                                    .child("Suggest"),
+                            )
+                            .child(kbd("⌘⇧E", p)),
+                    )
+                    .into_any_element(),
             ))
             .child(field(
                 "Examples",
@@ -1195,6 +1371,20 @@ impl Fax {
                     .children(hides)
                     .into_any_element(),
             ))
+            .when(unconfirmed, |page| {
+                page.child(
+                    div()
+                        .text_size(theme::TEXT_MINI)
+                        .text_color(p.text_tertiary)
+                        .child(
+                            "These actions came from another Mac. Fax does not skip the inbox \
+                             or mark as read for this filter before you save it here.",
+                        ),
+                )
+            })
+            .children(self.render_gmail_filter_row(p, cx).map(|row| {
+                field("Gmail filter for the sender of the examples", row)
+            }))
             .child(
                 div()
                     .flex()
@@ -1218,6 +1408,80 @@ impl Fax {
 }
 
 /// The scrim below a dialog. A click on it closes the dialog.
+impl Fax {
+    /// The Gmail filter that the editor can make: its rule in plain words and a
+    /// button, or what it needs first.
+    fn render_gmail_filter_row(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (sender, filter) = self.editor_gmail_filter()?;
+        let note = |text: String| {
+            div()
+                .text_size(theme::TEXT_MINI)
+                .text_color(p.text_tertiary)
+                .child(text)
+        };
+        let Some(filter) = filter else {
+            return Some(
+                note(format!(
+                    "Choose a label or an action above, and Gmail can do it for each new mail \
+                     from {}.",
+                    sender.text()
+                ))
+                .into_any_element(),
+            );
+        };
+        let label = |id: &str| self.label(id).map(|label| label.name.clone());
+        let action = filter.action_text(&label);
+        let mut chars = action.chars();
+        let action: String = chars
+            .next()
+            .into_iter()
+            .flat_map(char::to_lowercase)
+            .chain(chars)
+            .collect();
+        let rule = format!("{}: {action}.", filter.criteria_text());
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(theme::TEXT_SMALL).child(rule))
+                        .child(note(
+                            "Gmail does this on its server to each new mail from this sender, \
+                             without Jev, also while Fax is closed."
+                                .into(),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("smart-gmail-filter")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h_7()
+                        .px_3()
+                        .rounded(theme::RADIUS_6)
+                        .border_1()
+                        .border_color(p.control_border)
+                        .text_color(p.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.create_gmail_filter(window, cx)
+                        }))
+                        .child("Create Gmail filter"),
+                )
+                .child(kbd("⌘⇧G", p))
+                .into_any_element(),
+        )
+    }
+}
+
 pub(super) fn overlay(
     id: &'static str,
     p: Palette,

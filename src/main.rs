@@ -24,6 +24,8 @@ mod signature;
 mod smart;
 mod setup_file;
 mod smart_log;
+mod smart_suggest;
+mod smart_sync;
 mod store;
 mod theme;
 mod ui;

@@ -49,6 +49,7 @@ mod search;
 mod select;
 mod smart;
 mod smart_log;
+mod smart_sync;
 mod setup;
 mod setup_file;
 mod undo_send;
@@ -500,6 +501,7 @@ impl Fax {
         self.cache = TriageStore::load();
         self.smart.store = crate::smart::SmartStore::load();
         self.smart.log = crate::smart_log::Log::load();
+        self.smart.sync.state = crate::smart_sync::SyncState::load();
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -630,14 +632,23 @@ impl Fax {
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.end_session(SessionEnd::SignOut, cx);
+    }
+
+    /// End the session after an error of Google that `session_end` names.
+    fn end_session(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
         // Demo mode has no configuration and must not touch the keychain.
         if self.config.is_ok() {
             oauth::sign_out();
+        }
+        // A missing scope keeps the files, so the next sign-in continues with them.
+        if self.config.is_ok() && end == SessionEnd::SignOut {
             Contacts::delete();
             // The triage results and the smart filters belong to the account.
             self.cache.delete();
             self.smart.store.delete();
             self.smart.log.delete();
+            self.smart.sync.state.delete();
         }
         self.cache = TriageStore::default();
         self.smart = smart::Smart::default();
@@ -867,14 +878,15 @@ impl Fax {
                     }
                 }
                 self.set_labels(labels);
+                self.start_sync(cx);
                 // The label of the open view vanished, so the view is the inbox now.
                 if self.view.source() != self.loaded {
                     self.open_source(cx);
                 }
                 cx.notify();
             }
-            Err(error) if error.to_string().contains("Sign in again") => {
-                self.sign_out(cx);
+            Err(error) if let Some(end) = session_end(&error.to_string()) => {
+                self.end_session(end, cx);
                 self.set_status(error.to_string(), cx);
             }
             Err(error) => self.set_status(error.to_string(), cx),
@@ -1208,8 +1220,8 @@ impl Fax {
         }
         let text = error.to_string();
         self.finish(Some(&text), cx);
-        if text.contains("Sign in again") {
-            self.sign_out(cx);
+        if let Some(end) = session_end(&text) {
+            self.end_session(end, cx);
         }
         self.set_status(text, cx);
     }
@@ -2218,6 +2230,14 @@ impl Fax {
         if key == "escape" {
             return self.escape(window, cx);
         }
+        if modifiers.platform && modifiers.shift && key == "g" && self.smart.editor.is_some() {
+            self.create_gmail_filter(window, cx);
+            return cx.stop_propagation();
+        }
+        if modifiers.platform && modifiers.shift && key == "e" && self.smart.editor.is_some() {
+            self.suggest_description(window, cx);
+            return cx.stop_propagation();
+        }
         if modifiers.platform && modifiers.shift && key == "u" && self.gmail.is_some() {
             return self.update_key(cx);
         }
@@ -2241,6 +2261,22 @@ impl Fax {
             }
             return cx.stop_propagation();
         }
+        // A dialog of smart filters gets its keys before the keys of the open view.
+        // The question about a scheduled message comes first.
+        if self.scheduled.schedule.asked().is_none() {
+            if self.smart.picker_open() {
+                self.picker_key(key, window, cx);
+                return cx.stop_propagation();
+            }
+            if self.smart.sync.view.is_some() {
+                self.sync_key(key, cx);
+                return cx.stop_propagation();
+            }
+            if self.smart.log_view.is_some() {
+                self.log_key(key, cx);
+                return cx.stop_propagation();
+            }
+        }
         if self.scheduled_key(key, window, cx) {
             return cx.stop_propagation();
         }
@@ -2259,14 +2295,6 @@ impl Fax {
             return cx.stop_propagation();
         }
         if key == "enter" && !modifiers.shift && self.open_selected_draft(window, cx) {
-            return cx.stop_propagation();
-        }
-        if self.smart.picker_open() {
-            self.picker_key(key, window, cx);
-            return cx.stop_propagation();
-        }
-        if self.smart.log_view.is_some() {
-            self.log_key(key, cx);
             return cx.stop_propagation();
         }
         if !modifiers.shift && self.reopen_key(key, window, cx) {
@@ -2296,6 +2324,7 @@ impl Fax {
             ("m", false, Some(_)) => self.open_more_like_this(cx),
             ("m", true, _) => self.edit_view_filter(window, cx),
             ("h", true, _) => self.open_log(cx),
+            ("y", true, _) => self.open_sync(cx),
             ("n", false, Some(_)) => self.not_this(window, cx),
             ("l", true, _) => self.open_label_dialog(label_edit::Mode::Create, window, cx),
             ("r", true, _) if self.view_label().is_some() => {
@@ -2360,6 +2389,9 @@ impl Fax {
         }
         if self.filter_list.is_some() {
             return self.close_filters(window, cx);
+        }
+        if self.smart.sync.view.is_some() {
+            return self.escape_sync(window, cx);
         }
         if self.smart.log_view.is_some() {
             return self.close_log(window, cx);
@@ -2480,7 +2512,9 @@ fn triage_thread(
     // A mail can hide itself only when Jev says that it needs no action, and when
     // its sender is the sender of an example of the filter.
     let (mut acted, mut done) = (HashSet::new(), Vec::new());
-    for filter in &job.filters {
+    // Smart filters do not act on a thread that holds only drafts.
+    let filters = if thread.only_drafts() { &[][..] } else { &job.filters[..] };
+    for filter in filters {
         let may_hide = !triage.needs_action()
             && crate::smart::known_sender(filter, texts, &message.from_email);
         let acts = crate::smart::decide(filter, answers.get(&filter.id).copied(), may_hide);
@@ -3805,6 +3839,7 @@ impl Render for Fax {
             .children(self.render_smart_picker(p, cx))
             .children(self.render_smart_editor(p, cx))
             .children(self.render_log(p, cx))
+            .children(self.render_sync(p, cx))
             .children(self.render_jev(p, cx))
             .children(self.render_setup_file(p, cx))
             .children(self.render_label_dialog(p, cx))
@@ -3812,6 +3847,26 @@ impl Render for Fax {
             .children(self.render_late(p, cx))
             .children(self.render_later(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
+    }
+}
+
+/// How an error of Google ends the session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SessionEnd {
+    /// Google revoked the token. Delete it and the files of the account.
+    SignOut,
+    /// The token lacks a scope of Fax. Delete it, and keep the files for the
+    /// next sign-in.
+    SignInAgain,
+}
+
+fn session_end(error: &str) -> Option<SessionEnd> {
+    if error.contains(oauth::NEW_PERMISSION) {
+        Some(SessionEnd::SignInAgain)
+    } else if error.contains("Sign in again") {
+        Some(SessionEnd::SignOut)
+    } else {
+        None
     }
 }
 
@@ -3828,7 +3883,8 @@ mod tests {
         AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
     };
 
-    use super::{Fax, Row, View};
+    use super::{Fax, Row, SessionEnd, View, session_end};
+    use crate::oauth;
     use crate::compose;
     use crate::editor::{EditorEvent, Parts};
     use crate::config::Config;
@@ -5425,15 +5481,17 @@ mod tests {
             });
         })
         .unwrap();
+        // The id of a new filter is random.
+        let id = cx.read(|cx| fax.read(cx).smart.store.filters[0].id);
         cx.read(|cx| {
             let fax = fax.read(cx);
             let filter = &fax.smart.store.filters[0];
             assert_eq!((filter.name.as_str(), filter.mode), ("Trips", crate::smart::Mode::Preview));
             assert_eq!(filter.examples[0].thread_id, "b");
-            assert!(fax.view == View::Smart(1));
+            assert!(fax.view == View::Smart(id));
             // The example matches at once. The other threads wait for Jev.
             assert_eq!(row_ids(fax), ["b"]);
-            assert_eq!(fax.count(&View::Smart(1)), 1);
+            assert_eq!(fax.count(&View::Smart(id)), 1);
         });
         // A second thread goes to the filter from the picker, in the inbox.
         cx.update_window(window, |_, window, cx| {
@@ -5444,7 +5502,7 @@ mod tests {
         open(cx, window, "c");
         press(cx, window, "m");
         press(cx, window, "enter");
-        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(1), cx)));
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(id), cx)));
         cx.read(|cx| {
             let fax = fax.read(cx);
             assert_eq!(fax.smart.store.filters[0].examples.len(), 2);
@@ -5519,6 +5577,41 @@ mod tests {
         turn_on(cx, crate::smart::Mode::Preview);
         turn_on(cx, crate::smart::Mode::On);
         assert!(labelled(cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn smart_filters_skip_a_thread_that_holds_only_drafts(cx: &mut TestAppContext) {
+        let (window, fax) = with_filter(cx);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let thread = fax.threads.iter_mut().find(|t| t.id == "a").unwrap();
+                for message in &mut thread.messages {
+                    message.label_ids = vec![crate::gmail::drafts::DRAFT.into()];
+                }
+                fax.cache.set_answer("a", "a-1", 1, answer(0.9, false));
+                fax.set_view(View::Smart(1), cx);
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.edit_view_filter(window, cx);
+                let editor = fax.smart.editor.as_mut().unwrap();
+                editor.mode = crate::smart::Mode::On;
+                editor.label = Some("L2".into());
+                fax.save_editor(window, cx);
+            })
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads.iter().find(|t| t.id == "a").unwrap().has_label("L2"));
+            assert!(fax.smart.log.entries.is_empty());
+        });
+        // A draft cannot be an example of a filter.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Inbox, cx)));
+        open(cx, window, "a");
+        press(cx, window, "m");
+        assert!(!cx.read(|cx| fax.read(cx).smart.picker_open()));
     }
 
     #[gpui_kit::test]
@@ -5703,6 +5796,188 @@ mod tests {
             // The thread gets the label only when the filter is on and saved.
             assert!(!fax.threads.iter().any(|t| t.has_label(&label.id)));
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_filter_gets_a_suggested_description_and_cmd_shift_e_suggests_again(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "m");
+        press(cx, window, "enter");
+        let read = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let fax = fax.read(cx);
+                let thread = fax.threads.iter().find(|t| t.id == "b").unwrap();
+                let text = crate::smart::ExampleText::of(thread.last());
+                let category = fax.triage.get("b").map(|t| t.category.name());
+                let expected = crate::smart_suggest::suggest(&[&text], category).unwrap();
+                let editor = fax.smart.editor.as_ref().unwrap();
+                (expected, editor.description.read(cx).value().to_string())
+            })
+        };
+        let (expected, value) = read(cx);
+        assert_eq!(value, expected);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let description = fax.smart.editor.as_ref().unwrap().description.clone();
+                description.update(cx, |d, cx| d.set_value("", window, cx));
+            })
+        })
+        .unwrap();
+        assert_eq!(read(cx).1, "");
+        press(cx, window, "cmd-shift-e");
+        assert_eq!(read(cx).1, expected);
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_editor_makes_a_gmail_filter_for_the_sender_of_its_examples(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "m");
+        press(cx, window, "enter");
+        cx.update_window(window, |_, window, cx| window.input("News", cx)).unwrap();
+        // Without an action, there is nothing for Gmail to do.
+        press(cx, window, "cmd-shift-g");
+        assert!(cx.read(|cx| fax.read(cx).filter_list.is_none()));
+        let sender = cx.read(|cx| {
+            let fax = fax.read(cx);
+            fax.threads.iter().find(|t| t.id == "b").unwrap().last().from_email.clone()
+        });
+        let label = cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                let label = fax.user_labels[0].id.clone();
+                let editor = fax.smart.editor.as_mut().unwrap();
+                editor.label = Some(label.clone());
+                editor.skip_inbox = true;
+                label
+            })
+        });
+        press(cx, window, "cmd-shift-g");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // The smart filter is saved, and the Filters dialog shows the new filter.
+            assert!(fax.smart.editor.is_none());
+            assert_eq!(fax.smart.store.filters.len(), 1);
+            let Some(Ok(filters)) = &fax.filter_list.as_ref().unwrap().filters else {
+                panic!("no filters");
+            };
+            let created = filters.last().unwrap();
+            assert_eq!(created.criteria.from.as_deref(), Some(sender.as_str()));
+            assert_eq!(created.action.add_label_ids, [label]);
+            assert_eq!(created.action.remove_label_ids, ["INBOX"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_change_waits_for_review_and_its_hiding_actions_wait_for_the_editor(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::smart::{Act, decide};
+        use crate::smart_sync::Outcome;
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("remote", cx);
+            })
+        });
+        // The change of the other Mac is not active before the user accepts it.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(matches!(fax.smart.sync.found, Some(Outcome::Review(_))));
+            assert!(fax.smart.store.get(7).is_none());
+        });
+        press(cx, window, "shift-y");
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| matches!(
+            fax.read(cx).smart.sync.view,
+            Some(super::smart_sync::SyncView::Review { .. })
+        )));
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.smart.sync.found.is_none());
+            let receipts = fax.smart.store.get(7).unwrap();
+            assert!(receipts.unconfirmed);
+            // Its skip of the inbox waits for the editor on this Mac.
+            assert_eq!(decide(receipts, Some(0.99), true), [Act::Show]);
+        });
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).smart.sync.view.is_none()));
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(7), cx)));
+        press(cx, window, "shift-m");
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.save_editor(window, cx))
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let receipts = fax.read(cx).smart.store.get(7).unwrap();
+            assert!(!receipts.unconfirmed);
+            assert_eq!(
+                decide(receipts, Some(0.99), true),
+                [Act::Show, Act::SkipInbox]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_concurrent_edit_needs_a_choice_and_a_decline_changes_nothing(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("conflict", cx);
+            })
+        });
+        let before = cx.read(|cx| fax.read(cx).smart.store.filters.clone());
+        press(cx, window, "shift-y");
+        press(cx, window, "enter");
+        // Without a choice for "Trips", Enter accepts nothing.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(matches!(
+                fax.smart.sync.view,
+                Some(super::smart_sync::SyncView::Review { .. })
+            ));
+            assert_eq!(fax.smart.store.filters, before);
+        });
+        press(cx, window, "d");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.smart.store.filters, before);
+            assert!(fax.smart.sync.found.is_none());
+            assert_eq!(fax.smart.sync.state.declined.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_token_without_the_new_scope_asks_to_sign_in_again_and_keeps_the_data(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, fax) = with_filter(cx);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.take_labels(&session, Err(anyhow::anyhow!(oauth::NEW_PERMISSION)), cx);
+            })
+        });
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // No session, so no more requests: the sign-in screen shows, with the reason.
+            assert!(fax.gmail.is_none());
+            assert_eq!(fax.status.as_ref(), oauth::NEW_PERMISSION);
+        });
+        // A missing scope keeps the files of the account. A revoked token deletes them.
+        let wrapped = format!("labels: {}", oauth::NEW_PERMISSION);
+        assert_eq!(session_end(&wrapped), Some(SessionEnd::SignInAgain));
+        let revoked = "Google revoked the session. Sign in again.";
+        assert_eq!(session_end(revoked), Some(SessionEnd::SignOut));
+        assert_eq!(session_end("HTTP 500"), None);
     }
 
     #[gpui_kit::test]
@@ -6582,6 +6857,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_draft_save_without_the_new_scope_ends_the_session(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.demo_save_error(Some(oauth::NEW_PERMISSION));
+            })
+        });
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "escape");
+        cx.run_until_parked();
+        // The autosave does not try again with the old token: the session ends.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.gmail.is_none());
+            assert_eq!(fax.status.as_ref(), oauth::NEW_PERMISSION);
+        });
+    }
+
+    #[gpui_kit::test]
     fn undo_send_holds_the_message_as_a_draft_and_brings_it_back(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
         cx.update(|cx| {
@@ -6800,6 +7097,92 @@ mod tests {
             assert_eq!(fax.count(&View::Scheduled), 0);
         });
         assert_eq!(demo_drafts(cx, &fax).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_held_message_stays_when_its_save_needs_the_new_scope(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+                fax.demo_save_error(Some(oauth::NEW_PERMISSION));
+            })
+        });
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-send"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        // The composer closed for the hold. The message is only in its job, so the
+        // failed save does not end the session, and Open brings the message back.
+        let reopen = cx.read(|cx| fax.read(cx).notice.as_ref().and_then(|n| n.reopen));
+        assert!(matches!(reopen, Some(super::actions::Reopen::Open(_))), "{reopen:?}");
+        press(cx, window, "o");
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_message_to_schedule_stays_when_its_save_needs_the_new_scope(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.demo_save_error(Some(oauth::NEW_PERMISSION));
+            })
+        });
+        clock(cx, &fax, 0);
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "cmd-shift-enter");
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        // The composer closed. The message is only in its job, so the failed save
+        // does not end the session. The job keeps the message, and Fax tries again.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.gmail.is_some());
+            assert!(fax.status.starts_with("Not scheduled yet:"), "{}", fax.status);
+            assert!(fax.status.ends_with("Fax tries again"), "{}", fax.status);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_sync_dialog_gets_its_keys_over_the_scheduled_view(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                fax.set_view(View::Scheduled, cx);
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("remote", cx);
+                // The cloud button in the sidebar opens the dialog in each view.
+                fax.open_sync(cx);
+            })
+        });
+        // Enter goes to the dialog, not to the highlighted scheduled message.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.compose.is_none());
+            assert_eq!(fax.scheduled.schedule.entries().len(), 2);
+            assert!(matches!(fax.smart.sync.view, Some(super::smart_sync::SyncView::Review { .. })));
+        });
     }
 
     #[gpui_kit::test]

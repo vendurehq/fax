@@ -1,7 +1,7 @@
 //! The Filters dialog (`⇧F`): the Gmail filters of the account in plain words,
 //! read only. Gmail applies a filter on its server to each new message, so it
-//! works in each client and while Fax is closed. Fax cannot create or delete a
-//! filter, because those methods need the scope `gmail.settings.basic`.
+//! works in each client and while Fax is closed. Fax creates a filter only from
+//! the smart filter editor (`⌘⇧G`), and deletes none.
 
 use std::sync::Arc;
 
@@ -56,13 +56,16 @@ impl Fax {
         .detach();
     }
 
-    /// The fixture filters in demo mode, and none in the tests.
+    /// The fixture filters in demo mode, and none in the tests. Then the filters
+    /// that Fax made in this session.
     fn demo_filters(&self) -> Vec<Filter> {
-        if self.fixture.is_some() {
+        let mut filters = if self.fixture.is_some() {
             crate::demo::filters()
         } else {
             Vec::new()
-        }
+        };
+        filters.extend(self.smart.created.iter().cloned());
+        filters
     }
 
     pub(super) fn close_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
