@@ -9,6 +9,10 @@
 #       The Google OAuth client that the build carries. Only for a private
 #       build on your Mac. A build of GitHub never has them. Without them,
 #       the app shows the setup screen at the first start.
+#   FAX_UPDATE_PUBLIC_KEY
+#                       The public key of the release key: 64 hex characters.
+#                       Without it, the app offers no install of an update,
+#                       only its release page. See RELEASING.md.
 #   FAX_BUNDLE_ID       The bundle identifier. Default: io.vendure.fax.
 #   FAX_VERSION         The version in Info.plist. Default: the version in Cargo.toml.
 #   FAX_SIGN_IDENTITY   A "Developer ID Application" identity in the keychain.
@@ -36,6 +40,7 @@ version=${FAX_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" 
 state() { if [ -n "$(printenv "$1" || true)" ]; then echo set; else echo "not set"; fi; }
 echo "FAX_GOOGLE_CLIENT_ID: $(state FAX_GOOGLE_CLIENT_ID)"
 echo "FAX_GOOGLE_CLIENT_SECRET: $(state FAX_GOOGLE_CLIENT_SECRET)"
+echo "FAX_UPDATE_PUBLIC_KEY: $(state FAX_UPDATE_PUBLIC_KEY)"
 if [ "$(state FAX_GOOGLE_CLIENT_ID)" != "$(state FAX_GOOGLE_CLIENT_SECRET)" ]; then
     echo "Set both FAX_GOOGLE_CLIENT_ID and FAX_GOOGLE_CLIENT_SECRET, or neither." >&2
     exit 1
