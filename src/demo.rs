@@ -94,6 +94,7 @@ struct Mail {
     from: (&'static str, &'static str),
     to: &'static str,
     cc: &'static str,
+    bcc: &'static str,
     subject: &'static str,
     date: i64,
     body: &'static str,
@@ -123,6 +124,7 @@ fn thread(id: &str, labels: &[&str], mails: Vec<Mail>) -> Thread {
             from_email: mail.from.1.into(),
             to: mail.to.into(),
             cc: mail.cc.into(),
+            bcc: mail.bcc.into(),
             subject: mail.subject.into(),
             date: mail.date,
             snippet: mail.body.lines().next().unwrap_or_default().into(),
@@ -159,6 +161,7 @@ fn mail(
         from,
         to: ME,
         cc: "",
+        bcc: "",
         subject,
         date,
         body,
@@ -654,9 +657,9 @@ Maya\n\n> Section 7 says 60 days. We agreed on 30.",
             vec![
                 html(VENUE_ASK, mail(theo, "Venue for the spring workshop", at(28, 10, 12),
                     "Hi Alex,\n\nFor the spring workshop we have two venues: the boathouse and the old library. Which one do you prefer?\n\nTheo")),
-                html(VENUE_REPLY, mail(ALEX, "Re: Venue for the spring workshop", at(28, 11, 40),
+                html(VENUE_REPLY, Mail { to: "Theo Brandt <theo.brandt@example.com>", ..mail(ALEX, "Re: Venue for the spring workshop", at(28, 11, 40),
                     "The library. It has a projector and quiet rooms for the breakout groups.\n\nAlex\n\n\
-On Mon, 3 Nov 2026 at 10:12, Theo Brandt <theo.brandt@example.com> wrote:\n> Hi Alex,\n>\n> For the spring workshop we have two venues.")),
+On Mon, 3 Nov 2026 at 10:12, Theo Brandt <theo.brandt@example.com> wrote:\n> Hi Alex,\n>\n> For the spring workshop we have two venues.") }),
                 html(VENUE_DONE, mail(theo, "Re: Venue for the spring workshop", at(27, 9, 5),
                     "Good choice. I booked the library for 12 March, from 9:00 to 17:00. The catering comes at noon.\n\nTheo\n\n\
 On Mon, 3 Nov 2026 at 11:40, Alex Morgan <alex.morgan@example.com> wrote:\n> The library.")),
@@ -714,6 +717,34 @@ On Thu, 6 Nov 2026 at 12:02, Alex Morgan <alex.morgan@example.com> wrote:\n\
 > 1. Is the payment provider live?\n\nYes, since Monday.\n\n\
 > 2. Who writes the product texts?\n\nAnna Lindqvist. She sends the first ten on Friday.\n\n\
 > 3. Can we launch on 15 January?\n\nYes, if the texts are ready by the 10th.\n\nAndrés"),
+            ],
+        ),
+        // A sender without a display name and many recipients, then a forward
+        // that the account sent with To, Cc and Bcc and without a display name.
+        thread(
+            "q-office",
+            &[],
+            vec![
+                Mail {
+                    to: "Bartholomew Alexander Fitzgerald-Montgomery of Workplace Operations <bart@example.com>, \
+                         Alex Morgan <alex.morgan@example.com>, Maya Okafor <maya.okafor@example.com>, \
+                         Theo Brandt <theo.brandt@example.com>, Lena Fischer <lena.fischer@example.com>, \
+                         =?utf-8?Q?J=C3=BCrgen_Wei=C3=9F?= <juergen.weiss@example.com>, sam.rivera@example.com, \
+                         \"Nair, Priya\" <priya.nair@example.com>",
+                    cc: "Facilities: Marco Anand <marco.anand@example.com>, keys@example.com;",
+                    ..mail(("", "office@example.com"), "Office move on Friday", at(26, 9, 0),
+                        "Hello all,\n\nThe office moves to the third floor on Friday. Pack your desk by Thursday at 17:00. \
+The new keys are at the front desk from Monday.\n\nThe office team")
+                },
+                Mail {
+                    to: "Priya Nair <priya.nair@example.com>, Andrés Molina <andres.molina@example.com>",
+                    cc: "Marco Anand <marco.anand@example.com>",
+                    bcc: "lena.fischer@example.com, Alex Morgan <alex.morgan@example.com>",
+                    ..mail(("", ME), "Fwd: Office move on Friday", at(26, 10, 15),
+                        "Priya, Andrés: this is for you too. Your desks move on Friday.\n\nAlex\n\n\
+---------- Forwarded message ---------\nFrom: office@example.com\n\n\
+Hello all,\n\nThe office moves to the third floor on Friday.")
+                },
             ],
         ),
         thread(

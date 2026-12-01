@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use crate::attachments;
 use crate::gmail::{Message, Thread};
 use crate::mail_quote;
+use crate::recipients;
 
 /// The width of the content of the mail column, in points, without the
 /// side padding. The card of an HTML mail has this width.
@@ -53,7 +54,8 @@ article { border-top: 1px solid var(--border); padding: 20px 0; }
 header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .avatar { flex: none; width: 20px; height: 20px; border-radius: 50%; background: var(--muted);
   color: var(--tertiary); font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
-.name { flex: none; font-weight: 500; }
+.name { flex: 0 1 auto; min-width: 0; max-width: 60%; font-weight: 500; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
 .email { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .date { flex: none; color: var(--tertiary); font-size: 12px; }
@@ -92,6 +94,20 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
   text-overflow: ellipsis; white-space: nowrap; }
 .clip { flex: none; display: flex; color: var(--tertiary); }
 .clip svg { width: 14px; height: 14px; }
+/* The recipients below the sender. A click shows each one with the address. */
+.to { margin: -10px 0 12px 28px; color: var(--tertiary); font-size: 12px; line-height: 16px; }
+.to > a { display: flex; align-items: center; gap: 4px; max-width: 100%; width: fit-content;
+  color: inherit; text-decoration: none; }
+.to > a:hover { color: var(--secondary); }
+.line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.more { flex: none; }
+.to svg { flex: none; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.to.shown svg { transform: rotate(180deg); }
+.all { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; margin-top: 4px;
+  color: var(--secondary); overflow-wrap: anywhere; }
+.all > div:nth-child(odd) { color: var(--tertiary); }
+.rcpt { flex: 0 1 auto; min-width: 0; max-width: 40%; display: flex; gap: 4px; color: var(--secondary); }
 /* Shows or hides the quoted earlier message, as the reply box does. */
 .dots { display: inline-block; margin: 12px 0; padding: 0 6px; border-radius: 4px;
   background: var(--muted); color: var(--tertiary); font-size: 11px; line-height: 16px;
@@ -118,6 +134,8 @@ pub struct Page<'a> {
     /// The account owner, as the sidebar shows it: the name, or else the
     /// address. A draft of Fax has the letter of the owner in its avatar.
     pub me: &'a str,
+    /// The address of the account. The recipients line shows it as `me`.
+    pub address: &'a str,
     /// The `data:` URLs of the inline images, by message id and Content-ID.
     pub inline: &'a HashMap<(String, String), String>,
     /// The messages that show their body. The other messages show one row.
@@ -125,6 +143,8 @@ pub struct Page<'a> {
     pub expanded: &'a HashSet<String>,
     /// The messages that show their trailing quote.
     pub quotes: &'a HashSet<String>,
+    /// The messages that show each recipient with the address.
+    pub recipients: &'a HashSet<String>,
 }
 
 /// The link of one row. Gmail ids have letters, digits and dots only, and
@@ -360,13 +380,18 @@ fn message(message: &Message, date: &str, page: &Page, open: bool, closable: boo
     let to = format!("To {}", message.to);
     let fax_draft =
         message.from_name.is_empty() && message.from_email.is_empty() && message.is_draft();
-    let name = if !message.from_name.is_empty() {
-        &message.from_name
-    } else if fax_draft {
+    let from_name = attachments::decode_words(&message.from_name);
+    let mine = !page.address.is_empty() && message.from_email.eq_ignore_ascii_case(page.address);
+    // Without a display name, the account shows the name of the profile, and
+    // another sender shows the address one time.
+    let name = if !from_name.is_empty() {
+        &from_name
+    } else if fax_draft || mine {
         page.me
     } else {
         &message.from_email
     };
+    let email = if name.eq_ignore_ascii_case(&message.from_email) { "" } else { &message.from_email };
     let initial = initial(name, &message.from_email);
     let date = if message.is_draft() {
         "<span class=\"draft\">Draft</span>".to_string()
@@ -385,11 +410,13 @@ fn message(message: &Message, date: &str, page: &Page, open: bool, closable: boo
         };
         return format!(
             "<article class=\"row\" id=\"m-{id}\"><a class=\"who\" href=\"{}\" title=\"Expand\">\
-             <div class=\"avatar\">{}</div><div class=\"name\">{}</div><div class=\"intro\">{}</div>\
+             <div class=\"avatar\">{}</div><div class=\"name\">{}</div>{}<div class=\"intro\">{}</div>\
              {clip}<div class=\"date\">{date}</div></a></article>",
             page_link(page.token, "expand", &message.id),
             escape(&initial),
             escape(if fax_draft { &to } else { name }),
+            // A closed message that the user sent shows to whom it went.
+            if mine { recipients::row(message, page.address) } else { String::new() },
             escape(&intro(message)),
         );
     }
@@ -397,7 +424,7 @@ fn message(message: &Message, date: &str, page: &Page, open: bool, closable: boo
         "<div class=\"avatar\">{}</div><div class=\"name\">{}</div><div class=\"email\">{}</div>",
         escape(&initial),
         escape(if fax_draft { &to } else { name }),
-        escape(&message.from_email),
+        escape(email),
     );
     let who = if closable {
         format!(
@@ -408,11 +435,22 @@ fn message(message: &Message, date: &str, page: &Page, open: bool, closable: boo
         format!("<div class=\"who\">{who}</div>")
     };
     format!(
-        "<article id=\"m-{id}\"><header>{who}<div class=\"date\">{date}</div>{}</header>{}{}</article>",
+        "<article id=\"m-{id}\"><header>{who}<div class=\"date\">{date}</div>{}</header>{}{}{}</article>",
         if message.is_draft() {
             draft_link(&message.id, page.token)
         } else {
             answer_links(&message.id, page.token)
+        },
+        // The name of a draft of Fax shows its recipients already.
+        if fax_draft {
+            String::new()
+        } else {
+            recipients::html(
+                message,
+                page.address,
+                page.recipients.contains(&message.id),
+                &page_link(page.token, "recipients", &message.id),
+            )
         },
         body(message, page),
         files(message, page.token),
@@ -467,6 +505,7 @@ mod tests {
                 references: String::new(),
                 reply_to: String::new(),
                 cc: String::new(),
+                bcc: String::new(),
                 attachments: Vec::new(),
                 has_attachment: false,
             }],
@@ -499,6 +538,54 @@ mod tests {
         let page = document(&draft, false, |_| String::new(), &page());
         assert!(page.contains("<div class=\"avatar\">A</div>"), "{page}");
         assert!(page.contains("<div class=\"name\">To Lena Fischer &lt;lena@example.com&gt;</div>"));
+    }
+
+    #[test]
+    fn a_sender_without_a_name_shows_the_address_one_time() {
+        let mut mail = thread(None);
+        mail.messages[0].from_name.clear();
+        let page = document(&mail, false, |_| String::new(), &page());
+        assert!(page.contains("<div class=\"name\">ann@example.com</div><div class=\"email\"></div>"), "{page}");
+        assert_eq!(page.matches("ann@example.com").count(), 1);
+    }
+
+    #[test]
+    fn the_account_without_a_name_shows_the_name_of_the_profile() {
+        let mut mail = thread(None);
+        let message = &mut mail.messages[0];
+        message.from_name.clear();
+        message.from_email = "Alex.Morgan@example.com".into();
+        message.to = "Maya Okafor <maya@example.com>".into();
+        message.cc = "alex.morgan@example.com".into();
+        message.bcc = "theo@example.com".into();
+        let html = document(&mail, false, |_| String::new(), &page());
+        assert!(html.contains("<div class=\"name\">Alex Morgan</div><div class=\"email\">Alex.Morgan@example.com</div>"), "{html}");
+        assert!(html.contains("<span class=\"line\">to Maya Okafor, cc me, bcc theo@example.com</span>"), "{html}");
+        // The recipients line is below the header, outside the link that closes the message.
+        assert!(html.contains(&format!("</header><div class=\"to\"><a href=\"fax:{TOKEN}/recipients/m\"")), "{html}");
+        // Without the name of the profile, the address shows one time.
+        let html = document(&mail, false, |_| String::new(), &Page { me: "Alex.Morgan@example.com", ..page() });
+        assert!(html.contains("<div class=\"name\">Alex.Morgan@example.com</div><div class=\"email\"></div>"), "{html}");
+    }
+
+    #[test]
+    fn a_closed_message_of_the_account_shows_its_recipients() {
+        let mut thread = replies();
+        thread.messages[0].from_email = "alex.morgan@example.com".into();
+        thread.messages[0].to = "Theo Brandt <theo@example.com>".into();
+        thread.messages[1].to = "Sam <sam@example.com>".into();
+        let page = document(&thread, false, |_| String::new(), &with_state(&["m"], &[]));
+        assert!(page.contains("</div><div class=\"rcpt\"><span class=\"line\">to Theo Brandt</span></div><div class=\"intro\">"), "{page}");
+        // A closed message of another sender shows its text only.
+        assert!(!page.contains("to Sam"));
+    }
+
+    #[test]
+    fn decodes_the_name_of_the_sender() {
+        let mut mail = thread(None);
+        mail.messages[0].from_name = "=?utf-8?Q?J=C3=BCrgen_<i>?=".into();
+        let page = document(&mail, false, |_| String::new(), &page());
+        assert!(page.contains("<div class=\"name\">Jürgen &lt;i&gt;</div>"), "{page}");
     }
 
     #[test]
@@ -614,11 +701,13 @@ mod tests {
         Page {
             token: TOKEN,
             me: "Alex Morgan",
+            address: "alex.morgan@example.com",
             inline: INLINE.get_or_init(|| {
                 HashMap::from([(("m".to_string(), "logo@x".to_string()), "data:image/png;base64,AA".to_string())])
             }),
             expanded: Box::leak(Box::default()),
             quotes: Box::leak(Box::default()),
+            recipients: Box::leak(Box::default()),
         }
     }
 

@@ -98,6 +98,28 @@ pub const SCENES: &[Scene] = &[
         steps: &[Do(&AllMail), Open("q-forward")],
     },
     Scene {
+        name: "thread-recipients",
+        about: "A forward that the account sent without a display name: the name of the profile one time, and the line `to …, cc …, bcc …` below it. Above it a closed row of a sender without a display name",
+        steps: &[Do(&AllMail), Open("q-office")],
+    },
+    Scene {
+        name: "thread-recipients-many",
+        about: "That thread after `;`: the mail to many recipients shows the names that fit, then `+N`. A very long name truncates",
+        // The link of an open message only moves the view to it.
+        steps: &[Do(&AllMail), Open("q-office"), Press(";"), Do(&Link("expand/q-office-0"))],
+    },
+    Scene {
+        name: "thread-recipients-all",
+        about: "That thread after `;` and a click on the recipients line of the first mail: below it each recipient with the address, a group and an encoded name decoded",
+        steps: &[
+            Do(&AllMail),
+            Open("q-office"),
+            Press(";"),
+            Do(&Link("recipients/q-office-0")),
+            Page("document.querySelectorAll('.to.shown .all').length === 1"),
+        ],
+    },
+    Scene {
         name: "thread-images-off",
         about: "An HTML mail with \"Show images in mails\" off: the image button of the header shows the images of this thread",
         steps: &[Do(&ShowImages(false)), Open("weekly")],

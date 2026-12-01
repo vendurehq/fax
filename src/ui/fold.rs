@@ -20,6 +20,8 @@ pub enum Control {
     Expand,
     Collapse,
     Quote,
+    /// Show or hide each recipient of a message with the address.
+    Recipients,
 }
 
 /// The control of a link of the page with `token`. A link of the mail itself
@@ -34,6 +36,7 @@ pub fn parse_link(url: &str, token: &str) -> Option<(Control, String)> {
         "expand" => Control::Expand,
         "collapse" => Control::Collapse,
         "quote" => Control::Quote,
+        "recipients" => Control::Recipients,
         _ => return None,
     };
     let plain = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
@@ -47,6 +50,8 @@ struct Fold {
     known: HashSet<String>,
     open: HashSet<String>,
     quotes: HashSet<String>,
+    /// The messages that show each recipient with the address.
+    recipients: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -104,6 +109,14 @@ impl Folds {
             .map(|fold| fold.quotes.clone())
             .unwrap_or_default()
     }
+
+    /// The messages of `thread` that show each recipient.
+    pub(super) fn recipients(&self, thread: &str) -> HashSet<String> {
+        self.threads
+            .get(thread)
+            .map(|fold| fold.recipients.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Fax {
@@ -122,6 +135,7 @@ impl Fax {
             known: thread.messages.iter().map(|m| m.id.clone()).collect(),
             open: defaults(thread, query),
             quotes: HashSet::new(),
+            recipients: HashSet::new(),
         });
         let expanded = self.folds.expanded(thread);
         let anchor = thread
@@ -164,10 +178,15 @@ impl Fax {
                     fold.quotes.insert(id.clone());
                 }
             }
+            Control::Recipients => {
+                if !fold.recipients.remove(&id) {
+                    fold.recipients.insert(id.clone());
+                }
+            }
         }
         self.folds.anchor = Some(match control {
             Control::Quote => format!("q-{id}"),
-            Control::Expand | Control::Collapse => format!("m-{id}"),
+            Control::Expand | Control::Collapse | Control::Recipients => format!("m-{id}"),
         });
         self.load_mail(cx);
         cx.notify();
@@ -220,6 +239,7 @@ mod tests {
         assert_eq!(parse_link(&link, TOKEN), Some((Control::Expand, "t-1".into())));
         assert_eq!(parse_link(&format!("fax:{TOKEN}/collapse/t-1"), TOKEN), Some((Control::Collapse, "t-1".into())));
         assert_eq!(parse_link(&format!("fax:{TOKEN}/quote/t-1"), TOKEN), Some((Control::Quote, "t-1".into())));
+        assert_eq!(parse_link(&format!("fax:{TOKEN}/recipients/t-1"), TOKEN), Some((Control::Recipients, "t-1".into())));
         // Links that a mail can write: no token, a guessed token, an old token.
         assert_eq!(parse_link("fax:/expand/t-1", ""), None);
         assert_eq!(parse_link("fax:guess/expand/t-1", TOKEN), None);
