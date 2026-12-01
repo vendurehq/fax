@@ -1,5 +1,5 @@
 //! The search palette (`⌘K`): local rows at once, the demo search of Gmail
-//! after a pause, and its states.
+//! after a pause, its states, and the rows that complete an operator.
 
 use super::*;
 
@@ -45,8 +45,28 @@ impl Act for LongThread {
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "palette-empty",
-        about: "The search palette (`⌘K`) with no query",
+        about: "The search palette (`⌘K`) with no query: the Filters section with each operator and an example",
         steps: &[Press("cmd-k")],
+    },
+    Scene {
+        name: "palette-complete",
+        about: "The last word starts an operator: the operator is the first row and highlighted, the threads follow, Tab Complete in the footer",
+        steps: &[Do(&SlowGmail), Press("cmd-k"), Type("halden to")],
+    },
+    Scene {
+        name: "palette-values",
+        about: "`from:` without a value: the senders of the loaded mail as completions",
+        steps: &[Do(&SlowGmail), Press("cmd-k"), Type("from:")],
+    },
+    Scene {
+        name: "palette-tokens",
+        about: "A query with operators: the chips below the field, the marked words, and the filtered threads",
+        steps: &[Do(&SlowGmail), Press("cmd-k"), Type("from:maya label:clients halden ")],
+    },
+    Scene {
+        name: "palette-rows",
+        about: "Read and unread threads: the sender is heavier when unread, the subject is regular, the text line is muted",
+        steps: &[Press("cmd-k"), Type("folder")],
     },
     Scene {
         name: "palette-searching",
@@ -76,7 +96,7 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "palette-gmail-only",
         about: "A query with an operator that local data cannot answer: the note, no local rows",
-        steps: &[Do(&SlowGmail), Press("cmd-k"), Type("halden before:2030/01/01")],
+        steps: &[Do(&SlowGmail), Press("cmd-k"), Type("halden newer_than:7d")],
     },
     Scene {
         name: "palette-long",

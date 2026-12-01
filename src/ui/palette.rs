@@ -1,19 +1,21 @@
 //! The search palette (`⌘K`). The threads in memory that match show at each key. After
 //! a pause in typing, the same query goes to Gmail unchanged, and its results add to the
 //! rows when they arrive. `↵` opens the highlighted thread, `⌘↵` opens the results view
-//! of the query (`Search: <query>`), and Escape closes the palette.
+//! of the query (`Search: <query>`), and Escape closes the palette. The operators show
+//! as rows: all of them while the field is empty, and the operator or the values that
+//! complete the last word while the user types. `Tab` or `↵` completes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::kbd;
-use super::local_search::{self, GMAIL, Hit, Index, Query};
+use super::local_search::{self, Completion, GMAIL, Hit, Index, Query};
 use super::{Fax, ThreadMeta, View, dot, icon, label_color, pill, short_date};
 use crate::gmail::{Source, Thread, ThreadRef};
 use crate::net::Tally;
@@ -28,7 +30,7 @@ const GMAIL_RESULTS: usize = 10;
 const DEMO_DELAY: Duration = Duration::from_millis(800);
 /// Rows that show without a scroll.
 const ROWS: f32 = 6.;
-const ROW_HEIGHT: Pixels = px(68.);
+const ROW_HEIGHT: Pixels = px(60.);
 
 /// A thread that Gmail found: its id, and its data and history id when the app did
 /// not have it in memory.
@@ -77,7 +79,10 @@ pub(super) struct Finder {
     index: Index,
     query: Query,
     text: String,
+    /// The rows of the operators, above the rows of the threads.
+    pub(super) completions: Vec<Completion>,
     pub(super) rows: Vec<Hit>,
+    /// The highlighted row: a completion, or a thread after the completions.
     pub(super) highlight: usize,
     pub(super) remote: Remote,
     /// Counts the queries. An answer for an older query is dropped.
@@ -138,8 +143,10 @@ impl Fax {
         let index = Index::new(local, &names);
         let back = window.focused(cx);
         input.update(cx, |input, cx| input.focus(window, cx));
+        let completions = local_search::complete("", &index);
         self.palette.open = Some(Finder {
             input,
+            completions,
             index,
             query: Query::default(),
             text: String::new(),
@@ -170,21 +177,28 @@ impl Fax {
         cx.notify();
     }
 
-    /// The query changed: the local rows show at once, and the Gmail search starts
-    /// after the pause in typing.
+    /// The text changed: the completions and the local rows show at once, and the Gmail
+    /// search starts after the pause in typing.
     fn palette_changed(&mut self, cx: &mut Context<Self>) {
         let Some(finder) = &mut self.palette.open else {
             return;
         };
-        let text = finder.input.read(cx).value().trim().to_string();
+        let value = finder.input.read(cx).value();
+        let completions = local_search::complete(&value, &finder.index);
+        let text = value.trim().to_string();
+        if text == finder.text && completions == finder.completions {
+            return;
+        }
+        finder.completions = completions;
+        finder.highlight = 0;
+        finder.scroll.scroll_to_item(0);
+        cx.notify();
         if text == finder.text {
             return;
         }
         finder.query = Query::parse(&text);
         finder.rows = finder.index.search(&finder.query);
         finder.text = text;
-        finder.highlight = 0;
-        finder.scroll.scroll_to_item(0);
         finder.generation += 1;
         finder.current.store(finder.generation, Ordering::Relaxed);
         finder.remote = if finder.query.is_empty() { Remote::Idle } else { Remote::Searching };
@@ -339,12 +353,9 @@ impl Fax {
 
     fn move_palette(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(finder) = &mut self.palette.open
-            && !finder.rows.is_empty()
+            && let Some(last) = (finder.completions.len() + finder.rows.len()).checked_sub(1)
         {
-            finder.highlight = finder
-                .highlight
-                .saturating_add_signed(delta)
-                .min(finder.rows.len() - 1);
+            finder.highlight = finder.highlight.saturating_add_signed(delta).min(last);
             finder.scroll.scroll_to_item(finder.highlight);
             cx.notify();
         }
@@ -357,7 +368,11 @@ impl Fax {
         let Some(finder) = &self.palette.open else {
             return;
         };
-        let Some(id) = finder.rows.get(finder.highlight).map(|hit| hit.id.clone()) else {
+        if finder.highlight < finder.completions.len() {
+            return self.complete_palette(finder.highlight, window, cx);
+        }
+        let row = finder.highlight - finder.completions.len();
+        let Some(id) = finder.rows.get(row).map(|hit| hit.id.clone()) else {
             return;
         };
         let text = finder.text.clone();
@@ -373,6 +388,22 @@ impl Fax {
             self.pin_thread(&id, fetched);
         }
         self.select(&id, window, cx);
+    }
+
+    /// `Tab`, or `↵` on a completion: put the completion `index` in place of the last
+    /// word. The caret goes to the end, after the colon of an operator.
+    fn complete_palette(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(finder) = &self.palette.open else {
+            return;
+        };
+        let Some(completion) = finder.completions.get(index) else {
+            return;
+        };
+        let input = finder.input.clone();
+        let value = local_search::apply(&input.read(cx).value(), &completion.insert);
+        // `set_value` sends no change event.
+        input.update(cx, |input, cx| input.set_value(value, window, cx));
+        self.palette_changed(cx);
     }
 
     /// Put the thread `id` at the top of the open view, when the view does not have it.
@@ -466,12 +497,65 @@ impl Fax {
             .border_color(p.border)
             .text_size(theme::TEXT_MINI)
             .child(div().flex_1().min_w_0().truncate().text_color(color).child(text))
+            .when(!finder.completions.is_empty(), |line| {
+                line.child(kbd("Tab", p)).child(div().text_color(p.text_tertiary).child("Complete"))
+            })
             .child(kbd("↵", p))
             .child(div().text_color(p.text_tertiary).child("Open"))
             .child(kbd("⌘↵", p))
             .child(div().text_color(p.text_tertiary).child("All results"))
     }
 
+    /// The row of a completion: the operator, what it does, and an example.
+    fn palette_completion(&self, index: usize, completion: &Completion, finder: &Finder, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("palette-complete-{index}")))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(32.))
+            .px(px(12.))
+            .mx(px(4.))
+            .rounded(theme::RADIUS_6)
+            .cursor_pointer()
+            .text_size(theme::TEXT_SMALL)
+            .when(index == finder.highlight, |row| row.bg(p.selected))
+            .hover(|style| style.bg(p.hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(finder) = &mut this.palette.open {
+                    finder.highlight = index;
+                }
+                this.complete_palette(index, window, cx);
+            }))
+            .child(icon("list-filter", p.text_tertiary).size(px(14.)))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .text_color(p.text)
+                    .child(completion.insert.trim_end().to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.text_tertiary)
+                    .child(completion.detail.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::TEXT_MINI)
+                    .text_color(p.text_tertiary)
+                    .child(completion.example),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The row of a thread. `index` counts the rows of the completions too.
     fn palette_row(&self, index: usize, hit: &Hit, finder: &Finder, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread = self.palette_thread(&hit.id)?;
         let last = thread.last();
@@ -489,8 +573,12 @@ impl Fax {
             .into_iter()
             .filter_map(|id| self.label(id))
             .take(2)
-            .map(|label| pill(label.name.clone(), label_color(label, p), p))
+            .map(|label| pill(label.name.clone(), label_color(label, p), p).text_color(p.text_tertiary))
             .collect::<Vec<_>>();
+        let query = &finder.query;
+        let words: Vec<&String> = query.words.iter().collect();
+        let sender_words: Vec<&String> = query.words.iter().chain(&query.from).collect();
+        let subject_words: Vec<&String> = query.words.iter().chain(&query.subject).collect();
         Some(
             div()
                 .id(SharedString::from(format!("palette-{}", hit.id)))
@@ -498,7 +586,6 @@ impl Fax {
                 .flex_none()
                 .flex_col()
                 .justify_center()
-                .gap(px(2.))
                 .h(ROW_HEIGHT)
                 .px(px(12.))
                 .mx(px(4.))
@@ -517,20 +604,16 @@ impl Fax {
                         .flex()
                         .items_center()
                         .gap_2()
+                        .text_size(theme::TEXT_SMALL)
                         .child(dot(if unread { p.brand } else { gpui_kit::transparent_black() }))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .map(|sender| {
-                                    if unread {
-                                        sender.font_weight(theme::WEIGHT_SEMIBOLD)
-                                    } else {
-                                        sender.text_color(p.text_secondary)
-                                    }
-                                })
-                                .child(sender),
+                                .text_color(p.text)
+                                .font_weight(if unread { theme::WEIGHT_SEMIBOLD } else { theme::WEIGHT_MEDIUM })
+                                .child(marked(sender, &sender_words, p)),
                         )
                         .when(thread.starred(), |line| line.child(icon("star-fill", p.yellow).size(px(12.))))
                         .when(thread.has_attachment(), |line| {
@@ -550,13 +633,14 @@ impl Fax {
                         .items_center()
                         .gap_2()
                         .pl_4()
+                        .text_size(theme::TEXT_SMALL)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(if unread { p.text } else { p.text_secondary })
-                                .child(last.subject.clone()),
+                                .text_color(p.text)
+                                .child(marked(last.subject.clone(), &subject_words, p)),
                         )
                         .children(labels),
                 )
@@ -566,25 +650,65 @@ impl Fax {
                         .truncate()
                         .text_size(theme::TEXT_MINI)
                         .text_color(p.text_tertiary)
-                        .child(local_search::excerpt(thread, &finder.query)),
+                        .child(marked(local_search::excerpt(thread, query), &words, p)),
                 )
                 .test_support()
                 .into_any_element(),
         )
     }
 
+    /// The operators of the query that the local search applies, as chips. The field
+    /// cannot style a part of its text, so the chips show below it.
+    fn palette_tokens(&self, finder: &Finder, p: Palette) -> Option<Div> {
+        let tokens = &finder.query.tokens;
+        (!tokens.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .px(px(16.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(p.border)
+                .text_size(theme::TEXT_MINI)
+                .child(icon("list-filter", p.text_tertiary).size(px(12.)))
+                .children(tokens.iter().map(|(key, value)| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h_5()
+                        .px_2()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .child(div().text_color(p.text_tertiary).child(format!("{key}:")))
+                        .child(div().text_color(p.text).child(value.clone()))
+                }))
+        })
+    }
+
     /// The palette, in the style of the label picker. The web view is hidden while it
     /// shows, because GPUI cannot draw above it.
     pub(super) fn render_palette(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let finder = self.palette.open.as_ref()?;
-        let rows: Vec<AnyElement> = finder
-            .rows
+        let offset = finder.completions.len();
+        let mut rows: Vec<AnyElement> = finder
+            .completions
             .iter()
             .enumerate()
-            .filter_map(|(index, hit)| self.palette_row(index, hit, finder, p, cx))
+            .map(|(index, completion)| self.palette_completion(index, completion, finder, p, cx))
             .collect();
+        rows.extend(
+            finder
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, hit)| self.palette_row(offset + index, hit, finder, p, cx)),
+        );
         let empty = match (&finder.remote, finder.query.gmail_only) {
-            _ if !rows.is_empty() || finder.query.is_empty() => None,
+            _ if rows.len() > offset || finder.query.is_empty() => None,
             (Remote::Done(_), _) => Some("No conversations match this search"),
             // The note above the list says it.
             (_, true) => None,
@@ -621,6 +745,16 @@ impl Fax {
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_palette(-1, cx)))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_palette(1, cx)))
+            .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                let Some(finder) = &this.palette.open else {
+                    return;
+                };
+                if finder.completions.is_empty() {
+                    return cx.propagate();
+                }
+                let index = if finder.highlight < finder.completions.len() { finder.highlight } else { 0 };
+                this.complete_palette(index, window, cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let keystroke = &event.keystroke;
                 let control = keystroke.modifiers.control && !keystroke.modifiers.platform;
@@ -651,6 +785,19 @@ impl Fax {
                     )
                     .child(kbd("Esc", p)),
             )
+            .children(self.palette_tokens(finder, p))
+            .children(finder.text.is_empty().then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px(px(16.))
+                    .pt(px(4.))
+                    .text_size(theme::TEXT_MINI)
+                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .text_color(p.text_tertiary)
+                    .child("Filters")
+            }))
             .when(finder.query.gmail_only, |dialog| {
                 dialog.child(
                     div()
@@ -686,6 +833,17 @@ impl Fax {
     }
 }
 
+/// `text` with a mark on each word that a word of `query` starts.
+fn marked(text: impl Into<SharedString>, query: &[&String], p: Palette) -> StyledText {
+    let text: SharedString = text.into();
+    let style = HighlightStyle {
+        color: Some(p.text),
+        background_color: Some(p.accent),
+        ..HighlightStyle::default()
+    };
+    let marks = local_search::marks(&text, query).into_iter().map(|range| (range, style)).collect::<Vec<_>>();
+    StyledText::new(text).with_highlights(marks)
+}
 
 #[cfg(test)]
 mod tests {
@@ -896,6 +1054,77 @@ mod tests {
         .unwrap();
     }
 
+    /// The text of the field and the inserts of the completions.
+    fn field(cx: &mut TestAppContext, fax: &Entity<Fax>) -> (String, Vec<String>) {
+        cx.read(|cx| {
+            let finder = fax.read(cx).palette.open.as_ref().expect("the palette is open");
+            let completions = finder.completions.iter().map(|c| c.insert.clone()).collect();
+            (finder.input.read(cx).value().to_string(), completions)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_empty_palette_shows_the_operators_and_enter_puts_one_in_the_field(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        assert_eq!(field(cx, &fax).1.len(), super::local_search::OPERATORS.len());
+        keys(cx, window, "down enter");
+        cx.read(|cx| assert!(fax.read(cx).palette.is_open()));
+        // The caret is after the colon: the next key types the value.
+        typed(cx, window, "maya");
+        let (text, completions) = field(cx, &fax);
+        assert_eq!(text, "to:maya");
+        assert_eq!(completions, ["to:maya.okafor@example.com "]);
+        // "to:maya" is not complete: it already filters the threads.
+        assert!(!rows(cx, &fax).0.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn tab_completes_the_last_word_and_the_mail_rows_stay(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "halden");
+        let mail = rows(cx, &fax).0;
+        typed(cx, window, " ha");
+        // The operator is the first row. The rows of the threads follow it.
+        assert_eq!(field(cx, &fax).1, ["has:attachment"]);
+        assert_eq!(rows(cx, &fax).1, 0);
+        keys(cx, window, "tab");
+        let (text, completions) = field(cx, &fax);
+        assert_eq!(text, "halden has:attachment");
+        assert!(completions.is_empty());
+        // The operator applies: it is a chip, and fewer threads match.
+        cx.read(|cx| {
+            let finder = fax.read(cx).palette.open.as_ref().unwrap();
+            assert_eq!(finder.query.tokens, [("has".to_string(), "attachment".to_string())]);
+            assert!(finder.rows.len() <= mail.len());
+        });
+        // A value completes with Enter, and a space follows it.
+        typed(cx, window, " from:hal");
+        assert_eq!(field(cx, &fax).1, ["from:club@example.com "]);
+        keys(cx, window, "enter");
+        assert_eq!(field(cx, &fax).0, "halden has:attachment from:club@example.com ");
+        cx.read(|cx| assert!(fax.read(cx).palette.is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn down_moves_from_the_completions_to_the_threads(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "halden");
+        typed(cx, window, " to");
+        let (ids, ..) = rows(cx, &fax);
+        assert_eq!(field(cx, &fax).1, ["to:"]);
+        assert!(!ids.is_empty());
+        // Row 0 is the completion, row 1 the first thread.
+        keys(cx, window, "down enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.palette.is_open());
+            assert_eq!(fax.selected.as_deref(), Some(ids[0].as_str()));
+        });
+    }
+
     #[gpui_kit::test]
     fn cmd_enter_opens_the_results_view(cx: &mut TestAppContext) {
         let (window, fax) = demo(cx);
@@ -913,7 +1142,7 @@ mod tests {
     fn an_operator_that_local_data_cannot_answer_shows_gmail_rows_only(cx: &mut TestAppContext) {
         let (window, fax) = demo(cx);
         keys(cx, window, "cmd-k");
-        typed(cx, window, "halden before:2030/01/01");
+        typed(cx, window, "halden newer_than:7d");
         assert_eq!(rows(cx, &fax), (vec![], 0, Remote::Searching));
         cx.read(|cx| assert!(fax.read(cx).palette.open.as_ref().unwrap().query.gmail_only));
     }
