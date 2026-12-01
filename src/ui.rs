@@ -961,13 +961,21 @@ impl Fax {
         self.search.listed(&self.loaded);
         if page {
             self.next_page = next;
+            let listed = self.hold_out(listed);
             self.append(listed, cx);
         } else {
             let listed = self.merge_top(listed, size, next);
             if self.loaded == INBOX {
-                let inbox: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+                // Undo can put back the threads of an action, with their triage.
+                let acted = self.acted();
+                let inbox: Vec<&str> = listed
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .chain(acted.iter().map(String::as_str))
+                    .collect();
                 self.cache.prune(&inbox);
             }
+            let listed = self.hold_out(listed);
             self.set_listed(listed, Vec::new(), cx);
         }
         // A thread that Gmail lists with the same history id keeps its data. The open
@@ -6634,6 +6642,173 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    /// The inbox with "a", "b", "c" and "d" in two sections: "a" and "c" need action.
+    /// "a" is open, and a Cmd-click selects "a", "b" and "c".
+    fn two_sections(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Fax>) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let all = ["a", "b", "c", "d"];
+                fax.set_listed(refs(&all), all.iter().map(|id| fetched(id, "1", true)).collect(), cx);
+                for (id, action) in [("a", 0.9), ("b", 0.1), ("c", 0.9), ("d", 0.1)] {
+                    let triage = Triage { action, category: Category::Update };
+                    // A sync takes the triage from the cache.
+                    fax.cache.insert(id, &format!("{id}-1"), triage);
+                    fax.triage.insert(id.into(), triage);
+                }
+                fax.click_row("a", gpui_kit::Modifiers::default(), window, cx);
+                for id in ["a", "b", "c"] {
+                    fax.click_row(id, gpui_kit::Modifiers::command(), window, cx);
+                }
+                assert_eq!(fax.order(), ["a", "c", "b", "d"]);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (window, fax)
+    }
+
+    /// The Delete button of the selection panel. Gmail does the first thread, then a
+    /// sync lists the view while the other requests wait for it. Gmail still lists
+    /// those threads, but the list must not show them again.
+    #[gpui_kit::test]
+    fn a_sync_during_a_bulk_delete_does_not_put_the_rows_back(cx: &mut TestAppContext) {
+        let (window, fax) = two_sections(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.click(SharedString::from("bulk-delete"), cx);
+        })
+        .unwrap();
+        let check = |fax: &Fax| {
+            assert_eq!(fax.order(), ["d"]);
+            assert_eq!(fax.count(&View::Inbox), 1);
+            assert_eq!(fax.count(&View::Action), 0);
+            assert_eq!(fax.count(&View::Rest), 1);
+            assert!(fax.selection.is_empty());
+            assert_eq!(fax.selected.as_deref(), Some("d"), "no thread of the set opened");
+            let notice = fax.notice.as_ref().unwrap();
+            assert_eq!(notice.text, "3 conversations moved to Trash");
+            assert!(notice.undo.is_some());
+        };
+        cx.read(|cx| check(fax.read(cx)));
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let action = fax.next_action - 1;
+                let session = fax.gmail.clone().unwrap();
+                let trash = [crate::gmail::Op::Trash];
+                fax.bulk_item(action, false, 0, "a", &trash, &session, Ok(()), cx);
+                fax.sync(cx);
+                fax.take_list(run(fax), &session, Ok(refs(&["b", "c", "d"])), cx);
+                check(fax);
+                fax.bulk_item(action, false, 1, "b", &trash, &session, Ok(()), cx);
+                fax.bulk_item(action, false, 2, "c", &trash, &session, Ok(()), cx);
+                fax.bulk_end(action, false, &session, cx);
+                check(fax);
+                assert_eq!(fax.status, "");
+                // The requests of the task go to the old account and are dropped.
+                fax.gmail = Some(Arc::new(Gmail::offline()));
+                // Undo puts each thread back in its place, also after the sync.
+                fax.undo(window, cx);
+                assert_eq!(fax.order(), ["a", "c", "b", "d"]);
+                assert!(fax.threads.iter().all(|t| !t.has_label("TRASH")));
+                assert_eq!(fax.count(&View::Inbox), 4);
+                assert_eq!(fax.selected.as_deref(), Some("a"));
+            })
+        })
+        .unwrap();
+    }
+
+    /// Gmail fails for "b" after a sync listed the view. Only "b" comes back.
+    #[gpui_kit::test]
+    fn a_thread_that_fails_after_a_sync_comes_back(cx: &mut TestAppContext) {
+        let (window, fax) = two_sections(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.click(SharedString::from("bulk-delete"), cx);
+            fax.update(cx, |fax, cx| {
+                let action = fax.next_action - 1;
+                let session = fax.gmail.clone().unwrap();
+                let trash = [crate::gmail::Op::Trash];
+                fax.bulk_item(action, false, 0, "a", &trash, &session, Ok(()), cx);
+                fax.sync(cx);
+                fax.take_list(run(fax), &session, Ok(refs(&["b", "c", "d"])), cx);
+                let fail = || Err(anyhow::anyhow!("HTTP 500 backendError"));
+                fax.bulk_item(action, false, 1, "b", &trash, &session, fail(), cx);
+                fax.bulk_item(action, false, 2, "c", &trash, &session, Ok(()), cx);
+                fax.bulk_end(action, false, &session, cx);
+                assert_eq!(fax.order(), ["b", "d"]);
+                assert!(!fax.threads[0].has_label("TRASH"));
+                assert_eq!(fax.count(&View::Inbox), 2);
+                assert_eq!(fax.status, "1 of 3 not changed: HTTP 500 backendError");
+                assert_eq!(fax.notice.as_ref().unwrap().text, "3 conversations moved to Trash. 1 failed");
+                fax.gmail = Some(Arc::new(Gmail::offline()));
+            })
+        })
+        .unwrap();
+    }
+
+    /// Each action that takes rows out of a view, in that view: a sync or a next page
+    /// while the requests wait does not show the rows again. The last case is one thread with
+    /// `e` while its request runs.
+    #[gpui_kit::test]
+    fn a_sync_while_an_action_runs_keeps_its_rows_out(cx: &mut TestAppContext) {
+        use super::Kind;
+        let cases: [(View, Option<Kind>, &[&str]); 10] = [
+            (View::Inbox, Some(Kind::Archive), &["INBOX"]),
+            (View::Inbox, Some(Kind::Spam), &["INBOX"]),
+            (View::Label("L1".into()), Some(Kind::Label("L1".into())), &["L1"]),
+            (View::Label("STARRED".into()), Some(Kind::Star), &["STARRED"]),
+            // `#` in Trash and `!` in Spam move the threads to the inbox.
+            (View::Label("TRASH".into()), Some(Kind::Delete), &["TRASH"]),
+            (View::Label("SPAM".into()), Some(Kind::Spam), &["SPAM"]),
+            (View::All, Some(Kind::Delete), &["L1"]),
+            (View::Search("invoice".into()), Some(Kind::Delete), &["INBOX"]),
+            (View::Search("in:inbox invoice".into()), Some(Kind::Archive), &["INBOX"]),
+            (View::Inbox, None, &["INBOX"]),
+        ];
+        for (case, (view, kind, labels)) in cases.into_iter().enumerate() {
+            let (window, fax) = inbox(cx, false);
+            cx.update_window(window, |_, window, cx| {
+                fax.update(cx, |fax, cx| {
+                    let session = fax.gmail.clone().unwrap();
+                    let name = format!("case {case}: {kind:?}");
+                    if view == View::Inbox {
+                        fax.sync(cx);
+                    } else {
+                        fax.set_view(view.clone(), cx);
+                    }
+                    fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                    let data = ["a", "b", "c"].map(|id| {
+                        let mut data = fetched(id, "1", true);
+                        data.thread.messages[0].label_ids = labels.iter().map(|l| l.to_string()).collect();
+                        data
+                    });
+                    fax.place(data.into());
+                    match kind {
+                        Some(kind) => {
+                            fax.select_all(cx);
+                            fax.bulk_act(kind, window, cx);
+                            assert!(fax.order().is_empty(), "{name}");
+                        }
+                        None => {
+                            fax.select("a", window, cx);
+                            fax.act("a", Kind::Archive, window, cx);
+                            assert_eq!(fax.order(), ["b", "c"], "{name}");
+                        }
+                    }
+                    let shown = fax.order();
+                    fax.sync(cx);
+                    fax.take_list(run(fax), &session, Ok(refs(&["a", "b", "c"])), cx);
+                    assert_eq!(fax.order(), shown, "{name}");
+                    // A next page, as a scroll loads it, does not show them either.
+                    fax.start_run(Some("p2".into()), crate::gmail::PAGE_SIZE, cx);
+                    fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                    assert_eq!(fax.order(), shown, "{name}");
+                    fax.gmail = Some(Arc::new(Gmail::offline()));
+                })
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
