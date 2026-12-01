@@ -2,7 +2,9 @@
 //!
 //! Mail is untrusted. The web view runs with JavaScript off, and the
 //! Content-Security-Policy in this document blocks all network loads.
-//! `images` permits remote images, which also permits tracking pixels.
+//! `images` permits remote `https:` images, which also permits tracking
+//! pixels. An image request sends no referrer. A closed message and a hidden
+//! quote are not in the page, so their images do not load.
 //!
 //! The attachment rows are outside the shadow root of the mail, so the CSS of
 //! the mail cannot change them, and a box with paint containment keeps the
@@ -437,6 +439,7 @@ pub fn document(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
          style-src 'unsafe-inline'; img-src {image_sources}\">\
+         <meta name=\"referrer\" content=\"no-referrer\">\
          <style>{STYLE}</style></head><body><main>{messages}</main></body></html>"
     )
 }
@@ -571,11 +574,36 @@ mod tests {
 
     #[test]
     fn blocks_remote_content_unless_images_are_on() {
-        let blocked = document(&thread(None), false, |_| String::new(), &page());
-        assert!(blocked.contains("default-src 'none'; style-src 'unsafe-inline'; img-src data:\""));
-        let shown = document(&thread(None), true, |_| String::new(), &page());
-        assert!(shown.contains("img-src data: https:\""));
-        assert!(!shown.contains("script-src"));
+        let head = |images| {
+            let page = document(&thread(None), images, |_| String::new(), &page());
+            page[..page.find("<style>").unwrap()].to_string()
+        };
+        let policy = |sources: &str| {
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\">\
+                 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+                 style-src 'unsafe-inline'; img-src {sources}\">\
+                 <meta name=\"referrer\" content=\"no-referrer\">"
+            )
+        };
+        assert_eq!(head(false), policy("data:"));
+        // Only images widen, and only to `https:`.
+        assert_eq!(head(true), policy("data: https:"));
+    }
+
+    #[test]
+    fn a_closed_message_and_a_hidden_quote_have_no_image() {
+        let mut thread = replies();
+        let pixel = "<img src=\"https://example.com/p.png\">";
+        thread.messages[0].html = Some(format!("<p>Can we meet on Friday?</p>{pixel}"));
+        thread.messages[2].html = Some(format!(
+            "<p>Room 3B.</p><div class=\"gmail_quote\">On Tue, Alex wrote:\
+             <blockquote class=\"gmail_quote\">{pixel}Yes, at ten.</blockquote></div>"
+        ));
+        let closed = document(&thread, true, |_| String::new(), &with_state(&["m"], &[]));
+        assert!(!closed.contains("example.com/p.png"));
+        let open = document(&thread, true, |_| String::new(), &with_state(&["m0", "m"], &["m"]));
+        assert_eq!(open.matches("example.com/p.png").count(), 2);
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
