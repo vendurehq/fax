@@ -23,6 +23,7 @@ mod attachments;
 mod compose;
 mod drafts;
 mod editor_checks;
+mod feedback;
 mod from;
 mod inbox;
 mod labels;
@@ -43,6 +44,7 @@ const FEATURES: &[&[Scene]] = &[
     compose::SCENES,
     drafts::SCENES,
     editor_checks::SCENES,
+    feedback::SCENES,
     from::SCENES,
     inbox::SCENES,
     labels::SCENES,
