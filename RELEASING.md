@@ -7,9 +7,9 @@ A release is a Git tag `v<version>` and a GitHub Release with four files:
 - `Fax.tar.gz.sig`: the signature of `Fax.tar.gz` with the release key.
 - `SHA256SUMS`: the SHA-256 of `Fax.tar.gz` and of the disk image.
 
-The workflow "Release" (`.github/workflows/release.yml`) makes the release when you push the tag. The app finds the release with its update check, verifies the signature with the public key in the app, and installs it after the user clicks Install. See "Updates" in `README.md`.
+The workflow "Release" (`.github/workflows/release.yml`) makes the release when you push the tag. The app finds the release with its update check, verifies the signature with the public key in the app, and installs it after the user clicks Install. See `docs/updates.md`.
 
-A release has no Google client. Each user creates a client and types it on the setup screen of the app (see "Google setup" in `README.md`). The workflow gets no Google secret, and it stops when the binary contains a Google client ID or client secret.
+A release has no Google client. Each user creates a client and types it on the setup screen of the app (see "Google setup" in `docs/setup.md`). The workflow gets no Google secret, and it stops when the binary contains a Google client ID or client secret.
 
 The project has no Apple Developer ID. A release has an ad-hoc signature. So macOS blocks it at the first start ("Install a release" in `README.md` tells users how to open it), and macOS asks again for the keychain items of Fax after each update.
 
@@ -64,7 +64,7 @@ A tag with a pre-release part, such as `v0.2.0-rc.1`, makes a pre-release. Its `
 
 - Never move or delete a tag of a published release. Make a new version.
 - The version only goes up. The app installs a release only when its version is higher than the running version. The signature covers the version, so an old archive cannot come back under a new number.
-- Never give the workflows a Google secret. Each person can download a release, and each signed-in GitHub user can download the artifacts of a run. A build with a Google client is for a private build on your Mac only. See "Builds with a Google client" in `README.md`.
+- Never give the workflows a Google secret. Each person can download a release, and each signed-in GitHub user can download the artifacts of a run. A build with a Google client is for a private build on your Mac only. See "Builds with a Google client" in `docs/setup.md`.
 
 ## Rotate the key
 
@@ -99,6 +99,6 @@ The tests cover the parts: the signature, the archive reader, the swap and the r
 8. Click **Restart**. Expected: the status line says "Send or close the message first, then restart". Close the message, and discard it.
 9. Click **Restart**. Expected: Fax quits and opens again in a few seconds. `⌘,` shows "Version 0.2.1". macOS shows no Gatekeeper prompt.
 10. In Terminal: `xattr -l /Applications/Fax.app` shows no `com.apple.quarantine`, and `codesign --verify --strict --deep /Applications/Fax.app` passes. `ls -a /Applications | grep fax-update` shows nothing.
-11. **Keychain check.** Expected: after the restart, macOS asks for access to the keychain items of Fax (the Google token, and the Jev key if you added one), because a build with an ad-hoc signature is a new program for the keychain. Click **Always Allow**. Fax then works as before, without a new sign-in. If macOS does not ask, or if Fax asks you to sign in again, correct "Keychain" in "Updates" of `README.md`.
+11. **Keychain check.** Expected: after the restart, macOS asks for access to the keychain items of Fax (the Google token, and the Jev key if you added one), because a build with an ad-hoc signature is a new program for the keychain. Click **Always Allow**. Fax then works as before, without a new sign-in. If macOS does not ask, or if Fax asks you to sign in again, correct "Keychain" in `docs/updates.md`.
 12. **Read-only place.** Copy `Fax.app` to `~/Downloads` with Finder, run `xattr -w com.apple.quarantine "0081;00000000;Safari;" ~/Downloads/Fax.app`, and open it from there. If macOS runs it from a translocated copy, the notice of a newer release says "Fax runs from a read-only place. Move it to Applications" and offers only Release notes.
 13. **Bad signature.** Optional, before the repository has users: make a full release `v0.2.2` by hand, without the workflow, with a changed `Fax.tar.gz` and the `.sig` of `v0.2.1`. Install must fail with "The signature of the update is not valid", and `/Applications/Fax.app` must stay 0.2.1. Then delete that release and its tag, and do not use 0.2.2 again.
