@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -324,6 +324,9 @@ pub struct Fax {
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
+    /// The URL of the page that `load_mail` loaded last, without its fragment.
+    /// The mail view loads no other page.
+    page: Rc<RefCell<String>>,
     /// Remote images of the selected thread load.
     images: bool,
     /// Threads that the user archived, deleted or marked as spam. Jev does not
@@ -434,6 +437,7 @@ impl Fax {
             reply_from: None,
             reply_picker: None,
             web: None,
+            page: Rc::default(),
             images: false,
             removed: Arc::default(),
             actions: HashMap::new(),
@@ -1853,7 +1857,7 @@ impl Fax {
                     })
                     .detach();
             };
-            self.web = WebView::build(mail_web_view(on_link), window, cx)
+            self.web = WebView::build(mail_web_view(self.page.clone(), on_link), window, cx)
                 .ok()
                 .map(|web| cx.new(|_| web));
         }
@@ -1993,13 +1997,23 @@ impl Fax {
                 mail_html::document(thread, self.images, short_date, &page)
             };
             // A page from a `data:` URL scrolls to the element of its fragment
-            // when it loads. The mail view has no script to scroll.
-            let loaded = match &self.folds.anchor {
-                Some(anchor) => web.read(cx).raw().load_url(&format!(
-                    "data:text/html;charset=utf-8;base64,{}#{anchor}",
-                    base64::engine::general_purpose::STANDARD.encode(&page)
-                )),
-                None => web.read(cx).raw().load_html(&page),
+            // when it loads. The mail view has no script to scroll. A larger
+            // page loads at its top.
+            let anchor = self.folds.anchor.as_ref().filter(|_| page.len() / 3 * 4 < MAX_DATA_URL);
+            let loaded = match anchor {
+                Some(anchor) => {
+                    let url = format!(
+                        "data:text/html;charset=utf-8;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&page)
+                    );
+                    *self.page.borrow_mut() = url.clone();
+                    web.read(cx).raw().load_url(&format!("{url}#{anchor}"))
+                }
+                None => {
+                    // `loadHTMLString` with no base URL loads `about:blank`.
+                    *self.page.borrow_mut() = "about:blank".into();
+                    web.read(cx).raw().load_html(&page)
+                }
             };
             if let Err(error) = loaded {
                 eprintln!("web view: {error}");
@@ -2564,7 +2578,22 @@ fn triage_thread(
 /// default browser instead of in the view. A link to an attachment and a
 /// `fax:` link of a message header go to `on_link`, which checks the token
 /// of the page.
-fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> {
+/// The longest `data:` URL that the mail view loads. In a test on macOS 27,
+/// WebKit showed a page of 24.0 MB as a `data:` URL, and an empty view with no
+/// error for one of 24.8 MB (`check-mail-huge`).
+const MAX_DATA_URL: usize = 16 * 1024 * 1024;
+
+/// The mail view may show `url`: it is the page that the app loaded last, or
+/// a part of that page. A mail cannot know this URL, because each page has a
+/// new token.
+fn own_page(url: &str, loaded: &str) -> bool {
+    !loaded.is_empty() && url.split('#').next() == Some(loaded)
+}
+
+fn mail_web_view(
+    page: Rc<RefCell<String>>,
+    on_link: impl Fn(String) + 'static,
+) -> WebViewBuilder<'static> {
     fn open_outside(url: &str) -> bool {
         let external = ["http://", "https://", "mailto:"]
             .iter()
@@ -2582,7 +2611,9 @@ fn mail_web_view(on_link: impl Fn(String) + 'static) -> WebViewBuilder<'static> 
                 on_link(url);
                 return false;
             }
-            !open_outside(&url)
+            // Each other URL, such as `data:`, `about:` or `file:` from a link
+            // or a meta refresh of a mail, does not load.
+            !open_outside(&url) && own_page(&url, &page.borrow())
         })
         .with_new_window_req_handler(|url, _| {
             open_outside(&url);
@@ -3883,7 +3914,7 @@ mod tests {
         AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
     };
 
-    use super::{Fax, Row, SessionEnd, View, session_end};
+    use super::{Fax, Row, SessionEnd, View, own_page, session_end};
     use crate::oauth;
     use crate::compose;
     use crate::editor::{EditorEvent, Parts};
@@ -4307,6 +4338,25 @@ mod tests {
             assert!(!keep_going, "the rest of the jobs stop");
             assert!(fax.triage.is_empty());
         });
+    }
+
+    #[test]
+    fn the_mail_view_loads_only_its_own_page() {
+        let page = "data:text/html;charset=utf-8;base64,PGI+YTwvYj4=";
+        assert!(own_page(page, page));
+        assert!(own_page(&format!("{page}#m-1"), page), "a jump in the page");
+        assert!(own_page("about:blank#q-1", "about:blank"));
+        for url in [
+            "data:text/html,<b>other</b>",
+            "data:text/html;charset=utf-8;base64,PGk+YjwvaT4=",
+            "about:blank",
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+        ] {
+            assert!(!own_page(url, page), "{url}");
+        }
+        assert!(!own_page(page, "about:blank"));
+        assert!(!own_page("about:blank", ""), "no page loaded yet");
     }
 
     #[test]
