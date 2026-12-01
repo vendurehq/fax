@@ -491,6 +491,7 @@ fn native_key(ns_window: *mut objc2::runtime::AnyObject, mods: &str, key: &str) 
         "b" => ("b", 11),
         "i" => ("i", 34),
         "k" => ("k", 40),
+        "," => (",", 43),
         // NSLeftArrowFunctionKey and NSRightArrowFunctionKey.
         "left" => ("\u{f702}", 123),
         "right" => ("\u{f703}", 124),
