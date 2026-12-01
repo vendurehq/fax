@@ -664,6 +664,34 @@
     edited();
   }
 
+  // AppKit gives a key that it cannot interpret as text: the character of
+  // the key. Delete is U+007F, which WebKit changes to U+0008, and the
+  // arrow keys, Forward Delete, Home and End are in U+F700 to U+F7FF, the
+  // range that Apple keeps for function keys. Such text is one character.
+  // U+F8FF is the Apple logo, which a user types with Option-Shift-K.
+  // The script does the function of the key, and drops the other
+  // characters of these ranges and the control characters other than tab
+  // and line break. The selection does not extend: the Shift state is not
+  // known here.
+  const moves = {
+    0xf700: ['backward', 'line'], 0xf701: ['forward', 'line'],
+    0xf702: ['backward', 'character'], 0xf703: ['forward', 'character'],
+    0xf729: ['backward', 'lineboundary'], 0xf72b: ['forward', 'lineboundary'],
+  };
+
+  function onBeforeInput(e) {
+    if (e.inputType !== 'insertText' || !e.data || e.data.length !== 1) return;
+    const c = e.data.charCodeAt(0);
+    const control = c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d;
+    if (!control && c !== 0x7f && (c < 0xf700 || c > 0xf7ff)) return;
+    e.preventDefault();
+    // The same commands as a real key, so the input rules, the signature,
+    // the quote and undo see a normal edit.
+    if (c === 0x7f || c === 0x08) document.execCommand('delete');
+    else if (c === 0xf728) document.execCommand('forwardDelete');
+    else if (moves[c]) getSelection().modify('move', ...moves[c]);
+  }
+
   // Pasted HTML keeps its structure and loses its styles. Plain text keeps
   // its line breaks.
   function paste(html, plain) {
@@ -697,6 +725,7 @@
     document.execCommand('defaultParagraphSeparator', false, 'p');
     ensureParagraph();
     doc.addEventListener('keydown', onKey);
+    doc.addEventListener('beforeinput', onBeforeInput);
     doc.addEventListener('input', onInput);
     doc.addEventListener('mousedown', onMouseDown);
     doc.addEventListener('paste', (e) => onTransfer(e.clipboardData, e));

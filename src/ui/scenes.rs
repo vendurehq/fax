@@ -99,7 +99,10 @@ pub enum Step {
     Sends(&'static str, Sig),
     /// A real key event, as AppKit sends it to the window: a key such as
     /// `cmd-b`, `backspace`, `delete` (forward delete), `alt-left`, `home`,
-    /// or `text:` and the characters. It tests the key path from
+    /// or `text:` and the characters. `insert:` and a hexadecimal code point
+    /// sends `insertText:` with that character to the first responder,
+    /// without a key event, as AppKit does with a key that it cannot
+    /// interpret. It tests the key path from
     /// AppKit through GPUI to the page. Captures only.
     Native(&'static str),
     /// The next message that the app sends must contain each of these
@@ -458,6 +461,9 @@ fn js(s: &str) -> String {
 fn native(view: *mut objc2::runtime::AnyObject, spec: &str) -> Result<()> {
     // SAFETY: the live view of the window, on the main thread.
     let ns_window: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![view, window] };
+    if let Some(hex) = spec.strip_prefix("insert:") {
+        return native_insert(ns_window, hex);
+    }
     match spec.strip_prefix("text:") {
         Some(text) => {
             for c in text.chars() {
@@ -468,6 +474,38 @@ fn native(view: *mut objc2::runtime::AnyObject, spec: &str) -> Result<()> {
             let (mods, key) = spec.rsplit_once('-').unwrap_or(("", spec));
             native_key(ns_window, mods, key)?;
         }
+    }
+    Ok(())
+}
+
+/// Send `insertText:replacementRange:` with the code point `hex` to the
+/// first responder, without a key event. AppKit does this when it cannot
+/// interpret a key: then the text gets the character of the key, such as
+/// U+F702 for the left arrow key.
+fn native_insert(ns_window: *mut objc2::runtime::AnyObject, hex: &str) -> Result<()> {
+    use objc2::runtime::AnyObject;
+    use objc2::{Encode, Encoding, class, msg_send};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSRange(usize, usize);
+    // SAFETY: the layout of `NSRange`.
+    unsafe impl Encode for NSRange {
+        const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+    }
+    let code = u32::from_str_radix(hex, 16)?;
+    let c = char::from_u32(code).ok_or_else(|| anyhow::anyhow!("no character U+{hex}"))?;
+    let mut utf16 = [0u16; 2];
+    let utf16 = c.encode_utf16(&mut utf16);
+    // SAFETY: AppKit calls on the live window, on the main thread.
+    unsafe {
+        let text: *mut AnyObject =
+            msg_send![class!(NSString), stringWithCharacters: utf16.as_ptr(), length: utf16.len()];
+        let responder: *mut AnyObject = msg_send![ns_window, firstResponder];
+        anyhow::ensure!(!responder.is_null(), "the window has no first responder");
+        // `NSNotFound`: replace the selection.
+        let none = NSRange(isize::MAX as usize, 0);
+        let _: () = msg_send![responder, insertText: text, replacementRange: none];
     }
     Ok(())
 }

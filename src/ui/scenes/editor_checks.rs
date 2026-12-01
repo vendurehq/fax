@@ -67,6 +67,44 @@ macro_rules! control_keys {
     };
 }
 
+/// The characters of keys as `insertText:` without a key event, after the
+/// steps that open an editor. AppKit sends this for a key that it cannot
+/// interpret. The script must do the function of the key and put no
+/// character into the text.
+macro_rules! inserted_keys {
+    ($($open:expr),* $(,)?) => {
+        &[
+            $($open,)*
+            Native("text:Hi thanks"),
+            // Delete, two times left, forward delete, right.
+            Native("insert:7f"),
+            Native("insert:f702"),
+            Native("insert:f702"),
+            Native("insert:f728"),
+            Native("insert:f703"),
+            // Backspace as U+0008, then Home.
+            Native("insert:8"),
+            Native("insert:f729"),
+            Native("text:A"),
+            // End, then Page Up, a control character and the last function
+            // key character, which change nothing.
+            Native("insert:f72b"),
+            Native("insert:f72c"),
+            Native("insert:1"),
+            Native("insert:f747"),
+            Native("text:Z"),
+            // The Apple logo, which Option-Shift-K types, stays.
+            Native("insert:f8ff"),
+            Expect(
+                "(() => { const t = document.getElementById('doc').textContent;\
+                 return (fax.output().text === 'AHi thaZ\\uf8ff'\
+                 && !/[\\u0000-\\u0009\\u000b-\\u001f\\u007f\\ue000-\\uf7ff]/.test(t))\
+                 || JSON.stringify(fax.output().text) + ' ' + JSON.stringify(t); })()",
+            ),
+        ]
+    };
+}
+
 pub const SCENES: &[Scene] = &[
     // Each input rule, typed key by key.
     Scene {
@@ -431,5 +469,21 @@ pub const SCENES: &[Scene] = &[
         name: "check-control-keys-reply",
         about: "Real Delete, Forward Delete, arrow, Home and End keys in the reply box: no character in the text",
         steps: control_keys![Open("contract"), Press("r")],
+    },
+    Scene {
+        name: "check-inserted-keys",
+        about: "The characters of Delete, arrow, Forward Delete, Home and End keys as `insertText:` in the composer body: the key's function, no character",
+        steps: inserted_keys![
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Inserted keys"),
+            Press("tab"),
+        ],
+    },
+    Scene {
+        name: "check-inserted-keys-reply",
+        about: "The characters of Delete, arrow, Forward Delete, Home and End keys as `insertText:` in the reply box: the key's function, no character",
+        steps: inserted_keys![Open("contract"), Press("r")],
     },
 ];
