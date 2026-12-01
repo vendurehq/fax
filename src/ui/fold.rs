@@ -208,7 +208,7 @@ mod tests {
     use gpui_kit::{Entity, TestAppContext};
 
     use super::super::Fax;
-    use super::super::tests::{inbox, open, press};
+    use super::super::test_support::{inbox, open, press};
     use super::{Control, defaults, parse_link};
     use crate::gmail::Message;
 

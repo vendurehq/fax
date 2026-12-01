@@ -413,6 +413,11 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     use super::STEPS;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, TestAppContext, WindowAppearance, WindowOptions};
+    use crate::ui::Fax;
+    use crate::theme;
+    use crate::ui::test_support::{inbox, press};
 
     #[test]
     fn the_steps_name_the_client_type_the_scopes_and_both_audiences() {
@@ -429,5 +434,82 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}");
         }
+    }
+
+    fn jev_key(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<crate::config::KeySource> {
+        cx.update(|cx| fax.read(cx).jev_key())
+    }
+
+    #[gpui_kit::test]
+    fn cmd_comma_adds_and_removes_the_jev_key_in_demo_mode(cx: &mut TestAppContext) {
+        use crate::config::KeySource;
+        let (window, fax) = inbox(cx, true);
+        assert_eq!(jev_key(cx, &fax), None);
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| window.input("ts_demo_0000", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        assert_eq!(jev_key(cx, &fax), Some(KeySource::Keychain));
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.setup.jev_is_open());
+            assert_eq!(fax.status, "Jev key saved");
+        });
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("jev-remove", cx)
+        })
+            .unwrap();
+        assert_eq!(jev_key(cx, &fax), None);
+        press(cx, window, "cmd-,");
+        press(cx, window, "escape");
+        cx.update(|cx| assert!(!fax.read(cx).setup.jev_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn a_test_build_keeps_the_jev_key_out_of_the_keychain(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        press(cx, window, "cmd-,");
+        cx.update_window(window, |_, window, cx| window.input("ts_demo_0000", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        assert_eq!(jev_key(cx, &fax), None);
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.status.starts_with("Key not saved"), "{}", fax.status);
+            assert!(fax.setup.jev_is_open());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_setup_screen_saves_no_file_in_a_test_build(cx: &mut TestAppContext) {
+        let (window, fax) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::load_fonts(cx);
+            theme::apply(WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut fax = Fax::new(Err("No Google OAuth client".into()), None, window, cx);
+                    fax.open_setup(window, cx);
+                    fax
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.input("123-abc.apps.googleusercontent.com", cx);
+        })
+        .unwrap();
+        press(cx, window, "tab");
+        cx.update_window(window, |_, window, cx| window.input("demo-secret", cx))
+            .unwrap();
+        press(cx, window, "enter");
+        cx.update(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.config.is_err());
+            assert!(fax.status.starts_with("Not saved: A test build"), "{}", fax.status);
+        });
     }
 }

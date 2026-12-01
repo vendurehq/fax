@@ -193,7 +193,7 @@ mod tests {
 
     use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-    use super::super::tests::{fetch_all, fetched, ids, inbox, listed, names, refs, refs_of, run};
+    use super::super::test_support::{fetch_all, fetched, ids, inbox, listed, names, refs, refs_of, run};
     use super::super::{Fax, Kind, Row};
     use crate::gmail::Gmail;
 

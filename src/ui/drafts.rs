@@ -1504,3 +1504,150 @@ pub(super) fn reply_message(
         quote: open,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::oauth;
+    use crate::ui::test_support::{conversation, demo_drafts, inbox, input, open, press};
+
+    #[gpui_kit::test]
+    fn a_draft_in_a_thread_changes_no_answer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                let thread = &mut fax.threads[0];
+                let mut draft = thread.messages[0].clone();
+                draft.id = "a-draft".into();
+                draft.label_ids = vec![crate::gmail::drafts::DRAFT.into()];
+                draft.to = "Zed <zed@example.com>".into();
+                draft.rfc_id = "<draft@example.com>".into();
+                thread.messages.push(draft);
+            })
+        });
+        // The newest message for an answer, a quote and Jev is the newest one that
+        // is not a draft.
+        cx.read(|cx| assert_eq!(fax.read(cx).threads[0].last().id, "a-2"));
+        open(cx, window, "a");
+        press(cx, window, "a");
+        let (to, cc, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!((to, cc), (vec!["Ann Lee <ann@example.com>".to_string()], vec![]));
+    }
+
+    #[gpui_kit::test]
+    fn the_reply_box_saves_a_draft_when_its_thread_closes(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.demo_drafts(false, cx)));
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Draft text");
+        open(cx, window, "b");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        let (reference, raw) = &drafts[0];
+        assert_eq!(reference.thread_id, "a");
+        let opened = crate::gmail::drafts::open_raw(reference.clone(), raw);
+        assert!(opened.message.body.contains("Draft text"), "{}", opened.message.body);
+        assert_eq!(opened.in_reply_to, "<a2@example.com>");
+        assert!(opened.marker.as_deref().is_some_and(|m| m.contains("kind=reply")));
+        // A thread that the user only opened saves nothing.
+        open(cx, window, "c");
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_composer_saves_on_close_and_an_unchanged_draft_saves_nothing(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        // An untouched message saves nothing.
+        press(cx, window, "c");
+        press(cx, window, "escape");
+        assert!(demo_drafts(cx, &fax).is_empty());
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "escape");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+
+        // The draft opens again with its recipient. A close without a change does
+        // not update it.
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.open_draft(Some(drafts[0].0.id.clone()), None, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+        press(cx, window, "escape");
+        let after = demo_drafts(cx, &fax);
+        assert_eq!(after[0].0.message_id, drafts[0].0.message_id);
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_draft_save_without_the_new_scope_ends_the_session(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.demo_save_error(Some(oauth::NEW_PERMISSION));
+            })
+        });
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "escape");
+        cx.run_until_parked();
+        // The autosave does not try again with the old token: the session ends.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.gmail.is_none());
+            assert_eq!(fax.status.as_ref(), oauth::NEW_PERMISSION);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_discard_in_the_drafts_view_asks_and_deletes_the_draft(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(true, cx);
+                fax.set_view(crate::ui::drafts::view(), cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let count = demo_drafts(cx, &fax).len();
+        assert_eq!(cx.read(|cx| fax.read(cx).drafts.count), count);
+        open(cx, window, "draft-offsite");
+        press(cx, window, "#");
+        assert!(cx.read(|cx| fax.read(cx).discard_asked()));
+        // Escape keeps the draft.
+        press(cx, window, "escape");
+        assert!(!cx.read(|cx| fax.read(cx).discard_asked()));
+        assert_eq!(demo_drafts(cx, &fax).len(), count);
+        press(cx, window, "#");
+        press(cx, window, "enter");
+        let left = demo_drafts(cx, &fax);
+        assert_eq!(left.len(), count - 1);
+        assert!(!left.iter().any(|(r, _)| r.id == "r-offsite"));
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads.iter().any(|t| t.id == "draft-offsite"));
+            assert_eq!(fax.drafts.count, count - 1);
+        });
+    }
+}

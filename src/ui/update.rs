@@ -570,7 +570,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_send_in_the_undo_send_hold_blocks_the_restart(cx: &mut TestAppContext) {
-        use crate::ui::tests::{inbox, press};
+        use crate::ui::test_support::{inbox, press};
         use gpui_kit::SharedString;
         use gpui_kit::test::TestWindowExt;
 

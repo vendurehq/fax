@@ -208,3 +208,65 @@ pub(super) fn demo_matches(source: &Source, thread: &Thread) -> bool {
         .map(|term| term.rsplit(':').next().unwrap_or(term).trim_matches('"'))
         .all(|word| text.contains(&word.to_lowercase()))
 }
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::ui::View;
+    use crate::ui::test_support::{inbox, input, press, run};
+
+    #[gpui_kit::test]
+    fn a_search_runs_from_its_field_and_goes_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| fax.set_view(View::Label("L1".into()), cx))
+        })
+        .unwrap();
+        press(cx, window, "/");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let text = fax.search.text(cx).expect("the field is open");
+            assert_eq!(text, "", "the key is not typed");
+        });
+        input(cx, window, "from:ann \"open point\"");
+        press(cx, window, "enter");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let query = "from:ann \"open point\"".to_string();
+                assert!(fax.view == View::Search(query.clone()));
+                assert_eq!(fax.view_title(&fax.view), "Search: from:ann \"open point\"");
+                assert_eq!(fax.run.as_ref().unwrap().source, crate::ui::Source::Search(query));
+                // Gmail refuses the query. The field stays open and says why.
+                let session = fax.gmail.clone().unwrap();
+                let refused = anyhow::anyhow!("HTTP 400: Invalid query");
+                fax.take_page(run(fax), &session, Err(refused), cx);
+                assert_eq!(fax.status, "HTTP 400: Invalid query");
+                assert!(fax.search.is_open());
+                assert_eq!(fax.empty_text().1, "Gmail did not accept this search");
+            })
+        })
+        .unwrap();
+        // The query is changed and runs again. An empty result is calm.
+        input(cx, window, " x");
+        press(cx, window, "enter");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.take_page(run(fax), &session, Ok((Vec::new(), None)), cx);
+                assert!(fax.threads.is_empty() && fax.run.is_none());
+                assert_eq!(fax.empty_text().1, "No conversations match this search");
+            })
+        })
+        .unwrap();
+        // Escape leaves the field and keeps the results. The next one goes back.
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.search.is_open());
+            assert!(matches!(fax.view, View::Search(_)));
+        });
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).view == View::Label("L1".into())));
+    }
+}

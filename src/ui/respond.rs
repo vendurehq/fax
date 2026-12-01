@@ -319,11 +319,18 @@ impl Fax {
 mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro.
     use std::collections::HashMap;
-
     use super::parse_link;
     use crate::gmail::{Message, Thread};
     use crate::mail_html::{Page, document};
     use crate::reply::Respond;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::ui::{Fax, View};
+    use crate::compose;
+    use crate::editor::{EditorEvent, Parts};
+    use crate::signature::Signature;
+    use crate::ui::test_support::{answer_link, conversation, fetched, inbox, input, listed, open, outbox, page_link, press, refs, run};
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -421,5 +428,386 @@ mod tests {
             "{urls:?}"
         );
         assert_eq!(urls.len(), 3 + 5, "{urls:?}");
+    }
+
+    /// The reply to the open thread, as `send_reply` would send it.
+    fn take_reply(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        fax: &gpui_kit::Entity<Fax>,
+    ) -> Option<(compose::Outgoing, Thread)> {
+        let parts: Rc<RefCell<Option<Parts>>> = Rc::default();
+        let reply = cx.read(|cx| fax.read(cx).reply.clone());
+        let _output = cx.update(|cx| {
+            let parts = parts.clone();
+            cx.subscribe(&reply, move |_, event: &EditorEvent, _| {
+                if let EditorEvent::Output(output) = event {
+                    *parts.borrow_mut() = Some(output.clone());
+                }
+            })
+        });
+        cx.update(|cx| reply.update(cx, |reply, cx| reply.send(cx)));
+        let mut parts = parts.take().expect("the reply box gives its parts");
+        // The tests of the signature do not look at the quote.
+        parts.quote = None;
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.take_reply(parts, window, cx))
+        })
+        .unwrap()
+    }
+
+    fn reply_signature(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> bool {
+        cx.read(|cx| fax.read(cx).reply.read(cx).has_signature())
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_goes_from_the_address_that_got_the_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let alias = |email: &str, signature: &str| crate::gmail::Alias {
+            email: email.into(),
+            name: "Ann Lee".into(),
+            reply_to: (email == "team@example.com").then(|| "help@example.com".into()),
+            signature: Some(signature.into()),
+            default: email == "me@example.com",
+            primary: email == "me@example.com",
+        };
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.threads[1].messages[0].to = "Team <team@example.com>".into();
+                fax.set_aliases(vec![alias("me@example.com", "<p>Me</p>"), alias("team@example.com", "<p>Team</p>")], cx);
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
+        assert_eq!(reply.reply_address, None);
+        assert!(reply.html.contains("<p>Me</p>"));
+
+        open(cx, window, "b");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <team@example.com>"));
+        assert_eq!(reply.reply_address.as_deref(), Some("help@example.com"));
+        assert!(reply.html.contains("<p>Team</p>") && !reply.html.contains("<p>Me</p>"));
+        // The aliases are addresses of the user.
+        assert_eq!(reply.to, ["Ann Lee <ann@example.com>"]);
+
+        // The key opens the list of the reply box. The choice changes the signature.
+        press(cx, window, "r");
+        press(cx, window, "cmd-shift-f");
+        assert!(cx.read(|cx| fax.read(cx).reply_picker.is_some()));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| fax.read(cx).reply_picker.is_none()));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
+        assert!(reply.html.contains("<p>Me</p>") && !reply.html.contains("<p>Team</p>"));
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_has_the_signature_until_the_user_removes_it(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                fax.signature = Some(Signature::new("<p>Ann Lee</p>".into()));
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        assert!(reply_signature(cx, &fax));
+
+        // An empty reply sends nothing, also with the signature.
+        assert!(take_reply(cx, window, &fax).is_none());
+        input(cx, window, "  ");
+        assert!(take_reply(cx, window, &fax).is_none());
+
+        // The text is Markdown. Each line break stays a line break.
+        press(cx, window, "cmd-a");
+        input(cx, window, "Thanks, **Ann**.");
+        press(cx, window, "shift-enter");
+        input(cx, window, "See you");
+        let (reply, thread) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(
+            reply,
+            compose::Outgoing {
+                from: None,
+                reply_address: None,
+                to: vec!["Ann Lee <ann@example.com>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Re: Subject a".into(),
+                text: "Thanks, Ann.\nSee you\n\n-- \nAnn Lee".into(),
+                html: "<p style=\"margin:0 0 12px\">Thanks, <strong>Ann</strong>.<br>See you</p>\
+                       <br><div class=\"gmail_signature\"><p>Ann Lee</p></div>"
+                    .into(),
+                inline: Vec::new(),
+                files: Vec::new(),
+                quote: None,
+            }
+        );
+        // The send uses the thread id and the last message for In-Reply-To
+        // and References.
+        assert_eq!(thread, cx.read(|cx| fax.read(cx).threads[0].clone()));
+        assert!(cx.read(|cx| fax.read(cx).reply.read(cx).is_empty(cx)));
+
+        // The key removes the signature from this reply only.
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        press(cx, window, "cmd-shift-s");
+        assert!(!reply_signature(cx, &fax));
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.text, "Hi");
+        assert_eq!(reply.html, "<p style=\"margin:0 0 12px\">Hi</p>");
+        assert!(reply_signature(cx, &fax));
+
+        // The next thread shows it again.
+        press(cx, window, "r");
+        press(cx, window, "cmd-shift-s");
+        assert!(!reply_signature(cx, &fax));
+        open(cx, window, "b");
+        assert!(reply_signature(cx, &fax));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, thread) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.text, "Hi\n\n-- \nAnn Lee");
+        assert_eq!(thread.id, "b");
+    }
+
+    #[gpui_kit::test]
+    fn only_the_controls_of_the_page_open_a_composer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let composer = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).compose.is_some());
+        let old = page_link(cx, &fax, "forward/a-1");
+        // A link or a refresh of the mail does not know the token.
+        answer_link(cx, window, &fax, "fax:forward/a-1".into());
+        answer_link(cx, window, &fax, format!("fax:{}/forward/a-1", "0".repeat(32)));
+        answer_link(cx, window, &fax, "fax:/forward/a-1".into());
+        assert!(!composer(cx));
+        // A new page has a new token, and the old one does nothing.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.load_mail(cx)));
+        answer_link(cx, window, &fax, old);
+        assert!(!composer(cx));
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        assert!(composer(cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_quotes_the_newest_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let parts: Rc<RefCell<Option<Parts>>> = Rc::default();
+        let reply = cx.read(|cx| fax.read(cx).reply.clone());
+        let _output = cx.update(|cx| {
+            let parts = parts.clone();
+            cx.subscribe(&reply, move |_, event: &EditorEvent, _| {
+                if let EditorEvent::Output(output) = event {
+                    *parts.borrow_mut() = Some(output.clone());
+                }
+            })
+        });
+        cx.update(|cx| reply.update(cx, |reply, cx| reply.send(cx)));
+        let parts = parts.take().unwrap();
+        let (reply, _) = cx
+            .update_window(window, |_, window, cx| {
+                fax.update(cx, |fax, cx| fax.take_reply(parts, window, cx))
+            })
+            .unwrap()
+            .unwrap();
+        assert!(reply.text.starts_with("Hi\n\nOn "), "{}", reply.text);
+        assert!(
+            reply
+                .text
+                .ends_with(" Ann Lee <ann@example.com> wrote:\n\n> First line\n> Second line")
+        );
+        assert!(reply.html.contains("<blockquote class=\"gmail_quote\""));
+    }
+
+    #[gpui_kit::test]
+    fn reply_all_answers_the_message_of_its_control(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        // The control of the first message.
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
+        let (to, cc, subject) = cx.read(|cx| {
+            let composer = fax.read(cx).compose.as_ref().unwrap().view.read(cx);
+            composer.recipients(cx)
+        });
+        assert_eq!(to, ["Ann Lee <ann@example.com>", "Bob <bob@example.com>"]);
+        assert_eq!(cc, ["Cy <cy@example.com>"]);
+        assert_eq!(subject, "Re: Subject a");
+        input(cx, window, "Sounds good");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        for line in [
+            "threadId: a\r\n",
+            "To: Ann Lee <ann@example.com>, Bob <bob@example.com>\r\n",
+            "Cc: Cy <cy@example.com>\r\n",
+            "Subject: Re: Subject a\r\n",
+            "In-Reply-To: <a1@example.com>\r\nReferences: <a1@example.com>\r\n",
+            "Sounds good\n\nOn ",
+            "> First line\n> Second line",
+        ] {
+            assert!(sent[0].contains(line), "{line:?} in {}", sent[0]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn keys_answer_the_newest_message(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        // The newest message is from the user, so a reply all goes to its recipients.
+        press(cx, window, "a");
+        let (to, cc, _) = cx.read(|cx| {
+            fax.read(cx)
+                .compose
+                .as_ref()
+                .unwrap()
+                .view
+                .read(cx)
+                .recipients(cx)
+        });
+        assert_eq!(
+            (to, cc),
+            (vec!["Ann Lee <ann@example.com>".to_string()], vec![])
+        );
+        // An answer without text closes without a question.
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+
+        press(cx, window, "f");
+        let (to, _, subject) = cx.read(|cx| {
+            fax.read(cx)
+                .compose
+                .as_ref()
+                .unwrap()
+                .view
+                .read(cx)
+                .recipients(cx)
+        });
+        assert!(to.is_empty());
+        assert_eq!(subject, "Fwd: Re: Subject a");
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        for line in [
+            "threadId: a\r\n",
+            "To: zed@example.com\r\n",
+            "Subject: Fwd: Re: Subject a\r\n",
+            "In-Reply-To: <a2@example.com>\r\nReferences: <a1@example.com> <a2@example.com>\r\n",
+            "---------- Forwarded message ---------\nFrom: Me <me@example.com>\nDate: ",
+            "To: Ann Lee <ann@example.com>\n\n\nFirst line\nSecond line",
+        ] {
+            assert!(sent[0].contains(line), "{line:?} in {}", sent[0]);
+        }
+    }
+
+    /// Reply all and forward on a thread that is open in `view`.
+    fn answer_in(cx: &mut TestAppContext, view: View) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_view(view.clone(), cx);
+                let session = fax.gmail.clone().unwrap();
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+            })
+        })
+        .unwrap();
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |_, cx| cx.notify()));
+        open(cx, window, "a");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("a")));
+        cx.read(|cx| assert!(fax.read(cx).view == view));
+        let recipients = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let composer = fax.read(cx).compose.as_ref().unwrap().view.read(cx);
+                composer.recipients(cx)
+            })
+        };
+        // Reply all from the control of the first message.
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
+        let (to, cc, subject) = recipients(cx);
+        assert_eq!(to, ["Ann Lee <ann@example.com>", "Bob <bob@example.com>"]);
+        assert_eq!(cc, ["Cy <cy@example.com>"]);
+        assert_eq!(subject, "Re: Subject a");
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        // Forward with its key.
+        press(cx, window, "f");
+        let (to, _, subject) = recipients(cx);
+        assert!(to.is_empty());
+        assert_eq!(subject, "Fwd: Re: Subject a");
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("threadId: a\r\n") && sent[0].contains("To: zed@example.com\r\n"));
+    }
+
+    #[gpui_kit::test]
+    fn reply_all_and_forward_work_in_all_mail(cx: &mut TestAppContext) {
+        answer_in(cx, View::All);
+    }
+
+    #[gpui_kit::test]
+    fn reply_all_and_forward_work_in_a_search(cx: &mut TestAppContext) {
+        answer_in(cx, View::Search("subject".into()));
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_waits_for_the_bodies_of_the_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_listed(vec![listed("a", "2")], vec![fetched("a", "2", false)], cx)
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "f");
+        let waiting = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                fax.read(cx)
+                    .compose
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .waiting()
+            })
+        };
+        assert!(waiting(cx));
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.thread_loaded(fetched("a", "2", true), fax.epoch, cx)
+            })
+        });
+        assert!(!waiting(cx));
+        assert!(cx.read(|cx| fax.read(cx).reply.read(cx).quoted()));
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_without_a_signature_has_none(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        assert!(!reply_signature(cx, &fax));
+        press(cx, window, "r");
+        input(cx, window, "Hi");
+        let (reply, _) = take_reply(cx, window, &fax).unwrap();
+        assert_eq!(reply.text, "Hi");
+        assert_eq!(reply.html, "<p style=\"margin:0 0 12px\">Hi</p>");
     }
 }

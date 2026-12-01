@@ -1057,7 +1057,7 @@ mod tests {
                     }
                 }
                 fax.sync(cx);
-                assert_eq!(crate::ui::tests::ids(fax), ["contract"]);
+                assert_eq!(crate::ui::test_support::ids(fax), ["contract"]);
                 assert_eq!(fax.selected.as_deref(), Some("contract"));
                 // The same for a list of Gmail, and only in the view of the query.
                 let mut listed = Vec::new();
@@ -1270,7 +1270,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.read(|cx| assert_eq!(crate::ui::tests::ids(fax.read(cx))[0], "new"));
+        cx.read(|cx| assert_eq!(crate::ui::test_support::ids(fax.read(cx))[0], "new"));
         assert_eq!(rows(cx, &fax), before);
         assert_eq!(field(cx, &fax).0, "halden");
         keys(cx, window, "enter");
