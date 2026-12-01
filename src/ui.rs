@@ -31,15 +31,16 @@ use crate::signature::Signature;
 use crate::store::TriageStore;
 use crate::theme::{self, Palette, palette};
 
+// Keep this list sorted by module name.
 mod actions;
 pub(crate) mod attach;
 mod bulk;
 mod drafts;
+mod feedback;
 mod files;
 mod filter_list;
 mod fold;
 pub(crate) mod from;
-mod feedback;
 mod images;
 mod label_edit;
 mod labels;
@@ -53,11 +54,15 @@ pub mod scenes;
 mod scheduled;
 mod search;
 mod select;
+mod setup;
+mod setup_file;
 mod smart;
 mod smart_log;
 mod smart_sync;
-mod setup;
-mod setup_file;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod tests;
 mod undo_send;
 mod update;
 
@@ -4005,7 +4010,3 @@ fn session_end(error: &str) -> Option<SessionEnd> {
     }
 }
 
-#[cfg(test)]
-mod test_support;
-#[cfg(test)]
-mod tests;
