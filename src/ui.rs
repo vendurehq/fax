@@ -2606,6 +2606,9 @@ fn mail_web_view(
     }
     WebViewBuilder::new()
         .with_javascript_disabled()
+        // A store that is not saved: an image host gets no cookie of an
+        // earlier session, and none of the editor.
+        .with_incognito(true)
         .with_navigation_handler(move |url| {
             if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
                 on_link(url);
