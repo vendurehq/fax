@@ -26,6 +26,24 @@ pub const SCENES: &[Scene] = &[
         steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,")],
     },
     Scene {
+        name: "update-settings-composer",
+        about: "A real `⌘,` key event in the body of a new message reaches Fax. The settings open below the composer, as before the app menu",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Settings key"),
+            Press("tab"),
+            Native("text:Draft"),
+            Native("cmd-,"),
+        ],
+    },
+    Scene {
+        name: "update-settings-reply",
+        about: "A real `⌘,` key event in the reply box opens the settings, as before the app menu",
+        steps: &[Open("contract"), Press("r"), Native("text:Reply"), Native("cmd-,")],
+    },
+    Scene {
         name: "update-installing",
         about: "The notice while an update downloads and Fax checks it",
         steps: &[Open("contract"), Do(&Update("installing"))],
