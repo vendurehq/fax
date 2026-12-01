@@ -4,6 +4,8 @@
 - The open view keeps the data of at most 300 threads. Far rows load again when you scroll to them.
 - Jev sorts the 50 newest threads of the inbox only.
 - Fax keeps no list of recent searches.
+- The search palette finds locally only the threads in memory. Gmail web searches its full index at once, and suggests contacts and operators while you type. Fax has no index on disk.
+- Gmail matches whole words, and the local search of the palette matches the start of a word. So `invo` can show a thread from memory that Gmail does not list for `invo`.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
 - `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
 - Fax does not change or delete Gmail filters. It creates a Gmail filter only for the sender of a smart filter (`⌘⇧G`).

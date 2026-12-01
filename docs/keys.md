@@ -37,6 +37,8 @@
 | `f` | Forward the newest message |
 | `c` | New message |
 | `/` | Search |
+| `⌘K` | Search palette. In the composer and in the reply box: add a link |
+| `Tab` | In the search palette: complete the filter of the last word |
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧↵` | Send the message or the reply later: choose a time |
 | `⌘⇧S` | Remove the signature from the message or the reply |

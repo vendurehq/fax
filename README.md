@@ -25,6 +25,7 @@
 - Sort the 50 newest inbox threads into "Action required" and "Everything else" with optional [Jev](docs/setup.md#jev).
 - Move through threads with `j` and `k`, archive with `e`, and undo the last action with `z` while its notice shows.
 - Search with `/` and Gmail operators such as `from:` and `has:attachment`.
+- Find a thread with `⌘K`: the mail in memory shows at once, and the results of Gmail follow.
 - Write a new message with `c`. Type Markdown for headings, lists, links and code, with your Gmail signature below.
 - Reply all with `a`, forward with `f`, and attach files with `⌘⇧A`.
 - Describe a smart filter in plain words. Preview its matches before you turn on its label and other actions.
