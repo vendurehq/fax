@@ -1542,3 +1542,6 @@ fn demo_probability(filter: &SmartFilter, thread: &Thread) -> f64 {
         _ => 0.94,
     }
 }
+
+#[cfg(test)]
+mod tests;

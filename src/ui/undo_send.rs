@@ -144,3 +144,111 @@ impl Fax {
             )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext};
+    use crate::oauth;
+    use crate::ui::test_support::{demo_drafts, inbox, input, outbox, press};
+
+    #[gpui_kit::test]
+    fn undo_send_holds_the_message_as_a_draft_and_brings_it_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+            })
+        });
+        let send = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(SharedString::from("compose-send"), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let reopen = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).notice.as_ref().and_then(|n| n.reopen));
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        send(cx);
+        // The composer closes, the message is a draft, and nothing went out.
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert!(outbox(cx, &fax).is_empty());
+        assert!(matches!(reopen(cx), Some(crate::ui::actions::Reopen::Undo(_))));
+
+        // Undo: the message is back in the composer, with its draft.
+        press(cx, window, "z");
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+        cx.executor().advance_clock(std::time::Duration::from_secs(11));
+        cx.run_until_parked();
+        assert!(outbox(cx, &fax).is_empty());
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+
+        // At the end of the hold, the message goes. Demo mode has no network, so
+        // the send fails, the draft stays, and Open brings the message back.
+        send(cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(outbox(cx, &fax).is_empty());
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(outbox(cx, &fax).len(), 1);
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert!(matches!(reopen(cx), Some(crate::ui::actions::Reopen::Open(_))));
+        press(cx, window, "o");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn a_held_message_stays_when_its_save_needs_the_new_scope(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+                fax.demo_save_error(Some(oauth::NEW_PERMISSION));
+            })
+        });
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-send"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        // The composer closed for the hold. The message is only in its job, so the
+        // failed save does not end the session, and Open brings the message back.
+        let reopen = cx.read(|cx| fax.read(cx).notice.as_ref().and_then(|n| n.reopen));
+        assert!(matches!(reopen, Some(crate::ui::actions::Reopen::Open(_))), "{reopen:?}");
+        press(cx, window, "o");
+        let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
+        assert_eq!(to, ["ann@example.com"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_hold_that_the_app_did_not_finish_shows_at_the_start(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.drafts.held.add("r-1", 1);
+                fax.unsent_at_start(cx);
+            })
+        });
+        let notice = cx.read(|cx| fax.read(cx).notice.as_ref().map(|n| (n.text.to_string(), n.reopen)));
+        assert_eq!(
+            notice,
+            Some(("A message was not sent. It is in Drafts".into(), Some(crate::ui::actions::Reopen::Drafts)))
+        );
+        assert!(cx.read(|cx| fax.read(cx).drafts.held.entries().is_empty()));
+    }
+}

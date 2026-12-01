@@ -981,9 +981,9 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;
-
     use crate::ui::View;
-    use crate::ui::tests::{inbox, press};
+    use crate::ui::test_support::{inbox, press};
+    use gpui_kit::AppContext as _;
 
     #[gpui_kit::test]
     fn a_sync_that_runs_or_an_open_editor_blocks_the_restart(cx: &mut TestAppContext) {
@@ -1017,5 +1017,88 @@ mod tests {
         assert_eq!(restart(cx), "Save or close the smart filter first, then restart");
         press(cx, window, "escape");
         assert_eq!(restart(cx), "Demo mode does not restart");
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_change_waits_for_review_and_its_hiding_actions_wait_for_the_editor(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::smart::{Act, decide};
+        use crate::smart_sync::Outcome;
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("remote", cx);
+            })
+        });
+        // The change of the other Mac is not active before the user accepts it.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(matches!(fax.smart.sync.found, Some(Outcome::Review(_))));
+            assert!(fax.smart.store.get(7).is_none());
+        });
+        press(cx, window, "shift-y");
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| matches!(
+            fax.read(cx).smart.sync.view,
+            Some(crate::ui::smart_sync::SyncView::Review { .. })
+        )));
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.smart.sync.found.is_none());
+            let receipts = fax.smart.store.get(7).unwrap();
+            assert!(receipts.unconfirmed);
+            // Its skip of the inbox waits for the editor on this Mac.
+            assert_eq!(decide(receipts, Some(0.99), true), [Act::Show]);
+        });
+        press(cx, window, "escape");
+        assert!(cx.read(|cx| fax.read(cx).smart.sync.view.is_none()));
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.set_view(View::Smart(7), cx)));
+        press(cx, window, "shift-m");
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.save_editor(window, cx))
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let receipts = fax.read(cx).smart.store.get(7).unwrap();
+            assert!(!receipts.unconfirmed);
+            assert_eq!(
+                decide(receipts, Some(0.99), true),
+                [Act::Show, Act::SkipInbox]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_concurrent_edit_needs_a_choice_and_a_decline_changes_nothing(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("conflict", cx);
+            })
+        });
+        let before = cx.read(|cx| fax.read(cx).smart.store.filters.clone());
+        press(cx, window, "shift-y");
+        press(cx, window, "enter");
+        // Without a choice for "Trips", Enter accepts nothing.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(matches!(
+                fax.smart.sync.view,
+                Some(crate::ui::smart_sync::SyncView::Review { .. })
+            ));
+            assert_eq!(fax.smart.store.filters, before);
+        });
+        press(cx, window, "d");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.smart.store.filters, before);
+            assert!(fax.smart.sync.found.is_none());
+            assert_eq!(fax.smart.sync.state.declined.len(), 1);
+        });
     }
 }

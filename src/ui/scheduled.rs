@@ -819,3 +819,237 @@ impl Fax {
         self.check_schedule(cx);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::TestAppContext;
+    use crate::ui::{Fax, View};
+    use crate::oauth;
+    use crate::ui::test_support::{demo_drafts, inbox, input, open, outbox, press};
+
+    /// Demo mode with the demo clock of Schedule Send at today 09:30 plus `seconds`.
+    fn clock(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>, seconds: i64) {
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.demo_clock(seconds, cx)));
+        cx.run_until_parked();
+    }
+
+    fn waiting(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<(String, crate::schedule::Ask)> {
+        cx.read(|cx| {
+            let (entry, ask) = fax.read(cx).scheduled.schedule.asked()?;
+            Some((entry.draft.clone(), ask.clone()))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn send_later_schedules_the_draft_and_sends_it_at_its_time(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "cmd-shift-enter");
+        // The first choice is tomorrow at 08:00.
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        let entries = cx.read(|cx| fax.read(cx).scheduled.schedule.entries().to_vec());
+        assert_eq!(entries.len(), 1);
+        let tomorrow = 22 * 3600 + 30 * 60;
+        let time = |at: i64| crate::ui::later::local(at).format("%H:%M").to_string();
+        assert_eq!(time(entries[0].at), "08:00");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(entries[0].draft, drafts[0].0.id);
+        assert_eq!(entries[0].message, drafts[0].0.message_id);
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.compose.is_none());
+            let notice = fax.notice.as_ref().unwrap();
+            assert_eq!(notice.text.to_string(), "Scheduled for Tomorrow, 08:00");
+            assert_eq!(notice.reopen, Some(crate::ui::actions::Reopen::Unschedule));
+            assert_eq!(fax.count(&View::Scheduled), 1);
+        });
+
+        // Not before its time.
+        clock(cx, &fax, tomorrow - 1);
+        assert!(outbox(cx, &fax).is_empty());
+        // At its time, Fax reads the draft and sends it without its header. Demo mode
+        // has no network: the send fails, the message stays a draft, and Fax asks.
+        clock(cx, &fax, tomorrow);
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("To: ann@example.com\r\n"), "{}", sent[0]);
+        assert!(!sent[0].contains("X-Fax-Draft"));
+        let (draft, ask) = waiting(cx, &fax).unwrap();
+        assert_eq!(draft, entries[0].draft);
+        assert_eq!(ask, crate::schedule::Ask::Failed("Demo mode has no network".into()));
+        // "Keep as draft".
+        press(cx, window, "d");
+        assert!(cx.read(|cx| fax.read(cx).scheduled.schedule.entries().is_empty()));
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        assert_eq!(outbox(cx, &fax).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_goes_later_in_its_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        let thread = cx.read(|cx| fax.read(cx).threads[0].id.clone());
+        open(cx, window, &thread);
+        press(cx, window, "r");
+        input(cx, window, "Thanks, I will check.");
+        press(cx, window, "cmd-shift-enter");
+        assert!(cx.read(|cx| fax.read(cx).scheduled.covers()));
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        let entries = cx.read(|cx| fax.read(cx).scheduled.schedule.entries().to_vec());
+        assert_eq!(entries.len(), 1);
+        // The second choice is this afternoon at 13:00.
+        assert_eq!(crate::ui::later::local(entries[0].at).format("%H:%M").to_string(), "13:00");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts[0].0.thread_id, thread);
+        let saved = crate::gmail::drafts::open_raw(drafts[0].0.clone(), &drafts[0].1).message;
+        assert!(saved.body.contains("Thanks, I will check."), "{}", saved.body);
+        assert!(!cx.read(|cx| fax.read(cx).scheduled.covers()));
+        assert!(outbox(cx, &fax).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_scheduled_draft_that_changed_elsewhere_is_not_sent(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                fax.demo_change_draft("r-later-1");
+            })
+        });
+        clock(cx, &fax, 90 * 60);
+        assert!(outbox(cx, &fax).is_empty());
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let notice = fax.notice.as_ref().unwrap();
+            assert_eq!(notice.text.to_string(), crate::ui::scheduled::CHANGED);
+            assert_eq!(notice.reopen, Some(crate::ui::actions::Reopen::Scheduled));
+            let left: Vec<&str> = fax.scheduled.schedule.entries().iter().map(|e| e.draft.as_str()).collect();
+            assert_eq!(left, ["r-later-2"]);
+        });
+        assert!(waiting(cx, &fax).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_late_message_asks_and_the_scheduled_view_acts(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                fax.set_view(View::Scheduled, cx);
+            })
+        });
+        // At a start or after a wake, 90 minutes after its time: Fax asks and sends nothing.
+        clock(cx, &fax, 3 * 3600);
+        assert!(outbox(cx, &fax).is_empty());
+        assert_eq!(waiting(cx, &fax), Some(("r-later-1".into(), crate::schedule::Ask::Late)));
+        // Other keys wait for the answer.
+        press(cx, window, "c");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        // "Send now".
+        press(cx, window, "s");
+        cx.run_until_parked();
+        assert_eq!(outbox(cx, &fax).len(), 1);
+        assert!(outbox(cx, &fax)[0].contains("threadId: draft-later-1\r\n"));
+        press(cx, window, "d");
+        assert!(waiting(cx, &fax).is_none());
+        // The other message: Enter cancels its schedule and opens it.
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.scheduled.schedule.entries().is_empty());
+            assert!(fax.compose.is_some());
+            assert_eq!(fax.count(&View::Scheduled), 0);
+        });
+        assert_eq!(demo_drafts(cx, &fax).len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_message_to_schedule_stays_when_its_save_needs_the_new_scope(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.demo_save_error(Some(oauth::NEW_PERMISSION));
+            })
+        });
+        clock(cx, &fax, 0);
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        press(cx, window, "cmd-shift-enter");
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        // The composer closed. The message is only in its job, so the failed save
+        // does not end the session. The job keeps the message, and Fax tries again.
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.gmail.is_some());
+            assert!(fax.status.starts_with("Not scheduled yet:"), "{}", fax.status);
+            assert!(fax.status.ends_with("Fax tries again"), "{}", fax.status);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_sync_dialog_gets_its_keys_over_the_scheduled_view(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                fax.set_view(View::Scheduled, cx);
+                fax.demo_smart_filters(cx);
+                fax.demo_sync("remote", cx);
+                // The cloud button in the sidebar opens the dialog in each view.
+                fax.open_sync(cx);
+            })
+        });
+        // Enter goes to the dialog, not to the highlighted scheduled message.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.compose.is_none());
+            assert_eq!(fax.scheduled.schedule.entries().len(), 2);
+            assert!(matches!(fax.smart.sync.view, Some(crate::ui::smart_sync::SyncView::Review { .. })));
+        });
+    }
+}

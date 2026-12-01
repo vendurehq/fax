@@ -455,7 +455,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext as _, SharedString, TestAppContext};
 
-    use super::super::tests::{inbox, press};
+    use super::super::test_support::{inbox, press};
     use super::super::{Fax, View};
     use super::{Kind, MAX_URL, NEW_ISSUE, PASTE, encode, link, system, title};
 

@@ -298,3 +298,42 @@ impl Fax {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext};
+    use crate::ui::test_support::{inbox, open, press};
+
+    #[gpui_kit::test]
+    fn the_label_picker_toggles_a_label(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "l");
+        cx.update_window(window, |_, window, cx| {
+            window.input("tra", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("pick-L2")).is_some());
+            assert!(window.try_find(SharedString::from("pick-L1")).is_none());
+        })
+        .unwrap();
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.threads[0].has_label("L2"));
+            assert!(fax.picker.is_some(), "the picker stays open");
+        });
+        press(cx, window, "enter");
+        assert!(cx.read(|cx| !fax.read(cx).threads[0].has_label("L2")));
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.picker.is_none());
+            assert_eq!(fax.notice.as_ref().unwrap().text, "Label Travel removed");
+        });
+        // The root has the focus again, so keys work.
+        press(cx, window, "s");
+        assert!(cx.read(|cx| fax.read(cx).threads[0].starred()));
+    }
+}

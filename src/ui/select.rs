@@ -205,6 +205,10 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     use super::Selection;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext};
+    use crate::ui::View;
+    use crate::ui::test_support::{fetched, inbox, listed, names, open, press, refs, refs_of, run, selection};
 
     fn order(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|id| id.to_string()).collect()
@@ -274,5 +278,116 @@ mod tests {
         // A range from a row that left starts at the open row again.
         selection.range_to(&order(&["c", "d"]), Some("c"), "d");
         assert_eq!(sorted(&selection), ["c", "d"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_range_goes_over_the_page_boundary_and_loads_no_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let all = names(0..60);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let data = all.iter().map(|id| fetched(id, "1", false)).collect();
+                fax.set_listed(refs_of(&all), data, cx);
+                fax.next_page = Some("p3".into());
+                fax.select("t048", window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        for _ in 0..3 {
+            press(cx, window, "shift-down");
+        }
+        // The first page ends at t049. "Older" has the second page.
+        assert_eq!(selection(cx, &fax), names(48..52));
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.selected.as_deref(), Some("t048"));
+            assert!(!fax.loading.contains("t050"), "a range loads no bodies");
+        });
+        press(cx, window, "shift-k");
+        assert_eq!(selection(cx, &fax), names(48..51));
+        // ⌘A selects the loaded rows only, and the panel says so.
+        press(cx, window, "cmd-a");
+        assert_eq!(selection(cx, &fax).len(), 60);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("bulk-clear")).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_selection_survives_a_sync_and_clears_on_a_view_change(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.click_row("a", gpui_kit::Modifiers::command(), window, cx);
+                fax.click_row("c", gpui_kit::Modifiers::command(), window, cx);
+                // A sync where "a" left the view and "d" is new.
+                fax.set_listed(
+                    vec![listed("d", "1"), listed("b", "1"), listed("c", "2")],
+                    vec![fetched("d", "1", true), fetched("c", "2", true)],
+                    cx,
+                );
+                assert_eq!(fax.selection.len(), 1);
+                assert!(fax.selection.contains("c"));
+                // A Shift-click selects the range from the last toggled row.
+                fax.click_row("d", gpui_kit::Modifiers::shift(), window, cx);
+                assert_eq!(fax.selection.len(), 3);
+                // A plain click opens a thread and clears the selection.
+                fax.click_row("b", gpui_kit::Modifiers::default(), window, cx);
+                assert!(fax.selection.is_empty());
+                assert_eq!(fax.selected.as_deref(), Some("b"));
+                fax.select_all(cx);
+                fax.set_view(View::Label("L1".into()), cx);
+                assert!(fax.selection.is_empty());
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_picker_then_clears_the_selection_then_leaves_a_search(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.set_view(View::Search("subject".into()), cx);
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                let mut labeled = fetched("a", "1", true);
+                labeled.thread.messages[0].label_ids.push("L1".into());
+                fax.place(vec![labeled]);
+            })
+        })
+        .unwrap();
+        open(cx, window, "a");
+        press(cx, window, "x");
+        press(cx, window, "shift-j");
+        press(cx, window, "l");
+        // "Clients" (L1) is on "a" only. Enter adds it to "b", and again removes it from both.
+        press(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.threads[..2].iter().all(|t| t.has_label("L1")));
+            assert_eq!(fax.notice.as_ref().unwrap().text, "Label Clients added to 1 conversation");
+        });
+        press(cx, window, "enter");
+        cx.read(|cx| assert!(fax.read(cx).threads.iter().all(|t| !t.has_label("L1"))));
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.picker.is_none());
+            assert_eq!(fax.selection.len(), 2);
+        });
+        press(cx, window, "escape");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.selection.is_empty());
+            assert!(matches!(fax.view, View::Search(_)));
+        });
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).view == View::Inbox));
     }
 }

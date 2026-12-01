@@ -720,6 +720,12 @@ impl Render for Tip {
 mod tests {
     use super::{Kind, in_view, plan, undo_of};
     use crate::gmail::{INBOX, Message, Op, SPAM, STARRED, Source, TRASH, Thread};
+    use std::sync::Arc;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext};
+    use crate::ui::{Fax, View};
+    use crate::gmail::Gmail;
+    use crate::ui::test_support::{fetch_all, fetched, ids, inbox, listed_ids, names, open, order, press, refs, refs_of, run, scroll};
 
     fn thread(labels: &[&str]) -> Thread {
         let message = |id: &str| Message {
@@ -862,5 +868,269 @@ mod tests {
     fn undo_of_a_failed_undo_reverses_it() {
         let ops = [Op::Untrash, Op::labels(&[INBOX], &[])];
         assert_eq!(undo_of(&ops), [Op::labels(&[], &[INBOX]), Op::Trash]);
+    }
+
+    #[gpui_kit::test]
+    fn each_key_does_its_action_on_the_open_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let thread = |cx: &mut TestAppContext, id: &str| {
+            cx.read(|cx| fax.read(cx).threads.iter().find(|t| t.id == id).cloned())
+        };
+        open(cx, window, "b");
+        press(cx, window, "s");
+        assert!(thread(cx, "b").unwrap().starred());
+        press(cx, window, "s");
+        assert!(!thread(cx, "b").unwrap().starred());
+        press(cx, window, "shift-u");
+        assert!(thread(cx, "b").unwrap().unread());
+        press(cx, window, "shift-i");
+        assert!(!thread(cx, "b").unwrap().unread());
+        // `#` and `!` arrive as the symbol without shift on each layout.
+        press(cx, window, "#");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx))), ["a", "c"]);
+        assert_eq!(cx.read(|cx| fax.read(cx).selected.clone()).as_deref(), Some("c"));
+        press(cx, window, "!");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx))), ["a"]);
+        press(cx, window, "e");
+        assert!(cx.read(|cx| fax.read(cx).threads.is_empty()));
+        // The fixture keeps the changes, so Trash and Spam show them.
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.set_view(View::Label("TRASH".into()), cx);
+                assert!(fax.threads.is_empty(), "no fixture outside of the scenes");
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_row_action_does_not_open_the_thread(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            window.hover(SharedString::from("thread-b"), cx);
+            window.click(SharedString::from("row-trash-b"), cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "c"]);
+            assert_eq!(fax.selected, None);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.hover(SharedString::from("thread-a"), cx);
+            window.click(SharedString::from("row-mail-a"), cx);
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.threads[0].unread());
+            assert_eq!(fax.selected, None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_action_puts_the_thread_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "b");
+        press(cx, window, "e");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            // The change shows before Gmail answers.
+            assert_eq!(ids(fax), ["a", "c"]);
+            assert!(fax.removed.lock().unwrap().contains("b"));
+        });
+        // The offline account fails the request.
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads[1].has_label("INBOX"));
+            assert_eq!(fax.status, "Demo mode has no network");
+            assert!(fax.notice.is_none(), "nothing to undo");
+            assert!(!fax.removed.lock().unwrap().contains("b"));
+            // The thread loads again at the next sync.
+            assert_eq!(fax.meta["b"].history_id, "");
+            assert!(fax.meta["b"].bodies);
+        });
+        // Undo after the failure does nothing.
+        press(cx, window, "z");
+        assert_eq!(cx.read(|cx| ids(fax.read(cx)).len()), 3);
+    }
+
+    #[gpui_kit::test]
+    fn a_failure_after_a_view_change_does_not_bring_the_thread_back(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "#");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| fax.set_view(View::Label("L1".into()), cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads.iter().any(|t| t.id == "a"));
+            assert!(fax.status.contains("no network"), "{}", fax.status);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_change_marks_the_thread_as_stale(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "c");
+        press(cx, window, "s");
+        cx.read(|cx| assert_eq!(fax.read(cx).meta["c"].history_id, ""));
+    }
+
+    #[gpui_kit::test]
+    fn undo_puts_the_thread_back_and_selects_it(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "b");
+        press(cx, window, "e");
+        assert_eq!(cx.read(|cx| fax.read(cx).selected.clone()).as_deref(), Some("c"));
+        let notice = |cx: &mut TestAppContext| {
+            cx.read(|cx| fax.read(cx).notice.as_ref().map(|n| (n.text.clone(), n.undo.is_some())))
+        };
+        assert_eq!(notice(cx), Some(("Conversation archived".into(), true)));
+        press(cx, window, "z");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(fax.threads[1].has_label("INBOX"));
+            assert_eq!(fax.selected.as_deref(), Some("b"));
+            assert!(fax.actions.is_empty());
+        });
+        assert_eq!(notice(cx), Some(("Action undone".into(), false)));
+        // The notice goes after 6 seconds.
+        cx.executor().advance_clock(std::time::Duration::from_secs(7));
+        cx.run_until_parked();
+        assert_eq!(notice(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn an_undo_waits_for_the_request_of_its_action(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "s");
+        // Undo before Gmail answers. The thread shows the old state at once.
+        press(cx, window, "z");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads[0].starred());
+            let done = fax.actions.values().next().unwrap();
+            assert_eq!(done.status, crate::ui::actions::Status::Running);
+        });
+        // The action fails, so no inverse request goes, and the thread stays as it is.
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.threads[0].starred());
+            assert!(fax.actions.is_empty());
+            assert!(!fax.status.starts_with("Not undone"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_late_result_after_a_sign_out_is_dropped(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, "a");
+        press(cx, window, "e");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let old = fax.gmail.clone().unwrap();
+                fax.gmail = Some(Arc::new(Gmail::offline()));
+                fax.finished(0, &old, Err(anyhow::anyhow!("late")), cx);
+                assert_ne!(fax.status, "late");
+                assert_eq!(fax.threads.len(), 2);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_undo_shows_the_action_again(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                // The undo of an archive put "a" back, and Gmail refused it.
+                let session = fax.gmail.clone().unwrap();
+                let undo = [crate::gmail::Op::labels(&["INBOX"], &[])];
+                fax.undo_finished("a", &session, &undo, Err(anyhow::anyhow!("HTTP 400")), cx);
+                assert_eq!(ids(fax), ["b", "c"]);
+                assert_eq!(fax.status, "Not undone: HTTP 400");
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_action_and_its_undo_work_far_down_a_long_list(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                let all = names(0..600);
+                let arrived = all.iter().map(|id| fetched(id, "1", false)).collect();
+                fax.set_listed(refs_of(&all), arrived, cx);
+                assert_eq!(fax.threads.len(), crate::ui::LOADED_THREADS);
+                let shows = |fax: &Fax, id: &str| fax.threads.iter().any(|t| t.id == id);
+                // "t400" has no data. Near it, it loads again.
+                assert!(!shows(fax, "t400"));
+                assert_eq!(order(fax)[400 + 2], "loading t400");
+                scroll(fax, 390, cx);
+                fetch_all(fax, &session, cx);
+                assert!(shows(fax, "t400"));
+                // Archive takes it out of the inbox. Undo puts it back in its place, also
+                // after the user went far up the list.
+                fax.act("t400", crate::ui::Kind::Archive, window, cx);
+                assert!(!fax.listed.iter().any(|r| r.id == "t400"));
+                scroll(fax, 100, cx);
+                fetch_all(fax, &session, cx);
+                fax.undo(window, cx);
+                assert_eq!(listed_ids(fax), names(0..600));
+                let thread = fax.threads.iter().find(|t| t.id == "t400").unwrap();
+                assert!(thread.has_label("INBOX"));
+                // Delete takes a far thread out, and the others keep their order.
+                scroll(fax, 440, cx);
+                fetch_all(fax, &session, cx);
+                fax.act("t450", crate::ui::Kind::Delete, window, cx);
+                let mut rest = names(0..600);
+                rest.retain(|id| id != "t450");
+                assert_eq!(listed_ids(fax), rest);
+                assert!(fax.threads.len() <= crate::ui::LOADED_THREADS);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn actions_in_a_search_and_in_all_mail_keep_archived_threads(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                for view in [View::All, View::Search("subject".into())] {
+                    fax.set_view(view, cx);
+                    fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                    // Archive keeps the thread, and Undo gives it its inbox back.
+                    fax.act("a", crate::ui::Kind::Archive, window, cx);
+                    assert_eq!(ids(fax), ["a", "b", "c"]);
+                    assert!(!fax.threads[0].has_label("INBOX"));
+                    fax.undo(window, cx);
+                    assert!(fax.threads[0].has_label("INBOX"));
+                    // Delete takes it out, and Undo puts it back in its place.
+                    fax.act("b", crate::ui::Kind::Delete, window, cx);
+                    assert_eq!(ids(fax), ["a", "c"]);
+                    fax.undo(window, cx);
+                    assert_eq!(ids(fax), ["a", "b", "c"]);
+                }
+                // A search for the inbox loses the archived thread.
+                fax.set_view(View::Search("in:inbox subject".into()), cx);
+                fax.take_page(run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+                fax.act("c", crate::ui::Kind::Archive, window, cx);
+                assert_eq!(ids(fax), ["a", "b"]);
+            })
+        })
+        .unwrap();
     }
 }

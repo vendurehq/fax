@@ -514,3 +514,87 @@ fn write(
     }
     Ok(path)
 }
+
+#[cfg(test)]
+mod tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::ui::Fax;
+    use crate::ui::test_support::{inbox, open, press};
+
+    fn with_attachments(fax: &mut Fax, id: &str) {
+        use crate::gmail::{Attachment, AttachmentBody};
+        let thread = fax.threads.iter_mut().find(|t| t.id == id).unwrap();
+        let file = |part: &str, name: &str, mime: &str| Attachment {
+            part_id: part.into(),
+            name: name.into(),
+            mime_type: mime.into(),
+            size: 4,
+            content_id: None,
+            inline: false,
+            body: AttachmentBody::Data(b"data".to_vec()),
+        };
+        let message = &mut thread.messages[0];
+        message.attachments = vec![
+            file("1", "report.pdf", "application/pdf"),
+            file("2", "tool.command", "application/octet-stream"),
+        ];
+        message.has_attachment = true;
+    }
+
+    #[gpui_kit::test]
+    fn only_the_rows_of_the_page_open_or_save_a_file(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| fax.update(cx, |fax, _| with_attachments(fax, "b")));
+        open(cx, window, "b");
+        let link = |cx: &mut TestAppContext, url: String| {
+            cx.update_window(window, |_, window, cx| {
+                fax.update(cx, |fax, cx| fax.file_link(&url, window, cx))
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let (token, message) = cx.read(|cx| {
+            let fax = fax.read(cx);
+            (fax.files.token.clone(), fax.selected_thread().unwrap().messages[0].id.clone())
+        });
+        let status = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).status.to_string());
+        assert_eq!(token.len(), 32);
+        let before = status(cx);
+        // A link in the mail does not know the token.
+        link(cx, format!("fax-attachment:{}/save/{message}/1", "0".repeat(32)));
+        link(cx, format!("fax-attachment:/open/{message}/1"));
+        assert_eq!(status(cx), before);
+        // A program file does not open.
+        link(cx, format!("fax-attachment:{token}/open/{message}/2"));
+        assert!(status(cx).starts_with("Fax does not open .command files"), "{}", status(cx));
+        // A test build writes no file.
+        link(cx, format!("fax-attachment:{token}/save/{message}/1"));
+        assert_eq!(status(cx), "Not saved: A test build saves no files");
+        link(cx, format!("fax-attachment:{token}/open/{message}/1"));
+        assert_eq!(status(cx), "Not opened: A test build opens no files");
+        cx.read(|cx| assert!(fax.read(cx).files.busy.is_empty()));
+        // A new page has a new token, and the old one does nothing.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.load_mail(cx)));
+        cx.read(|cx| assert_ne!(fax.read(cx).files.token, token));
+    }
+
+    #[gpui_kit::test]
+    fn the_file_list_opens_with_v_and_hides_the_mail(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        open(cx, window, "a");
+        press(cx, window, "v");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.files.picker.is_none());
+            assert_eq!(fax.status, "No attachments");
+        });
+        cx.update(|cx| fax.update(cx, |fax, _| with_attachments(fax, "b")));
+        open(cx, window, "b");
+        cx.read(|cx| assert!(fax.read(cx).selected_thread().unwrap().has_attachment()));
+        press(cx, window, "v");
+        cx.read(|cx| assert!(fax.read(cx).files.picker.is_some()));
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).files.picker.is_none()));
+    }
+}

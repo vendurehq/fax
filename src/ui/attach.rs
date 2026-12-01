@@ -377,10 +377,13 @@ mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro.
     use std::path::PathBuf;
     use std::sync::Arc;
-
     use super::{forwarded, from_paths, may_open_panel};
     use crate::attach::Source;
     use crate::gmail::{Attachment, AttachmentBody};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext};
+    use crate::ui::Fax;
+    use crate::ui::test_support::{answer_link, conversation, inbox, input, open, outbox, page_link, press};
 
     #[test]
     fn a_capture_and_a_test_build_open_no_panel() {
@@ -425,5 +428,148 @@ mod tests {
         );
         let demo = forwarded("m", vec![part("2", AttachmentBody::Id("a".into()))], true);
         assert!(matches!(&demo[0].source, Source::Bytes(bytes) if bytes.len() == 4));
+    }
+
+    #[gpui_kit::test]
+    fn a_forward_carries_the_attachments_of_the_original(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("compose-files")).is_some());
+        })
+        .unwrap();
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert!(
+            sent[0].contains("\r\nAttachment: plan.pdf <> application/pdf 4 bytes"),
+            "{}",
+            sent[0]
+        );
+    }
+
+    fn composer_files(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Vec<crate::attach::Attached> {
+        cx.read(|cx| {
+            fax.read(cx)
+                .compose
+                .as_ref()
+                .map(|c| c.view.read(cx).files().to_vec())
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_forward_waits_for_the_bytes_of_its_attachments(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        // Not demo mode: the bytes load from Gmail, which the offline
+        // client refuses.
+        cx.update(|cx| fax.update(cx, |fax, _| fax.fixture = None));
+        open(cx, window, "a");
+        let link = page_link(cx, &fax, "forward/a-1");
+        answer_link(cx, window, &fax, link);
+        let files = composer_files(cx, &fax);
+        assert!(matches!(files[0].source, crate::attach::Source::Loading { .. }));
+        cx.run_until_parked();
+        let files = composer_files(cx, &fax);
+        assert!(matches!(files[0].source, crate::attach::Source::Failed(_)), "{files:?}");
+        input(cx, window, "zed@example.com");
+        press(cx, window, "cmd-enter");
+        assert!(cx.read(|cx| fax.read(cx).compose.as_ref().is_some_and(|c| !c.sending)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("compose-note")).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_does_not_carry_the_attachments_of_the_original(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let link = page_link(cx, &fax, "reply-all/a-1");
+        answer_link(cx, window, &fax, link);
+        assert!(composer_files(cx, &fax).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_attaches_removes_and_sends_files(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        press(cx, window, "c");
+        input(cx, window, "zed@example.com");
+        // Demo mode attaches the fixture files in place of the open panel.
+        press(cx, window, "cmd-shift-a");
+        assert_eq!(composer_files(cx, &fax).len(), 2);
+        let view = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.clone());
+        // A chip with the focus: Tab goes to the next one, Backspace removes it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |composer, cx| composer.file_list().focus(0, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let focused = cx
+            .update_window(window, |_, window, cx| view.read(cx).files_focused(window))
+            .unwrap();
+        assert_eq!(focused, Some(0));
+        press(cx, window, "tab");
+        let focused = cx
+            .update_window(window, |_, window, cx| view.read(cx).files_focused(window))
+            .unwrap();
+        assert_eq!(focused, Some(1));
+        press(cx, window, "backspace");
+        let names: Vec<String> = composer_files(cx, &fax).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["Halden proposal.pdf"]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-attach"), cx);
+        })
+        .unwrap();
+        assert_eq!(composer_files(cx, &fax).len(), 3);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("compose-send"), cx);
+        })
+        .unwrap();
+        let sent = outbox(cx, &fax);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].matches("\r\nAttachment: Halden proposal.pdf <> application/pdf 184000 bytes").count(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn the_reply_box_sends_its_files_once(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Here they are");
+        press(cx, window, "cmd-shift-a");
+        let count = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).reply_files.files().len());
+        assert_eq!(count(cx), 2);
+        press(cx, window, "cmd-enter");
+        let sent = outbox(cx, &fax);
+        assert!(sent[0].contains("\r\nAttachment: Halden proposal.pdf"), "{}", sent[0]);
+        assert!(!sent[0].contains("plan.pdf"), "{}", sent[0]);
+        assert_eq!(count(cx), 0);
+        // Another thread starts without the files of the last one.
+        press(cx, window, "cmd-shift-a");
+        assert_eq!(count(cx), 2);
+        open(cx, window, "b");
+        assert_eq!(count(cx), 0);
+        // A selection hides the reply box, so the key attaches nothing.
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.focus.focus(window, cx))
+        })
+        .unwrap();
+        press(cx, window, "x");
+        assert_eq!(cx.read(|cx| fax.read(cx).selection.len()), 1);
+        press(cx, window, "cmd-shift-a");
+        assert_eq!(count(cx), 0);
     }
 }

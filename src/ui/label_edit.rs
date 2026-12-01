@@ -810,7 +810,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext as _, SharedString, TestAppContext};
 
-    use super::super::tests::{ids, inbox, label as gmail_label, open, press};
+    use super::super::test_support::{ids, inbox, label as gmail_label, open, press};
     use super::super::{Fax, View};
     use super::{Mode, check_name, sort_key, tree};
     use crate::gmail::Label;

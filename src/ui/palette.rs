@@ -108,15 +108,7 @@ impl Fax {
         }
         let covered = self.compose.is_some()
             || self.reply.read(cx).page_focused(window)
-            || self.picker.is_some()
-            || self.files.picker.is_some()
-            || self.label_edit.is_some()
-            || self.filter_list.is_some()
-            || self.smart.covers()
-            || self.setup.jev_is_open()
-            || self.setup_file_is_open()
-            || self.scheduled.covers()
-            || self.feedback.is_open()
+            || self.dialog_open()
             || self.discard_asked();
         if covered || self.gmail.is_none() {
             return false;
@@ -1057,7 +1049,7 @@ mod tests {
                     }
                 }
                 fax.sync(cx);
-                assert_eq!(crate::ui::tests::ids(fax), ["contract"]);
+                assert_eq!(crate::ui::test_support::ids(fax), ["contract"]);
                 assert_eq!(fax.selected.as_deref(), Some("contract"));
                 // The same for a list of Gmail, and only in the view of the query.
                 let mut listed = Vec::new();
@@ -1270,7 +1262,7 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.read(|cx| assert_eq!(crate::ui::tests::ids(fax.read(cx))[0], "new"));
+        cx.read(|cx| assert_eq!(crate::ui::test_support::ids(fax.read(cx))[0], "new"));
         assert_eq!(rows(cx, &fax), before);
         assert_eq!(field(cx, &fax).0, "halden");
         keys(cx, window, "enter");
