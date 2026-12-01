@@ -41,6 +41,8 @@ pub(crate) mod from;
 mod label_edit;
 mod labels;
 pub(crate) mod later;
+mod local_search;
+mod palette;
 mod profile;
 mod respond;
 pub mod scenes;
@@ -346,6 +348,8 @@ pub struct Fax {
     label_edit: Option<label_edit::Dialog>,
     filter_list: Option<filter_list::FilterList>,
     search: search::Search,
+    /// The search palette (`⌘K`).
+    palette: palette::State,
     smart: smart::Smart,
     /// The setup screen and the Jev dialog.
     setup: setup::Setup,
@@ -449,6 +453,7 @@ impl Fax {
             label_edit: None,
             filter_list: None,
             search: search::Search::default(),
+            palette: palette::State::default(),
             smart: smart::Smart::default(),
             setup: setup::Setup::default(),
             files: files::Files::default(),
@@ -711,12 +716,13 @@ impl Fax {
         self.load_draft_count(cx);
         if let Some(fixture) = &self.fixture {
             let source = self.view.source();
-            let threads: Vec<Thread> = fixture
+            let mut threads: Vec<Thread> = fixture
                 .iter()
                 .filter(|thread| actions::in_view(thread, &source))
                 .filter(|thread| search::demo_matches(&source, thread))
                 .cloned()
                 .collect();
+            self.keep_demo_pin(&source, &mut threads);
             self.listed = threads
                 .iter()
                 .map(|t| ThreadRef {
@@ -951,10 +957,13 @@ impl Fax {
         if !self.current(run, session) {
             return;
         }
-        let listed = match result {
+        let mut listed = match result {
             Ok(listed) => listed,
             Err(error) => return self.run_failed(error, cx),
         };
+        if let Some(run) = self.run.as_ref().filter(|run| run.page.is_none()) {
+            self.keep_pin(&run.source, &mut listed);
+        }
         let run = self.run.as_mut().expect("the run is current");
         let (page, size, next) = (run.page.is_some(), run.size, run.next.take());
         let before = self.listed.len();
@@ -2241,6 +2250,9 @@ impl Fax {
             self.toggle_reply_from(window, cx);
             return cx.stop_propagation();
         }
+        if modifiers.platform && !modifiers.shift && !modifiers.alt && key == "k" && self.palette_key(window, cx) {
+            return cx.stop_propagation();
+        }
         if key == "escape" {
             return self.escape(window, cx);
         }
@@ -2386,6 +2398,9 @@ impl Fax {
     /// then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_open() {
+            return self.close_palette(window, cx);
+        }
         if self.close_later(window, cx) {
             return;
         }
@@ -3811,6 +3826,7 @@ impl Render for Fax {
             self.selected_thread().is_some()
                 && self.compose.is_none()
                 && self.picker.is_none()
+                && !self.palette.is_open()
                 && self.files.picker.is_none()
                 && !self.smart.covers()
                 && !self.setup.jev_is_open()
@@ -3866,6 +3882,7 @@ impl Render for Fax {
             .children(self.render_notice(p, cx))
             .children(self.render_discard_prompt(p, cx))
             .children(self.render_labels(p, cx))
+            .children(self.render_palette(p, cx))
             .children(self.render_files(p, cx))
             .children(self.render_smart_picker(p, cx))
             .children(self.render_smart_editor(p, cx))
