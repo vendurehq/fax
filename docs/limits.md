@@ -1,0 +1,27 @@
+# Limits
+
+- A sync lists the first 500 threads of a view. Changes to threads after them show when you open the view again.
+- The open view keeps the data of at most 300 threads. Far rows load again when you scroll to them.
+- Jev sorts the 50 newest threads of the inbox only.
+- Fax keeps no list of recent searches.
+- Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.
+- `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
+- Fax does not change or delete Gmail filters. It creates a Gmail filter only for the sender of a smart filter (`⌘⇧G`).
+- Fax has no label settings of Gmail web: "Show in label list", "Show in message list", and "Show if unread". It creates each label as shown. Gmail web collapses nested labels. Fax always shows them open.
+- Fax does not show a preview of an attachment in the app. It does not attach a file as a Google Drive link.
+- A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
+- A `cid:` image that loads after the answer opened is not in its quote.
+- An attachment of a forward that did not load has no retry. Remove it, or forward again.
+- A change to a draft in another app shows in Fax at the next save or when you open the draft, not while you write.
+- A draft that Fax saved shows in its thread after the next sync.
+- The reply box has no discard button. Discard its draft in the Drafts view.
+- The images in the quote of a draft do not come back when you open the draft.
+- Smart filters do not act on a thread that holds only drafts, and a draft cannot be an example of a smart filter. Sync reads no message with the label Draft.
+- An answer does not look at `Delivered-To`. A message that came to one of your addresses by Bcc or through a mailing list starts with the default address.
+- Fax does not add, edit or verify send-as addresses. Do that in the settings of Gmail web.
+- Fax sends a scheduled message only when it is open at that time. It does not keep the Mac awake, does not wake it, and has no background helper, login item or launch agent. A message that is late by more than 15 minutes waits for your answer.
+- Gmail web and the Gmail apps show a scheduled message as a draft. They do not show the time, and their Scheduled folder does not have it. If you send or change the draft there, Fax does not send it.
+- The schedule is on this Mac only. Fax on another Mac does not know it.
+- The update check works only while the repository is public. A build from source has no update key and offers only the release page.
+- After each update, macOS asks again for access to the keychain items of Fax, because a release has an ad-hoc signature. See [Updates](updates.md).
+- An update changes the app only after a restart. Fax installs no update without a click.
