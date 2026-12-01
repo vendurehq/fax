@@ -19,6 +19,7 @@ mod menu;
 mod mime;
 mod net;
 mod oauth;
+mod panic_log;
 mod reply;
 mod schedule;
 mod signature;
@@ -87,6 +88,7 @@ fn start_bounds(bounds: Bounds<Pixels>, capture: bool) -> WindowBounds {
 }
 
 fn main() {
+    panic_log::install();
     let demo = demo_args();
     // A capture runs in the background: no Dock icon, no focus, no window
     // on a display.
