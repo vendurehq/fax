@@ -23,6 +23,7 @@ use crate::editor::{self, Editor, EditorEvent, Parts};
 use crate::gmail::{self, Fetched, Gmail, Hold, Label, SPAM, Source, TRASH, Thread, ThreadRef};
 use crate::jev::{self, Category, Triage};
 use crate::mail_html;
+use crate::menu;
 use crate::net::{self, Tally};
 use crate::oauth::{self, Auth};
 use crate::reply::Respond;
@@ -467,8 +468,13 @@ impl Fax {
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
+        // GPUI calls this handler while it borrows the list state, so a read of
+        // the list state here panics. The deferred call reads it after the scroll.
         this.list.set_scroll_handler(move |_, _, cx| {
-            fax.update(cx, |fax, cx| fax.scrolled(cx)).ok();
+            let fax = fax.clone();
+            cx.defer(move |cx| {
+                fax.update(cx, |fax, cx| fax.scrolled(cx)).ok();
+            });
         });
         this.focus.focus(window, cx);
         if let (Ok(config), Some(token)) = (&this.config, refresh_token) {
@@ -2231,6 +2237,24 @@ impl Fax {
 
     // ---- keyboard ----
 
+    /// `⌘⇧U` and "Check for Updates…" in the app menu. Not on the setup screen.
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) -> bool {
+        let on = self.gmail.is_some();
+        if on {
+            self.update_key(cx);
+        }
+        on
+    }
+
+    /// `⌘,` and "Settings…" in the app menu. Not on the first setup screen.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let on = self.gmail.is_some() || self.config.is_ok();
+        if on {
+            self.open_jev(window, cx);
+        }
+        on
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -2264,11 +2288,12 @@ impl Fax {
             self.suggest_description(window, cx);
             return cx.stop_propagation();
         }
-        if modifiers.platform && modifiers.shift && key == "u" && self.gmail.is_some() {
-            return self.update_key(cx);
+        // Stop these two keys, or AppKit also gives them to the app menu.
+        if modifiers.platform && modifiers.shift && key == "u" && self.check_for_updates(cx) {
+            return cx.stop_propagation();
         }
-        if modifiers.platform && key == "," && (self.gmail.is_some() || self.config.is_ok()) {
-            return self.open_jev(window, cx);
+        if modifiers.platform && key == "," && self.open_settings(window, cx) {
+            return cx.stop_propagation();
         }
         if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() {
             self.select_all(cx);
@@ -3846,6 +3871,12 @@ impl Render for Fax {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .on_action(cx.listener(|this, _: &menu::CheckForUpdates, _, cx| {
+                this.check_for_updates(cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::OpenSettings, window, cx| {
+                this.open_settings(window, cx);
+            }))
             .relative()
             .flex()
             .size_full()
@@ -3928,7 +3959,7 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions,
+        AppContext as _, SharedString, TestAppContext, WindowAppearance, WindowOptions, px,
     };
 
     use super::{Fax, Row, SessionEnd, View, own_page, session_end};
@@ -4641,6 +4672,24 @@ mod tests {
             window.click(SharedString::from(format!("thread-{id}")), cx)
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_scroll_over_the_list_moves_the_place_of_the_user(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        let names: Vec<String> = (0..40).map(|n| format!("t{n:02}")).collect();
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| {
+                let listed = names.iter().map(|id| listed(id, "1")).collect();
+                let threads = names.iter().map(|id| fetched(id, "1", false)).collect();
+                fax.set_listed(listed, threads, cx);
+            });
+            let delta = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.)));
+            window.scroll(SharedString::from("thread-t01"), delta, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| assert!(fax.read(cx).seen > 0, "the place of the user moved down"));
     }
 
     #[gpui_kit::test]

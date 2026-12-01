@@ -15,9 +15,11 @@ mod jev;
 mod mail_html;
 mod mail_quote;
 mod markdown;
+mod menu;
 mod mime;
 mod net;
 mod oauth;
+mod panic_log;
 mod reply;
 mod schedule;
 mod signature;
@@ -86,6 +88,7 @@ fn start_bounds(bounds: Bounds<Pixels>, capture: bool) -> WindowBounds {
 }
 
 fn main() {
+    panic_log::install();
     let demo = demo_args();
     // A capture runs in the background: no Dock icon, no focus, no window
     // on a display.
@@ -108,6 +111,10 @@ fn main() {
             focus_guard::forbid_activation();
         }
         gpui_kit::init(cx);
+        // A capture has no menu bar.
+        if !background {
+            menu::set(cx);
+        }
         theme::load_fonts(cx);
         if let Some(demo) = &demo {
             cx.set_window_appearance(Some(if demo.light {
