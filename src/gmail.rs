@@ -39,10 +39,11 @@ const REFRESH_PAGES: usize = 20;
 /// with `format=metadata` costs 20, so this is 3,000 units per minute.
 const SENT_GET_INTERVAL: Duration = Duration::from_millis(400);
 /// The headers that the list and the thread header show.
-const LIST_HEADERS: [&str; 7] = [
+const LIST_HEADERS: [&str; 8] = [
     "From",
     "To",
     "Cc",
+    "Bcc",
     "Subject",
     "Message-ID",
     "References",
@@ -104,6 +105,8 @@ pub struct Message {
     pub to: String,
     /// The raw `Cc` header, as `to`.
     pub cc: String,
+    /// The raw `Bcc` header. Only the copy of a message that the user sent has it.
+    pub bcc: String,
     pub subject: String,
     /// Milliseconds since the Unix epoch.
     pub date: i64,
@@ -530,6 +533,7 @@ fn parse_message(message: RawMessage) -> Message {
         from_email,
         to: header("To"),
         cc: header("Cc"),
+        bcc: header("Bcc"),
         subject: header("Subject"),
         date: message.internal_date.parse().unwrap_or_default(),
         snippet: unescape(&message.snippet),

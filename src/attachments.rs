@@ -380,7 +380,7 @@ pub fn safe_name(name: &str) -> String {
 
 /// Characters that change the direction of the text, as in `exe.fdp` shown as
 /// `pdf.exe`.
-fn direction_mark(c: char) -> bool {
+pub(crate) fn direction_mark(c: char) -> bool {
     matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
@@ -618,6 +618,7 @@ mod tests {
             from_email: String::new(),
             to: String::new(),
             cc: String::new(),
+            bcc: String::new(),
             subject: String::new(),
             date: 0,
             snippet: String::new(),

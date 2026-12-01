@@ -2025,12 +2025,15 @@ impl Fax {
         let thread = self.selected_thread();
         let expanded = thread.map(|t| self.folds.expanded(t)).unwrap_or_default();
         let quotes = thread.map(|t| self.folds.quotes(&t.id)).unwrap_or_default();
+        let recipients = thread.map(|t| self.folds.recipients(&t.id)).unwrap_or_default();
         let page = mail_html::Page {
             token: &self.files.token,
             me: profile::lines(&self.me_name, &self.me).0,
+            address: &self.me,
             inline: &self.files.inline,
             expanded: &expanded,
             quotes: &quotes,
+            recipients: &recipients,
         };
         if let (Some(web), Some(thread)) = (&self.web, thread) {
             let images = self.remote_images(thread);

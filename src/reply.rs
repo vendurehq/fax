@@ -343,6 +343,7 @@ mod tests {
             from_email: from.1.into(),
             to: to.into(),
             cc: cc.into(),
+            bcc: String::new(),
             subject: "Plan".into(),
             date: 0,
             snippet: String::new(),

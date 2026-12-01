@@ -10,26 +10,107 @@
 //! message can hold mail text (a `str` slice that fails shows the text) or
 //! an address (an `unwrap` of an error).
 //!
-//! A panic that cannot unwind calls the hook two times. The newest entry is
-//! then the place in the standard library that stops the app, and the entry
-//! below it is the place of the first panic.
+//! An unwind that gets to a function that cannot unwind, such as the
+//! `extern "C"` event handler of GPUI, stops the app. The standard library
+//! then calls the hook for the place `library/core/src/panicking.rs`, and the
+//! entry ends with `abort`. Two causes are possible:
+//!
+//! - A Rust panic. The hook ran for it first, so the entry below the `abort`
+//!   entry is the place of the panic.
+//! - An Objective-C exception, from AppKit or WebKit. No Rust panic comes
+//!   before it, and the `abort` entry is the only entry. The entry then also
+//!   has the name of the exception, such as `exception=NSRangeException`. The
+//!   reason text of the exception is not in the log, because it can hold data.
+//!   The uncaught exception handler of Foundation does not run for such an
+//!   exception: the unwind stops at the Rust function first.
 
+use std::cell::Cell;
+use std::ffi::{CStr, c_char};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use objc2::msg_send;
+use objc2::runtime::{AnyClass, AnyObject};
 
 /// The file keeps this number of entries.
 const KEEP: usize = 5;
 
+/// The message of the panic of the standard library when an unwind gets to a
+/// function that cannot unwind. The hook compares the message with it, and
+/// writes no message.
+const CANNOT_UNWIND: &str = "panic in a function that cannot unwind";
+
+/// A test writes the log to the file in this variable, and only then.
+#[cfg(test)]
+const TEST_FILE: &str = "FAX_TEST_PANIC_LOG";
+
+type Preprocessor = unsafe extern "C" fn(*mut AnyObject) -> *mut AnyObject;
+
+unsafe extern "C" {
+    /// The Objective-C runtime calls the preprocessor for each exception
+    /// that a thread throws, before the unwind starts.
+    fn objc_setExceptionPreprocessor(preprocessor: Preprocessor) -> Option<Preprocessor>;
+}
+
+/// The preprocessor that was there before `install`.
+static PREVIOUS: OnceLock<Option<Preprocessor>> = OnceLock::new();
+
+thread_local! {
+    /// The name of the last Objective-C exception of the thread after its
+    /// last Rust panic. AppKit also throws and catches exceptions in normal
+    /// work, so the hook uses the name only for an `abort` entry.
+    static EXCEPTION: Cell<Option<String>> = const { Cell::new(None) };
+}
+
 /// Install the hook. It writes the entry, then calls the hook that was
-/// there before, which prints the panic to stderr.
+/// there before, which prints the panic to stderr. Also keep the name of
+/// each Objective-C exception for the hook.
 pub fn install() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         record(info);
         previous(info);
     }));
+    // SAFETY: `preprocess` keeps the contract of a preprocessor: it returns
+    // the exception that it gets.
+    PREVIOUS.get_or_init(|| unsafe { objc_setExceptionPreprocessor(preprocess) });
+}
+
+unsafe extern "C" fn preprocess(exception: *mut AnyObject) -> *mut AnyObject {
+    // SAFETY: the runtime gives the object that a thread throws.
+    let name = unsafe { exception_name(exception) };
+    let _ = EXCEPTION.try_with(|last| last.set(name));
+    match PREVIOUS.get().copied().flatten() {
+        // SAFETY: the preprocessor before this one, with the same contract.
+        Some(previous) => unsafe { previous(exception) },
+        None => exception,
+    }
+}
+
+/// The name of an `NSException`, with safe characters only. A thrown object
+/// of another class has no name.
+unsafe fn exception_name(exception: *mut AnyObject) -> Option<String> {
+    let class = AnyClass::get(c"NSException")?;
+    if exception.is_null() {
+        return None;
+    }
+    // SAFETY: `exception` is an object. `name` is an `NSString` or nil, and
+    // `UTF8String` is valid while the exception lives.
+    unsafe {
+        let is_exception: bool = msg_send![exception, isKindOfClass: class];
+        if !is_exception {
+            return None;
+        }
+        let name: *mut AnyObject = msg_send![exception, name];
+        if name.is_null() {
+            return None;
+        }
+        let utf8: *const c_char = msg_send![name, UTF8String];
+        (!utf8.is_null()).then(|| self::name(&CStr::from_ptr(utf8).to_string_lossy()))
+    }
 }
 
 fn record(info: &PanicHookInfo) {
@@ -47,11 +128,14 @@ fn record(info: &PanicHookInfo) {
     write(&path, &line);
 }
 
+#[cfg(not(test))]
 fn path() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
     Some(crate::config::dir().join("panic.log"))
+}
+
+#[cfg(test)]
+fn path() -> Option<PathBuf> {
+    std::env::var_os(TEST_FILE).map(PathBuf::from)
 }
 
 fn entry(info: &PanicHookInfo) -> String {
@@ -62,7 +146,16 @@ fn entry(info: &PanicHookInfo) -> String {
         .location()
         .map_or(("unknown", 0, 0), |at| (at.file(), at.line(), at.column()));
     let thread = std::thread::current();
-    format_entry(time, file, line, column, thread.name().unwrap_or("unnamed"))
+    let entry = format_entry(time, file, line, column, thread.name().unwrap_or("unnamed"));
+    // A Rust panic clears the name: an abort after it comes from the panic.
+    let exception = EXCEPTION.try_with(Cell::take).ok().flatten();
+    if info.payload_as_str() != Some(CANNOT_UNWIND) {
+        return entry;
+    }
+    match exception {
+        Some(name) => format!("{entry} abort exception={name}"),
+        None => format!("{entry} abort"),
+    }
 }
 
 fn format_entry(time: u64, file: &str, line: u32, column: u32, thread: &str) -> String {
@@ -87,7 +180,7 @@ fn source(file: &str) -> String {
     parts[parts.len().saturating_sub(4)..].join("/")
 }
 
-/// The name of a thread, with letters, digits, `.`, `-` and `_` only.
+/// A name, such as of a thread, with letters, digits, `.`, `-` and `_` only.
 fn name(thread: &str) -> String {
     thread
         .chars()
@@ -125,7 +218,67 @@ fn write(path: &Path, line: &str) {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use super::{KEEP, format_entry, name, path, source, write};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    use super::{KEEP, TEST_FILE, format_entry, install, name, path, source, write};
+
+    /// Run the test `test` again in a child process with the hook. The hook
+    /// writes to a file in a temporary folder, and the child stops with an
+    /// abort. The result is the log, the newest entry first.
+    fn log_of_child(test: &str) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("fax-panic-child-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("panic.log");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("panic_log::tests::{test}"), "--nocapture", "--test-threads=1"])
+            .env(TEST_FILE, &file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "the child stops");
+        let log = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        log.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn an_exception_that_stops_the_app_has_its_name_in_the_log() {
+        if std::env::var_os(TEST_FILE).is_some() {
+            // As GPUI's event handler: a function that cannot unwind.
+            extern "C" fn handler() {
+                unsafe {
+                    let array: *mut AnyObject = msg_send![class!(NSArray), array];
+                    let _: *mut AnyObject = msg_send![array, objectAtIndex: std::hint::black_box(5usize)];
+                }
+            }
+            install();
+            handler();
+        }
+        let log = log_of_child("an_exception_that_stops_the_app_has_its_name_in_the_log");
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].contains(" library/core/src/panicking.rs:"), "{log:?}");
+        assert!(log[0].ends_with(" abort exception=NSRangeException"), "{log:?}");
+    }
+
+    #[test]
+    fn a_panic_that_stops_the_app_has_its_place_below_the_abort() {
+        if std::env::var_os(TEST_FILE).is_some() {
+            extern "C" fn handler() {
+                let empty: Vec<u8> = Vec::new();
+                let _ = empty[std::hint::black_box(3)];
+            }
+            install();
+            handler();
+        }
+        let log = log_of_child("a_panic_that_stops_the_app_has_its_place_below_the_abort");
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].contains(" library/core/src/panicking.rs:"), "{log:?}");
+        assert!(log[0].ends_with(" abort"), "{log:?}");
+        assert!(log[1].contains(" src/panic_log.rs:"), "{log:?}");
+        assert!(!log[1].contains("abort"), "{log:?}");
+    }
 
     #[test]
     fn a_test_build_writes_no_file() {

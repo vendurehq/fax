@@ -27,6 +27,7 @@ pub(super) fn thread(id: &str) -> Thread {
             references: String::new(),
             reply_to: String::new(),
             cc: String::new(),
+            bcc: String::new(),
             attachments: Vec::new(),
             has_attachment: false,
         }],
