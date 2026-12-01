@@ -36,6 +36,7 @@ mod bulk;
 mod drafts;
 mod files;
 mod filter_list;
+mod fold;
 pub(crate) mod from;
 mod label_edit;
 mod labels;
@@ -341,6 +342,8 @@ pub struct Fax {
     setup: setup::Setup,
     /// The attachments of the open thread.
     files: files::Files,
+    /// The open and closed messages of each thread that opened.
+    folds: fold::Folds,
     updates: update::Updates,
     /// Demo mode: all fixture threads. A view shows those that have its label.
     fixture: Option<Vec<Thread>>,
@@ -437,6 +440,7 @@ impl Fax {
             smart: smart::Smart::default(),
             setup: setup::Setup::default(),
             files: files::Files::default(),
+            folds: fold::Folds::default(),
             updates: update::Updates::default(),
             fixture: None,
             hovered: None,
@@ -1786,6 +1790,7 @@ impl Fax {
                             this.file_link(&url, window, cx);
                             this.mail_link(&url, window, cx);
                             this.draft_link(&url, window, cx);
+                            this.fold_link(&url, cx);
                         })
                             .ok();
                     })
@@ -1795,6 +1800,7 @@ impl Fax {
                 .ok()
                 .map(|web| cx.new(|_| web));
         }
+        self.open_fold(id);
         self.load_images(cx);
         self.load_mail(cx);
         if self.partial(id) {
@@ -1907,12 +1913,18 @@ impl Fax {
     /// Put the selected thread into the web view. Each page has a new token for
     /// its attachment rows.
     fn load_mail(&mut self, cx: &App) {
+        use base64::Engine as _;
         self.files.token = files::token();
+        let thread = self.selected_thread();
+        let expanded = thread.map(|t| self.folds.expanded(t)).unwrap_or_default();
+        let quotes = thread.map(|t| self.folds.quotes(&t.id)).unwrap_or_default();
         let page = mail_html::Page {
             token: &self.files.token,
             inline: &self.files.inline,
+            expanded: &expanded,
+            quotes: &quotes,
         };
-        if let (Some(web), Some(thread)) = (&self.web, self.selected_thread()) {
+        if let (Some(web), Some(thread)) = (&self.web, thread) {
             let page = if self.partial(&thread.id) {
                 let mut loading = thread.clone();
                 for message in &mut loading.messages {
@@ -1922,7 +1934,16 @@ impl Fax {
             } else {
                 mail_html::document(thread, self.images, short_date, &page)
             };
-            if let Err(error) = web.read(cx).raw().load_html(&page) {
+            // A page from a `data:` URL scrolls to the element of its fragment
+            // when it loads. The mail view has no script to scroll.
+            let loaded = match &self.folds.anchor {
+                Some(anchor) => web.read(cx).raw().load_url(&format!(
+                    "data:text/html;charset=utf-8;base64,{}#{anchor}",
+                    base64::engine::general_purpose::STANDARD.encode(&page)
+                )),
+                None => web.read(cx).raw().load_html(&page),
+            };
+            if let Err(error) = loaded {
                 eprintln!("web view: {error}");
             }
         }
@@ -2241,6 +2262,7 @@ impl Fax {
             }
             ("f", true, _) => self.open_filters(window, cx),
             ("v", false, Some(_)) => self.open_files(window, cx),
+            (";", false, Some(_)) => self.toggle_all(cx),
             (key, shift, Some(id)) => {
                 let Some(kind) = self.key_action(key, shift) else {
                     return;
@@ -3489,6 +3511,19 @@ impl Fax {
                 })
                 .child(self.action_button("header", &thread.id, star_action(thread), p, cx))
                 .child(separator(p))
+                .when(thread.messages.len() > 1, |header| {
+                    let (icon_name, tip) = if self.all_expanded() {
+                        ("chevrons-down-up", "Collapse all")
+                    } else {
+                        ("chevrons-up-down", "Expand all")
+                    };
+                    header.child(with_tip(
+                        icon_button("header-fold", icon_name, p)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx))),
+                        tip,
+                        ";",
+                    ))
+                })
                 .child(
                     icon_button("images", if self.images { "image-off" } else { "image" }, p)
                         .on_click(cx.listener(|this, _, _, cx| {
