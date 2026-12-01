@@ -15,6 +15,7 @@ mod jev;
 mod mail_html;
 mod mail_quote;
 mod markdown;
+mod menu;
 mod mime;
 mod net;
 mod oauth;
@@ -108,6 +109,10 @@ fn main() {
             focus_guard::forbid_activation();
         }
         gpui_kit::init(cx);
+        // A capture has no menu bar.
+        if !background {
+            menu::set(cx);
+        }
         theme::load_fonts(cx);
         if let Some(demo) = &demo {
             cx.set_window_appearance(Some(if demo.light {
