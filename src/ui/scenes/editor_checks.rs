@@ -67,6 +67,9 @@ macro_rules! control_keys {
     };
 }
 
+const KEYDOWN_SHIFT_LEFT: &str =
+    "document.getElementById('doc').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true }))";
+
 /// The characters of keys as `insertText:` without a key event, after the
 /// steps that open an editor. AppKit sends this for a key that it cannot
 /// interpret. The script must do the function of the key and put no
@@ -93,11 +96,25 @@ macro_rules! inserted_keys {
             Native("insert:1"),
             Native("insert:f747"),
             Native("text:Z"),
+            // With the modifiers of a keydown before the text: Shift selects
+            // "aZ", Option moves to the start of the word, Command to the
+            // end of the line. Page Down changes no text.
+            Script(KEYDOWN_SHIFT_LEFT),
+            Native("insert:f702"),
+            Script(KEYDOWN_SHIFT_LEFT),
+            Native("insert:f702"),
+            Native("text:Q"),
+            Script("document.getElementById('doc').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true }))"),
+            Native("insert:f702"),
+            Native("text:W"),
+            Script("document.getElementById('doc').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', metaKey: true }))"),
+            Native("insert:f703"),
+            Native("insert:f72d"),
             // The Apple logo, which Option-Shift-K types, stays.
             Native("insert:f8ff"),
             Expect(
                 "(() => { const t = document.getElementById('doc').textContent;\
-                 return (fax.output().text === 'AHi thaZ\\uf8ff'\
+                 return (fax.output().text === 'AHi WthQ\\uf8ff'\
                  && !/[\\u0000-\\u0009\\u000b-\\u001f\\u007f\\ue000-\\uf7ff]/.test(t))\
                  || JSON.stringify(fax.output().text) + ' ' + JSON.stringify(t); })()",
             ),
