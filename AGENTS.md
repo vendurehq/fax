@@ -149,6 +149,14 @@ A scene is a named UI state of the app with fixture data. The app reads no confi
 | `scheduled-time` | The picker of a new time (`t`) in the Scheduled view |
 | `schedule-late` | The start three hours after the time of a scheduled message: the question "Send now, change the time, or keep as a draft" |
 | `schedule-changed` | A scheduled draft that changed in another app, at its time: the notice with Open |
+| `thread-collapsed` | A Gmail thread of three messages in All Mail: two closed rows, the newest message open, its quote hidden behind `•••` |
+| `thread-expanded` | That thread after `;`: each message open, each quote hidden |
+| `thread-quote-open` | That thread after a click on `•••` of the newest message: the quote below the control, at the top of the view |
+| `thread-quote-apple` | A reply from Apple Mail (`blockquote type=cite`) with its quote hidden |
+| `thread-quote-outlook` | A reply from Outlook (`#divRplyFwdMsg`) with its quote hidden |
+| `thread-quote-text` | A plain-text thread with `>` quotes after `;`: each quote hidden |
+| `thread-inline-answer` | A plain-text inline answer: the quoted lines and the answers show |
+| `thread-forward` | A forward: the forwarded message shows |
 
 `cargo run -- --scenes` lists them.
 
@@ -182,7 +190,7 @@ A check scene uses these steps:
 - `Expect(js)`: a JavaScript expression in the open editor. A result that is not `true` fails the scene. Write `check || value` to see the value in the failure.
 - `Sends(markdown, sig)`: the next send of the open editor must have the HTML and text parts of this Markdown, from `markdown.rs`, and the signature from `signature.rs`. `Sig::Default` is the signature of `demo.rs`, `Sig::Removed` is no signature, and `Sig::Edited(text)` is an edited signature that contains the text.
 - `Native(key)`: a real AppKit key event, such as `cmd-b`, or `text:` and the characters. It tests the key path from AppKit through GPUI to the page.
-- `Link(path)`: a click on a control of a message header in the mail view, such as `reply-all/contract-0`. The step adds `fax:` and the token of the page.
+- `Link(path)`: a click on a control of the mail view, such as `reply-all/contract-0`, `expand/contract-0`, `collapse/contract-2` or `quote/q-gmail-2`. The step adds `fax:` and the token of the page.
 - `Mail(lines)`: the next mail that demo mode would send must contain each line: a header such as `To: …` or `threadId: …`, or a part of the body. A line with a `!` prefix must not be in it. Demo mode sends nothing.
 
 | Scene | Checks |

@@ -921,6 +921,39 @@ pub const SCENES: &[Scene] = &[
             Press("cmd-shift-f"),
         ],
     },
+    // The open and closed messages of a thread, and the hidden quotes.
+    Scene {
+        name: "thread-collapsed",
+        steps: &[AllMail, Open("q-gmail")],
+    },
+    Scene {
+        name: "thread-expanded",
+        steps: &[AllMail, Open("q-gmail"), Press(";")],
+    },
+    Scene {
+        name: "thread-quote-open",
+        steps: &[AllMail, Open("q-gmail"), Link("quote/q-gmail-2")],
+    },
+    Scene {
+        name: "thread-quote-apple",
+        steps: &[AllMail, Open("q-apple")],
+    },
+    Scene {
+        name: "thread-quote-outlook",
+        steps: &[AllMail, Open("q-outlook")],
+    },
+    Scene {
+        name: "thread-quote-text",
+        steps: &[AllMail, Open("q-plain"), Press(";")],
+    },
+    Scene {
+        name: "thread-inline-answer",
+        steps: &[AllMail, Open("q-inline")],
+    },
+    Scene {
+        name: "thread-forward",
+        steps: &[AllMail, Open("q-forward")],
+    },
 ];
 
 /// Put the caret after the name in the signature.
@@ -2091,7 +2124,8 @@ fn play(
         Sends(body, sig) => checks.expect(&editor, body, *sig, cx),
         Link(path) => this.update(cx, |fax, cx| {
             let url = format!("fax:{}/{path}", fax.files.token);
-            fax.mail_link(&url, window, cx)
+            fax.mail_link(&url, window, cx);
+            fax.fold_link(&url, cx);
         })?,
         Mail(texts) => {
             let next = this.read_with(cx, |fax, _| fax.outbox.len())?;
