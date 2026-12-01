@@ -72,6 +72,7 @@ const THREAD_TRASH: u32 = 20;
 const THREAD_UNTRASH: u32 = 10;
 const MESSAGE_MODIFY: u32 = 5;
 const SEND: u32 = 100;
+const PROFILE_GET: u32 = 1;
 /// The largest message that `messages.send` takes: `maxSize` of its media
 /// upload in the Gmail discovery document, 35 MiB. Base64 makes a file
 /// about 37% larger, so 25 MiB of files fill most of it.
@@ -1224,6 +1225,14 @@ impl Gmail {
             .as_str()
             .unwrap_or_default()
             .to_string())
+    }
+
+    /// `users.getProfile`: the id of the current history record of the mailbox. Each
+    /// change of the mailbox gives a new one. It waits for the quota as background work.
+    pub fn history_id(&self) -> Result<String> {
+        let call = Call::later(PROFILE_GET);
+        let profile: Value = self.get_with(call, "/profile", &[], &Tally::default())?;
+        Ok(profile["historyId"].as_str().unwrap_or_default().to_string())
     }
 
     /// The newest `size` threads of `source`, newest first, from the page `page` on, and
