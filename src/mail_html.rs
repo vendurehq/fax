@@ -113,6 +113,9 @@ pub enum FileAction {
 pub struct Page<'a> {
     /// A random value for each page. Only the rows of this page carry it.
     pub token: &'a str,
+    /// The account owner, as the sidebar shows it: the name, or else the
+    /// address. A draft of Fax has the letter of the owner in its avatar.
+    pub me: &'a str,
     /// The `data:` URLs of the inline images, by message id and Content-ID.
     pub inline: &'a HashMap<(String, String), String>,
     /// The messages that show their body. The other messages show one row.
@@ -350,12 +353,15 @@ fn intro(message: &Message) -> String {
 /// closes it. The only open message of a thread does not close, so that
 /// the thread always shows a text.
 fn message(message: &Message, date: &str, page: &Page, open: bool, closable: bool) -> String {
-    // A draft of Fax has no `From` header. It shows its recipients.
+    // A draft of Fax has no `From` header. Its author is the account owner,
+    // and its header shows its recipients.
     let to = format!("To {}", message.to);
+    let fax_draft =
+        message.from_name.is_empty() && message.from_email.is_empty() && message.is_draft();
     let name = if !message.from_name.is_empty() {
         &message.from_name
-    } else if message.from_email.is_empty() && message.is_draft() {
-        &to
+    } else if fax_draft {
+        page.me
     } else {
         &message.from_email
     };
@@ -381,14 +387,14 @@ fn message(message: &Message, date: &str, page: &Page, open: bool, closable: boo
              {clip}<div class=\"date\">{date}</div></a></article>",
             page_link(page.token, "expand", &message.id),
             escape(&initial),
-            escape(name),
+            escape(if fax_draft { &to } else { name }),
             escape(&intro(message)),
         );
     }
     let who = format!(
         "<div class=\"avatar\">{}</div><div class=\"name\">{}</div><div class=\"email\">{}</div>",
         escape(&initial),
-        escape(name),
+        escape(if fax_draft { &to } else { name }),
         escape(&message.from_email),
     );
     let who = if closable {
@@ -480,6 +486,19 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_of_fax_has_the_letter_of_the_account() {
+        let mut draft = thread(None);
+        let message = &mut draft.messages[0];
+        message.from_name.clear();
+        message.from_email.clear();
+        message.to = "Lena Fischer <lena@example.com>".into();
+        message.label_ids = vec![crate::gmail::drafts::DRAFT.into()];
+        let page = document(&draft, false, |_| String::new(), &page());
+        assert!(page.contains("<div class=\"avatar\">A</div>"), "{page}");
+        assert!(page.contains("<div class=\"name\">To Lena Fischer &lt;lena@example.com&gt;</div>"));
+    }
+
+    #[test]
     fn the_initial_is_the_first_letter_or_digit() {
         assert_eq!(initial("'Sam Rivera' via Team", "team@example.com"), "S");
         assert_eq!(initial("\"ana\"", "x@example.com"), "A");
@@ -566,6 +585,7 @@ mod tests {
             std::sync::OnceLock::new();
         Page {
             token: TOKEN,
+            me: "Alex Morgan",
             inline: INLINE.get_or_init(|| {
                 HashMap::from([(("m".to_string(), "logo@x".to_string()), "data:image/png;base64,AA".to_string())])
             }),
