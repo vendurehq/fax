@@ -490,6 +490,7 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowAppearance, WindowOptions};
 
     use super::State;
@@ -638,6 +639,54 @@ mod tests {
             assert!(schedule.asked().is_some());
             fax.update_key(cx);
             assert_eq!(fax.status.as_ref(), "Answer the question about the late message first");
+        });
+    }
+
+    fn act(cx: &mut TestAppContext, action: impl gpui_kit::Action) {
+        let window = cx.update(|cx| cx.windows()[0]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(action), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_items_do_what_their_keys_do(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        cx.update(crate::menu::set);
+        act(cx, crate::menu::CheckForUpdates);
+        cx.read(|cx| assert!(matches!(fax.read(cx).updates.state, State::Available { .. })));
+        act(cx, crate::menu::OpenSettings);
+        cx.read(|cx| assert!(fax.read(cx).setup.jev_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_shift_u_runs_one_time_with_the_menu_keys(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        cx.update(crate::menu::set);
+        let window = cx.update(|cx| cx.windows()[0]);
+        cx.update_window(window, |_, window, cx| window.press("cmd-shift-u", cx))
+            .unwrap();
+        cx.run_until_parked();
+        // A second run would start the install of the demo update.
+        cx.read(|cx| assert!(matches!(fax.read(cx).updates.state, State::Available { .. })));
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_items_do_nothing_on_the_setup_screen(cx: &mut TestAppContext) {
+        let fax = demo(cx);
+        fax.update(cx, |fax, _| {
+            fax.gmail = None;
+            fax.config = Err("No setup".into());
+        });
+        act(cx, crate::menu::CheckForUpdates);
+        act(cx, crate::menu::OpenSettings);
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.updates.state, State::Idle);
+            assert!(!fax.setup.jev_is_open());
         });
     }
 
