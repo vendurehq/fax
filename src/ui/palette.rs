@@ -383,6 +383,11 @@ impl Fax {
         let Some(id) = finder.rows.get(row).map(|hit| hit.id.clone()) else {
             return;
         };
+        // A sync took the thread out of memory after the search: Gmail lists it again
+        // in the results, if it still matches.
+        if self.palette_thread(&id).is_none() {
+            return self.open_results(window, cx);
+        }
         let text = finder.text.clone();
         let fetched = finder.fetched.get(&id).cloned();
         self.close_palette(window, cx);
@@ -1237,6 +1242,61 @@ mod tests {
             let fax = fax.read(cx);
             assert!(!fax.palette.is_open());
             assert!(fax.feedback.is_open());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_sync_below_the_palette_keeps_its_query_highlight_and_rows(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "halden");
+        wait(cx, DEBOUNCE + super::DEMO_DELAY);
+        keys(cx, window, "down");
+        let before = rows(cx, &fax);
+        assert_eq!(before.0[before.1], "contract");
+        // A new thread arrives at the top of the inbox, so each thread moves down.
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                let fixture = fax.fixture.as_mut().unwrap();
+                let mut thread = fixture.iter().find(|t| t.id == "contract").unwrap().clone();
+                thread.id = "new".into();
+                for message in &mut thread.messages {
+                    message.date += 1;
+                    message.subject = "A new thread".into();
+                }
+                fixture.insert(0, thread);
+                fax.sync(cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(crate::ui::tests::ids(fax.read(cx))[0], "new"));
+        assert_eq!(rows(cx, &fax), before);
+        assert_eq!(field(cx, &fax).0, "halden");
+        keys(cx, window, "enter");
+        cx.read(|cx| assert_eq!(fax.read(cx).selected.as_deref(), Some("contract")));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_thread_that_left_memory_opens_the_results(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "halden");
+        keys(cx, window, "down");
+        assert_eq!(rows(cx, &fax).0[1], "contract");
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, _| {
+                fax.threads.retain(|t| t.id != "contract");
+                fax.store.remove("contract");
+            })
+        })
+        .unwrap();
+        keys(cx, window, "enter");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!fax.palette.is_open());
+            assert!(fax.view == View::Search("halden".into()));
+            assert!(fax.palette.pin.is_none());
         });
     }
 

@@ -46,6 +46,7 @@ mod labels;
 pub(crate) mod later;
 mod local_search;
 mod palette;
+mod poll;
 mod profile;
 mod respond;
 pub mod scenes;
@@ -373,6 +374,8 @@ pub struct Fax {
     outbox: Vec<String>,
     drafts: drafts::Drafts,
     scheduled: scheduled::Scheduled,
+    /// The check for new mail. See `poll`.
+    poll: poll::Poll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -406,6 +409,9 @@ impl Fax {
             cx.observe(&reply, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, window, cx| {
                 theme::apply(window.appearance(), cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.window_activated(window.is_window_active(), cx);
             }),
         ];
         let mut this = Self {
@@ -473,6 +479,7 @@ impl Fax {
             outbox: Vec::new(),
             drafts: drafts::Drafts::default(),
             scheduled: scheduled::Scheduled::default(),
+            poll: poll::Poll::new(window.is_window_active()),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -530,6 +537,7 @@ impl Fax {
             self.contacts.set(saved).ok();
         }
         self.sync(cx);
+        self.start_poll(cx);
         self.load_aliases(gmail.clone(), cx);
         self.load_photo(gmail, cx);
         self.drafts.undo_send = crate::config::undo_send_seconds();
@@ -677,6 +685,7 @@ impl Fax {
         self.cache = TriageStore::default();
         self.smart = smart::Smart::default();
         self.gmail = None;
+        self.poll.stop();
         self.clear_drafts();
         self.clear_schedule();
         self.me.clear();
@@ -4200,14 +4209,14 @@ mod tests {
         .unwrap();
     }
 
-    fn listed(id: &str, history_id: &str) -> ThreadRef {
+    pub(super) fn listed(id: &str, history_id: &str) -> ThreadRef {
         ThreadRef {
             id: id.into(),
             history_id: history_id.into(),
         }
     }
 
-    fn fetched(id: &str, history_id: &str, full: bool) -> Fetched {
+    pub(super) fn fetched(id: &str, history_id: &str, full: bool) -> Fetched {
         let mut thread = thread(id);
         if !full {
             thread.messages[0].body.clear();
@@ -4466,7 +4475,7 @@ mod tests {
     }
 
     /// The id of the sync that runs.
-    fn run(fax: &Fax) -> u64 {
+    pub(super) fn run(fax: &Fax) -> u64 {
         fax.run.as_ref().expect("a sync runs").id
     }
 
@@ -4475,7 +4484,7 @@ mod tests {
         fax.run.as_ref().unwrap().wanted.clone().unwrap_or_default()
     }
 
-    fn refs(ids: &[&str]) -> Vec<ThreadRef> {
+    pub(super) fn refs(ids: &[&str]) -> Vec<ThreadRef> {
         ids.iter().map(|id| listed(id, "1")).collect()
     }
 
@@ -6244,16 +6253,16 @@ mod tests {
         .unwrap();
     }
 
-    fn names(range: std::ops::Range<usize>) -> Vec<String> {
+    pub(super) fn names(range: std::ops::Range<usize>) -> Vec<String> {
         range.map(|n| format!("t{n:03}")).collect()
     }
 
-    fn refs_of(ids: &[String]) -> Vec<ThreadRef> {
+    pub(super) fn refs_of(ids: &[String]) -> Vec<ThreadRef> {
         ids.iter().map(|id| listed(id, "1")).collect()
     }
 
     /// Give the sync that runs the data of each thread that it wants.
-    fn fetch_all(fax: &mut Fax, session: &Arc<Gmail>, cx: &mut gpui_kit::Context<Fax>) {
+    pub(super) fn fetch_all(fax: &mut Fax, session: &Arc<Gmail>, cx: &mut gpui_kit::Context<Fax>) {
         while fax.run.as_ref().is_some_and(|run| run.wanted.is_some()) {
             let piece = fax.piece();
             let arrived = piece.iter().map(|(id, _)| fetched(id, "1", false)).collect();
