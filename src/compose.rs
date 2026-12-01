@@ -1719,6 +1719,26 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn backspace_and_left_edit_the_to_and_subject_fields(cx: &mut TestAppContext) {
+        let (window, composer, _) = open(cx, None);
+        input(cx, window, "ann");
+        press(cx, window, "backspace");
+        press(cx, window, "left");
+        input(cx, window, "X");
+        let subject = cx.read(|cx| composer.read(cx).subject.clone());
+        step(cx, window, |window, cx| subject.update(cx, |subject, cx| subject.focus(window, cx)));
+        input(cx, window, "Hello");
+        press(cx, window, "backspace");
+        press(cx, window, "left");
+        input(cx, window, "X");
+        cx.read(|cx| {
+            let composer = composer.read(cx);
+            assert_eq!(composer.fields[Field::To as usize].input.read(cx).value(), "aXn");
+            assert_eq!(composer.subject.read(cx).value(), "HelXl");
+        });
+    }
+
     /// One UI step in its own update, so events reach the subscribers
     /// before the test looks at them.
     fn step<R>(

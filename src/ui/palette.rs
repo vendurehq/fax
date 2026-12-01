@@ -984,6 +984,20 @@ mod tests {
         cx.read(|cx| assert!(!fax.read(cx).palette.is_open()));
     }
 
+    fn query(cx: &mut TestAppContext, fax: &Entity<Fax>) -> String {
+        cx.read(|cx| fax.read(cx).palette.open.as_ref().unwrap().input.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    fn backspace_and_left_edit_the_query(cx: &mut TestAppContext) {
+        let (window, fax) = demo(cx);
+        keys(cx, window, "cmd-k");
+        typed(cx, window, "halden");
+        keys(cx, window, "backspace left");
+        typed(cx, window, "X");
+        assert_eq!(query(cx, &fax), "haldXe");
+    }
+
     #[gpui_kit::test]
     fn enter_opens_a_thread_of_the_view_in_place(cx: &mut TestAppContext) {
         let (window, fax) = demo(cx);
