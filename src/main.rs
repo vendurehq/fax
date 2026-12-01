@@ -56,10 +56,7 @@ fn demo_args() -> Option<Demo> {
             "--light" => light = true,
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--scenes" => {
-                scenes::SCENES
-                    .iter()
-                    .chain(scenes::CHECKS)
-                    .for_each(|scene| println!("{}", scene.name));
+                scenes::all().for_each(|scene| println!("{}\t{}", scene.name, scene.about));
                 std::process::exit(0);
             }
             _ => {}

@@ -14,7 +14,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --offline --quiet --manifest-path "$root/Cargo.toml" || exit 1
 bin="$root/target/debug/fax-mail"
 scenes="$*"
-[ -z "$scenes" ] && scenes=$("$bin" --scenes | grep '^check-')
+[ -z "$scenes" ] && scenes=$("$bin" --scenes | cut -f1 | grep '^check-')
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
