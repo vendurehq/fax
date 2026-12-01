@@ -101,6 +101,10 @@ pub enum Step {
     Setup,
     /// Remove the Jev key of demo mode. Demo mode starts with a key in the keychain.
     JevOff,
+    /// Turn on the sync of smart filters, with records of another Mac in memory:
+    /// `on` (in sync), `remote` (a change waits), `conflict` (both Macs changed
+    /// "Trips") or `fork` (two records after the same record).
+    Sync(&'static str),
     /// Set the name and the address of the account, as the sync and the load of
     /// the send-as addresses do. An empty name is an account without a name.
     Profile(&'static str, &'static str),
@@ -660,6 +664,35 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "smart-hide-editor",
         steps: &[Filters, Filter(3), Press("shift-m")],
+    },
+    Scene {
+        name: "smart-gmail-filter",
+        steps: &[Filters, Filter(3), Press("shift-m"), Press("cmd-shift-g")],
+    },
+    // Sync of smart filters across Macs (`⇧Y`).
+    Scene {
+        name: "smart-sync-off",
+        steps: &[Filters, Press("shift-y")],
+    },
+    Scene {
+        name: "smart-sync-waiting",
+        steps: &[Filters, Sync("remote")],
+    },
+    Scene {
+        name: "smart-sync-review",
+        steps: &[Filters, Sync("remote"), Press("shift-y"), Press("enter")],
+    },
+    Scene {
+        name: "smart-sync-conflict",
+        steps: &[Filters, Sync("conflict"), Press("shift-y"), Press("enter")],
+    },
+    Scene {
+        name: "smart-sync-unclear",
+        steps: &[Filters, Sync("fork"), Press("shift-y"), Press("enter")],
+    },
+    Scene {
+        name: "smart-sync-turn-off",
+        steps: &[Filters, Sync("on"), Press("shift-y"), Press("t")],
     },
     // Profile: the account at the top left of the sidebar.
     Scene {
@@ -2167,6 +2200,10 @@ fn play(
         })?,
         JevOff => this.update(cx, |fax, cx| {
             fax.setup.demo_key = None;
+            cx.notify();
+        })?,
+        Sync(kind) => this.update(cx, |fax, cx| {
+            fax.demo_sync(kind, cx);
             cx.notify();
         })?,
         Profile(name, me) => this.update(cx, |fax, cx| {

@@ -536,6 +536,20 @@ impl Fax {
     }
 
     fn saved(&mut self, id: u64, message: Outgoing, result: Result<Outcome>, cx: &mut Context<Self>) {
+        // A token without the scopes of Fax, or a revoked token, ends the session.
+        // Then no autosave tries again. A held message and a message to schedule are
+        // only in their job, so they keep the job and its usual error path.
+        if let Err(error) = &result
+            && let Some(end) = super::session_end(&format!("{error:#}"))
+            && self
+                .drafts
+                .jobs
+                .get(&id)
+                .is_none_or(|job| job.held.is_none() && !matches!(job.then, Then::Schedule(_)))
+        {
+            self.end_session(end, cx);
+            return self.set_status(error.to_string(), cx);
+        }
         let Some(job) = self.drafts.jobs.get_mut(&id) else {
             return;
         };
