@@ -404,6 +404,8 @@ mod tests {
             token: TOKEN,
             me: "",
             inline: &inline,
+            expanded: &Default::default(),
+            quotes: &Default::default(),
         };
         let page = document(&thread, false, |_| String::new(), &page);
         let urls = fax_urls(&page);

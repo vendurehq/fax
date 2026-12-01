@@ -10,10 +10,11 @@
 //! which the mail cannot know. JavaScript is off, so a click is a navigation
 //! that the app takes with `parse_link`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::attachments;
 use crate::gmail::{Message, Thread};
+use crate::mail_quote;
 
 /// The width of the content of the mail column, in points, without the
 /// side padding. The card of an HTML mail has this width.
@@ -81,6 +82,19 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .file svg { flex: none; width: 14px; height: 14px; color: var(--tertiary); }
 .fname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fsize { flex: none; color: var(--tertiary); font-size: 12px; }
+/* A message header. A click on it closes the message. A closed message is one row. */
+.who { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; color: inherit;
+  text-decoration: none; }
+.row { padding: 12px 0; }
+.intro { flex: 1; min-width: 0; color: var(--tertiary); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.clip { flex: none; display: flex; color: var(--tertiary); }
+.clip svg { width: 14px; height: 14px; }
+/* Shows or hides the quoted earlier message, as the reply box does. */
+.dots { display: inline-block; margin: 12px 0; padding: 0 6px; border-radius: 4px;
+  background: var(--muted); color: var(--tertiary); font-size: 11px; line-height: 16px;
+  letter-spacing: 1px; text-decoration: none; }
+.dots:hover { color: var(--secondary); }
 "#;
 
 /// The scheme of the links of the attachment rows.
@@ -104,6 +118,11 @@ pub struct Page<'a> {
     pub me: &'a str,
     /// The `data:` URLs of the inline images, by message id and Content-ID.
     pub inline: &'a HashMap<(String, String), String>,
+    /// The messages that show their body. The other messages show one row.
+    /// A thread with one message always shows it.
+    pub expanded: &'a HashSet<String>,
+    /// The messages that show their trailing quote.
+    pub quotes: &'a HashSet<String>,
 }
 
 /// The link of one row. Gmail ids have letters, digits and dots only, and
@@ -270,7 +289,70 @@ fn draft_link(id: &str, token: &str) -> String {
     )
 }
 
-fn message(message: &Message, date: &str, page: &Page) -> String {
+/// A link of the page: `fax:<token>/<kind>/<message id>`.
+fn page_link(token: &str, kind: &str, id: &str) -> String {
+    format!("fax:{}/{kind}/{}", escape(token), escape(id))
+}
+
+/// The HTML mail in a shadow root. A shadow root keeps the styles of one
+/// mail away from the next mail and from this page. The parser builds it
+/// without JavaScript.
+fn card(html: &str) -> String {
+    format!(
+        "<div class=\"html\"><div><template shadowrootmode=\"open\">\
+         <div style=\"padding:16px\">{html}</div></template></div></div>"
+    )
+}
+
+/// The body of an open message. A trailing quote is behind a control, and
+/// shows below it when the user opened it.
+fn body(message: &Message, page: &Page) -> String {
+    let html = message.html.as_ref().map(|html| mail_html(message, html, page.inline));
+    let start = match &html {
+        Some(html) => mail_quote::html_start(html, &message.subject),
+        None => mail_quote::text_start(&message.body, &message.subject),
+    };
+    let Some(start) = start else {
+        return match &html {
+            Some(html) => card(html),
+            None => format!("<div class=\"text\">{}</div>", escape(&message.body)),
+        };
+    };
+    let open = page.quotes.contains(&message.id);
+    let dots = format!(
+        "<div><a class=\"dots\" id=\"q-{}\" href=\"{}\" title=\"{}\">•••</a></div>",
+        escape(&message.id),
+        page_link(page.token, "quote", &message.id),
+        if open { "Hide quoted text" } else { "Show quoted text" },
+    );
+    let quote = match &html {
+        // The quote keeps the styles of the mail.
+        Some(html) if open => card(&format!("{}{}", mail_quote::styles(&html[..start]), &html[start..])),
+        None if open => format!("<div class=\"text\">{}</div>", escape(&message.body[start..])),
+        _ => String::new(),
+    };
+    let visible = match &html {
+        Some(html) => card(&html[..start]),
+        None => format!("<div class=\"text\">{}</div>", escape(message.body[..start].trim_end())),
+    };
+    format!("{visible}{dots}{quote}")
+}
+
+/// The start of the text of a message, without its quote, on one line.
+fn intro(message: &Message) -> String {
+    let end = mail_quote::text_start(&message.body, &message.subject).unwrap_or(message.body.len());
+    let text = message.body[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        message.snippet.clone()
+    } else {
+        text.chars().take(200).collect()
+    }
+}
+
+/// `open`: the message shows its body. `closable`: a click on its header
+/// closes it. The only open message of a thread does not close, so that
+/// the thread always shows a text.
+fn message(message: &Message, date: &str, page: &Page, open: bool, closable: bool) -> String {
     // A draft of Fax has no `From` header. Its author is the account owner,
     // and its header shows its recipients.
     let to = format!("To {}", message.to);
@@ -284,32 +366,53 @@ fn message(message: &Message, date: &str, page: &Page) -> String {
         &message.from_email
     };
     let initial = initial(name, &message.from_email);
-    let body = match &message.html {
-        // A shadow root keeps the styles of one mail away from the next
-        // mail and from this page. The parser builds it without JavaScript.
-        Some(html) => format!(
-            "<div class=\"html\"><div><template shadowrootmode=\"open\">\
-             <div style=\"padding:16px\">{}</div></template></div></div>",
-            mail_html(message, html, page.inline)
-        ),
-        None => format!("<div class=\"text\">{}</div>", escape(&message.body)),
+    let date = if message.is_draft() {
+        "<span class=\"draft\">Draft</span>".to_string()
+    } else {
+        escape(date)
     };
-    format!(
-        "<article><header><div class=\"avatar\">{}</div><div class=\"name\">{}</div>\
-         <div class=\"email\">{}</div><div class=\"date\">{}</div>{}</header>{body}{}</article>",
+    let id = escape(&message.id);
+    if !open {
+        let clip = if attachments::listed(message).is_empty() {
+            ""
+        } else {
+            "<span class=\"clip\" title=\"Attachments\"><svg viewBox=\"0 0 24 24\" fill=\"none\" \
+             stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\
+             <path d=\"m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 \
+             8.551a6 6 0 1 0 8.485 8.485l8.379-8.551\"/></svg></span>"
+        };
+        return format!(
+            "<article class=\"row\" id=\"m-{id}\"><a class=\"who\" href=\"{}\" title=\"Expand\">\
+             <div class=\"avatar\">{}</div><div class=\"name\">{}</div><div class=\"intro\">{}</div>\
+             {clip}<div class=\"date\">{date}</div></a></article>",
+            page_link(page.token, "expand", &message.id),
+            escape(&initial),
+            escape(if fax_draft { &to } else { name }),
+            escape(&intro(message)),
+        );
+    }
+    let who = format!(
+        "<div class=\"avatar\">{}</div><div class=\"name\">{}</div><div class=\"email\">{}</div>",
         escape(&initial),
         escape(if fax_draft { &to } else { name }),
         escape(&message.from_email),
-        if message.is_draft() {
-            "<span class=\"draft\">Draft</span>".to_string()
-        } else {
-            escape(date)
-        },
+    );
+    let who = if closable {
+        format!(
+            "<a class=\"who\" href=\"{}\" title=\"Collapse\">{who}</a>",
+            page_link(page.token, "collapse", &message.id)
+        )
+    } else {
+        format!("<div class=\"who\">{who}</div>")
+    };
+    format!(
+        "<article id=\"m-{id}\"><header>{who}<div class=\"date\">{date}</div>{}</header>{}{}</article>",
         if message.is_draft() {
             draft_link(&message.id, page.token)
         } else {
             answer_links(&message.id, page.token)
         },
+        body(message, page),
         files(message, page.token),
     )
 }
@@ -322,10 +425,13 @@ pub fn document(
     page: &Page,
 ) -> String {
     let image_sources = if images { "data: https:" } else { "data:" };
+    let single = thread.messages.len() == 1;
+    let open = |m: &Message| single || page.expanded.contains(&m.id);
+    let closable = thread.messages.iter().filter(|m| open(m)).count() > 1;
     let messages: String = thread
         .messages
         .iter()
-        .map(|m| message(m, &date(m.date), page))
+        .map(|m| message(m, &date(m.date), page, open(m), closable))
         .collect();
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
@@ -483,7 +589,100 @@ mod tests {
             inline: INLINE.get_or_init(|| {
                 HashMap::from([(("m".to_string(), "logo@x".to_string()), "data:image/png;base64,AA".to_string())])
             }),
+            expanded: Box::leak(Box::default()),
+            quotes: Box::leak(Box::default()),
         }
+    }
+
+    fn reply(id: &str, html: Option<&str>, body: &str) -> Message {
+        Message {
+            id: id.into(),
+            body: body.into(),
+            html: html.map(str::to_string),
+            subject: "Re: Plan".into(),
+            ..thread(None).messages.remove(0)
+        }
+    }
+
+    /// A thread of a mail and two replies with quotes.
+    fn replies() -> Thread {
+        let mut thread = thread(None);
+        thread.messages = vec![
+            reply("m0", None, "Can we meet on Friday?"),
+            reply("m1", None, "Yes, at ten.\n\nOn Mon, Ann wrote:\n> Can we meet on Friday?\n"),
+            reply(
+                "m",
+                Some("<p>Room 3B.</p><div class=\"gmail_quote\">On Tue, Alex wrote:<blockquote class=\"gmail_quote\">\
+                      <img src=\"cid:logo@x\">Yes, at ten.</blockquote></div>"),
+                "Room 3B.\n\nOn Tue, Alex wrote:\n> Yes, at ten.",
+            ),
+        ];
+        // The logo is an inline image of the quote only.
+        thread.messages[2].attachments = with_files("").messages[0].attachments[..1].to_vec();
+        thread
+    }
+
+    fn with_state<'a>(expanded: &[&str], quotes: &[&str]) -> Page<'a> {
+        let set = |ids: &[&str]| -> &'a HashSet<String> { Box::leak(Box::new(ids.iter().map(|id| id.to_string()).collect())) };
+        Page {
+            expanded: set(expanded),
+            quotes: set(quotes),
+            ..page()
+        }
+    }
+
+    #[test]
+    fn a_closed_message_is_one_row() {
+        let page = document(&replies(), false, |ms| format!("day {ms}"), &with_state(&["m"], &[]));
+        assert!(page.contains(&format!(
+            "<article class=\"row\" id=\"m-m1\"><a class=\"who\" href=\"fax:{TOKEN}/expand/m1\" title=\"Expand\">\
+             <div class=\"avatar\">A</div><div class=\"name\">Ann &lt;b&gt;Lee&lt;/b&gt;</div>\
+             <div class=\"intro\">Yes, at ten.</div><div class=\"date\">day 7</div></a></article>"
+        )));
+        // A closed message has no body and no answer links.
+        assert!(!page.contains("Can we meet on Friday?\n"));
+        assert!(!page.contains(&format!("fax:{TOKEN}/reply/m1")));
+        assert!(page.contains(&format!("fax:{TOKEN}/reply/m")));
+        // The only open message does not close.
+        assert!(page.contains("<div class=\"who\"><div class=\"avatar\">"));
+        assert!(!page.contains("/collapse/"));
+        let page = document(&replies(), false, |_| String::new(), &with_state(&["m1", "m"], &[]));
+        assert!(page.contains(&format!("<a class=\"who\" href=\"fax:{TOKEN}/collapse/m\" title=\"Collapse\">")));
+        // A thread with one message has no closed state.
+        let one = document(&thread(None), false, |_| String::new(), &with_state(&[], &[]));
+        assert!(one.contains("<div class=\"text\">") && !one.contains("/expand/"));
+    }
+
+    #[test]
+    fn the_trailing_quote_is_behind_a_control() {
+        let page = document(&replies(), false, |_| String::new(), &with_state(&["m1", "m"], &[]));
+        assert!(page.contains("<div class=\"text\">Yes, at ten.</div>"));
+        assert!(!page.contains("&gt; Can we meet"));
+        assert!(page.contains(&format!(
+            "<a class=\"dots\" id=\"q-m1\" href=\"fax:{TOKEN}/quote/m1\" title=\"Show quoted text\">•••</a>"
+        )));
+        assert!(page.contains("<p>Room 3B.</p></div></template>"));
+        // The inline image is only in the hidden quote: no image and no row.
+        assert!(!page.contains("data:image/png") && !page.contains("class=\"files\""));
+        let page = document(&replies(), false, |_| String::new(), &with_state(&["m1", "m"], &["m1", "m"]));
+        assert!(page.contains("title=\"Hide quoted text\">•••</a></div><div class=\"text\">On Mon, Ann wrote:\n&gt; Can we meet"));
+        assert!(page.contains("<div style=\"padding:16px\"><div class=\"gmail_quote\">On Tue, Alex wrote:"));
+        assert!(page.contains("<img src=\"data:image/png;base64,AA\">"));
+    }
+
+    #[test]
+    fn a_mail_cannot_forge_a_control() {
+        // The links of the mail have no token, so `ui::fold::parse_link`
+        // ignores them.
+        let hostile = "<a href=\"fax:guess/expand/m1\">x</a><a class=\"dots\" href=\"fax:/quote/m1\">•••</a>\
+                       <details open><summary>s</summary></details>";
+        let mut thread = replies();
+        thread.messages[2].html = Some(hostile.into());
+        let page = document(&thread, false, |_| String::new(), &with_state(&["m"], &[]));
+        // The controls of the page are outside the shadow root of the mail.
+        let mail = page.find(hostile).expect("the mail");
+        let end = page[mail..].find("</template>").unwrap() + mail;
+        assert!(!page[mail..end].contains(TOKEN));
     }
 
     fn with_files(html: &str) -> Thread {
