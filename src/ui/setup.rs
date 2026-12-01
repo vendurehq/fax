@@ -228,6 +228,15 @@ impl Fax {
         }
     }
 
+    /// `⌘,` and "Settings…" in the app menu. Not on the first setup screen.
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let on = self.gmail.is_some() || self.config.is_ok();
+        if on {
+            self.open_jev(window, cx);
+        }
+        on
+    }
+
     pub(super) fn open_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
             InputState::new(window, cx)

@@ -147,6 +147,15 @@ impl Fax {
         self.updates.state = State::Available { update, install };
     }
 
+    /// `⌘⇧U` and "Check for Updates…" in the app menu. Not on the setup screen.
+    pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) -> bool {
+        let on = self.gmail.is_some();
+        if on {
+            self.update_key(cx);
+        }
+        on
+    }
+
     /// `⌘⇧U`: install the update on offer, or open its release page when Fax
     /// cannot install it. After the install, restart. Else check now.
     pub(super) fn update_key(&mut self, cx: &mut Context<Self>) {

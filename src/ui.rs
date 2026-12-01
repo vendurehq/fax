@@ -2269,24 +2269,6 @@ impl Fax {
 
     // ---- keyboard ----
 
-    /// `⌘⇧U` and "Check for Updates…" in the app menu. Not on the setup screen.
-    fn check_for_updates(&mut self, cx: &mut Context<Self>) -> bool {
-        let on = self.gmail.is_some();
-        if on {
-            self.update_key(cx);
-        }
-        on
-    }
-
-    /// `⌘,` and "Settings…" in the app menu. Not on the first setup screen.
-    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let on = self.gmail.is_some() || self.config.is_ok();
-        if on {
-            self.open_jev(window, cx);
-        }
-        on
-    }
-
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
