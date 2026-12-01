@@ -18,6 +18,7 @@ use crate::net::{self, Tally};
 use crate::oauth::Auth;
 
 pub mod drafts;
+mod photo;
 
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const UPLOAD_API: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
@@ -1988,6 +1989,16 @@ mod tests {
         assert!(!headers.contains("\r\nBcc:"));
         let (_, parsed) = parse_address(headers.lines().next().unwrap().strip_prefix("From: ").unwrap());
         assert_eq!(parsed, "team@example.com");
+    }
+
+    #[test]
+    fn gives_no_name_when_the_primary_address_has_none() {
+        let name = |send_as: Value| {
+            primary_alias(&parse_aliases(&send_as)).map(|a| a.name.clone()).unwrap_or_default()
+        };
+        assert_eq!(name(json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true, "displayName": "  "}]})), "");
+        assert_eq!(name(json!({"sendAs": [{"sendAsEmail": "a@example.com", "isPrimary": true}]})), "");
+        assert_eq!(name(json!({"sendAs": [{"sendAsEmail": "b@example.com", "displayName": "Alias"}]})), "");
     }
 
     /// A `threads.get` answer with `format=metadata`: no body, no parts.

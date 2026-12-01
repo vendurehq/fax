@@ -18,7 +18,11 @@ use crate::net;
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Read, label, archive and send. It does not permit permanent deletion.
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+/// `userinfo.profile` gives the photo of the account.
+const SCOPE: &str =
+    "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/userinfo.profile";
+/// The scope of the photo. A sign-in from before it was in `SCOPE` does not have it.
+pub const PROFILE_SCOPE: &str = "https://www.googleapis.com/auth/userinfo.profile";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The keychain entry of the refresh token. A test build has none, so that no test
@@ -45,6 +49,9 @@ struct TokenResponse {
     access_token: String,
     expires_in: u64,
     refresh_token: Option<String>,
+    /// The granted scopes, separated by spaces.
+    #[serde(default)]
+    scope: String,
 }
 
 pub struct Login {
@@ -158,6 +165,8 @@ pub struct Auth {
     config: Config,
     refresh_token: String,
     access: Mutex<Option<(String, Instant)>>,
+    /// The scopes of the last access token.
+    scope: Mutex<String>,
 }
 
 impl Auth {
@@ -166,6 +175,7 @@ impl Auth {
             config,
             refresh_token,
             access: Mutex::new(None),
+            scope: Mutex::default(),
         }
     }
 
@@ -192,8 +202,19 @@ impl Auth {
         // Refresh one minute early.
         let expires = Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60));
         *access = Some((tokens.access_token.clone(), expires));
+        *self.scope.lock().unwrap() = tokens.scope;
         Ok(tokens.access_token)
     }
+
+    /// True when the session has `scope`.
+    pub fn permits(&self, scope: &str) -> Result<bool> {
+        self.access_token()?;
+        Ok(granted(&self.scope.lock().unwrap(), scope))
+    }
+}
+
+fn granted(scopes: &str, scope: &str) -> bool {
+    scopes.split_whitespace().any(|granted| granted == scope)
 }
 
 #[cfg(test)]
@@ -204,5 +225,14 @@ mod tests {
         assert_eq!(super::stored_refresh_token(), None);
         // This deletes nothing.
         super::sign_out();
+    }
+
+    #[test]
+    fn an_old_sign_in_does_not_have_the_profile_scope() {
+        let old = "https://www.googleapis.com/auth/gmail.modify";
+        assert!(!super::granted(old, super::PROFILE_SCOPE));
+        assert!(!super::granted("", super::PROFILE_SCOPE));
+        let new = format!("{old} {}", super::PROFILE_SCOPE);
+        assert!(super::granted(&new, super::PROFILE_SCOPE));
     }
 }
