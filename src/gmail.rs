@@ -1118,17 +1118,15 @@ impl Gmail {
         }
     }
 
-    fn access_token(&self) -> Result<String> {
-        self.auth
-            .as_ref()
-            .context("Demo mode has no network")?
-            .access_token()
+    fn auth(&self) -> Result<&Auth> {
+        self.auth.as_ref().context("Demo mode has no network")
     }
 
     /// The token for a request that costs `call`. Waits first when background work is
-    /// over budget, or while a view loads.
+    /// over budget, or while a view loads. It reads the token after the wait, so that
+    /// a long wait does not make it old.
     fn start(&self, call: Call, tally: &Tally) -> Result<String> {
-        let token = self.access_token()?;
+        let auth = self.auth()?;
         loop {
             let wait = {
                 let (mut budget, now) = (self.budget.lock().unwrap(), Instant::now());
@@ -1143,7 +1141,7 @@ impl Gmail {
                     tally.budget(wait);
                     std::thread::sleep(wait);
                 }
-                None => return Ok(token),
+                None => return auth.access_token(),
             }
         }
     }

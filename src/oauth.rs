@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -185,10 +185,24 @@ impl Login {
     }
 }
 
+/// An access token. Its age comes from the wall clock: on macOS, `Instant` stops
+/// while the computer sleeps, but the token expires at Google.
+struct Access {
+    token: String,
+    issued: SystemTime,
+    lifetime: Duration,
+}
+
+/// True while a token from `issued` with `lifetime` is valid at `now`. If the clock
+/// went back, the age is not known, so the token is not valid.
+fn valid(issued: SystemTime, lifetime: Duration, now: SystemTime) -> bool {
+    now.duration_since(issued).is_ok_and(|age| age < lifetime)
+}
+
 pub struct Auth {
     config: Config,
     refresh_token: String,
-    access: Mutex<Option<(String, Instant)>>,
+    access: Mutex<Option<Access>>,
     /// The scopes of the last access token.
     scope: Mutex<String>,
 }
@@ -205,10 +219,13 @@ impl Auth {
 
     pub fn access_token(&self) -> Result<String> {
         let mut access = self.access.lock().unwrap();
-        if let Some((token, expires)) = access.as_ref()
-            && Instant::now() < *expires
+        if let Some(cached) = access.as_ref()
+            && valid(cached.issued, cached.lifetime, SystemTime::now())
         {
-            return Ok(token.clone());
+            return Ok(cached.token.clone());
+        }
+        if cfg!(test) {
+            bail!("A test build sends no request");
         }
         let response = net::agent().post(TOKEN_URL).send_form([
             ("grant_type", "refresh_token"),
@@ -225,8 +242,11 @@ impl Auth {
         };
         check_scope(tokens.scope.as_deref())?;
         // Refresh one minute early.
-        let expires = Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60));
-        *access = Some((tokens.access_token.clone(), expires));
+        *access = Some(Access {
+            token: tokens.access_token.clone(),
+            issued: SystemTime::now(),
+            lifetime: Duration::from_secs(tokens.expires_in.saturating_sub(60)),
+        });
         *self.scope.lock().unwrap() = tokens.scope.unwrap_or_default();
         Ok(tokens.access_token)
     }
@@ -278,6 +298,49 @@ mod tests {
         assert_eq!(super::stored_refresh_token(), None);
         // This deletes nothing.
         super::sign_out();
+    }
+
+    #[test]
+    fn a_token_expires_on_the_wall_clock() {
+        use std::time::{Duration, SystemTime};
+        let issued = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let hour = Duration::from_secs(3_540);
+        assert!(super::valid(issued, hour, issued));
+        assert!(super::valid(issued, hour, issued + Duration::from_secs(600)));
+        // The computer slept for two hours. The monotonic clock did not move, but the wall clock did.
+        assert!(!super::valid(issued, hour, issued + Duration::from_secs(7_200)));
+        // The clock went back. Fax cannot know the age of the token, so it gets a new one.
+        assert!(!super::valid(issued, hour, issued - Duration::from_secs(1)));
+    }
+
+    fn signed_in(token: &str, issued: std::time::SystemTime) -> super::Auth {
+        let config = crate::config::Config {
+            google_client_id: "client".into(),
+            google_client_secret: "secret".into(),
+            client_from: crate::config::KeySource::Keychain,
+            typesafe_api_key: None,
+            jev_key_from: None,
+        };
+        let auth = super::Auth::new(config, "refresh".into());
+        *auth.access.lock().unwrap() = Some(super::Access {
+            token: token.into(),
+            issued,
+            lifetime: std::time::Duration::from_secs(3_540),
+        });
+        auth
+    }
+
+    #[test]
+    fn a_token_from_before_a_sleep_is_not_used() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::now();
+        assert_eq!(signed_in("fresh", now).access_token().unwrap(), "fresh");
+        // A test build gets no new token, so the error shows that Fax asked for one.
+        let slept = signed_in("old", now - Duration::from_secs(7_200));
+        assert_eq!(
+            slept.access_token().unwrap_err().to_string(),
+            "A test build sends no request"
+        );
     }
 
     #[test]
