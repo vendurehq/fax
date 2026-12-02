@@ -1146,6 +1146,24 @@ impl Gmail {
         }
     }
 
+    /// `net::call` with the token of `start`. If Gmail refuses the token, the request
+    /// goes one more time with a new token.
+    fn send_request(
+        &self,
+        call: Call,
+        repeatable: bool,
+        tally: &Tally,
+        mut attempt: impl FnMut(&str) -> Result<net::Reply>,
+    ) -> Result<net::Reply> {
+        let token = self.start(call, tally)?;
+        let auth = self.auth()?;
+        net::authorized(
+            token.clone(),
+            || auth.renew(&token),
+            |token| net::call(repeatable, call.wait, tally, || attempt(token)),
+        )
+    }
+
     /// Background work waits until the result is dropped. A view load holds it.
     pub fn hold(self: &Arc<Self>) -> Hold {
         self.budget.lock().unwrap().held += 1;
@@ -1180,8 +1198,7 @@ impl Gmail {
         query: &[(&str, &str)],
         tally: &Tally,
     ) -> Result<T> {
-        let token = self.start(call, tally)?;
-        let reply = net::call(true, call.wait, tally, || {
+        let reply = self.send_request(call, true, tally, |token| {
             let mut request = net::agent()
                 .get(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
@@ -1209,8 +1226,7 @@ impl Gmail {
 
     fn post_with<T: DeserializeOwned>(&self, call: Call, path: &str, body: Value) -> Result<T> {
         let tally = Tally::default();
-        let token = self.start(call, &tally)?;
-        let reply = net::call(false, call.wait, &tally, || {
+        let reply = self.send_request(call, false, &tally, |token| {
             let request = net::agent()
                 .post(format!("{API}{path}"))
                 .header("Authorization", format!("Bearer {token}"));
@@ -1452,8 +1468,7 @@ impl Gmail {
     /// the body of the answer.
     fn patch_or_delete(&self, units: u32, path: &str, body: Option<Value>) -> Result<String> {
         let (call, tally) = (Call::now(units), Tally::default());
-        let token = self.start(call, &tally)?;
-        let reply = net::call(false, call.wait, &tally, || {
+        let reply = self.send_request(call, false, &tally, |token| {
             let (url, auth) = (format!("{API}{path}"), format!("Bearer {token}"));
             net::reply(match &body {
                 Some(body) => net::agent()
@@ -1590,8 +1605,7 @@ impl Gmail {
                 None => metadata["raw"] = raw,
             }
             let tally = Tally::default();
-            let token = self.start(call, &tally)?;
-            let reply = net::call(false, call.wait, &tally, || {
+            let reply = self.send_request(call, false, &tally, |token| {
                 let url = format!("{API}{path}");
                 let request = if put { net::agent().put(url) } else { net::agent().post(url) };
                 let request = request.header("Authorization", format!("Bearer {token}"));
@@ -1622,8 +1636,7 @@ impl Gmail {
     /// not repeated after a server error, as `post`.
     fn upload<T: DeserializeOwned>(&self, call: Call, put: bool, path: &str, body: Vec<u8>) -> Result<T> {
         let tally = Tally::default();
-        let token = self.start(call, &tally)?;
-        let reply = net::call(false, call.wait, &tally, || {
+        let reply = self.send_request(call, false, &tally, |token| {
             let url = format!("{UPLOAD_API}{path}");
             let request = if put { net::agent().put(url) } else { net::agent().post(url) };
             let request = request

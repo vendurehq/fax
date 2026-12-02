@@ -251,6 +251,17 @@ impl Auth {
         Ok(tokens.access_token)
     }
 
+    /// A new access token after Gmail refused `refused` (HTTP 401). If another
+    /// thread got a new token already, that token stays.
+    pub fn renew(&self, refused: &str) -> Result<String> {
+        let mut access = self.access.lock().unwrap();
+        if access.as_ref().is_some_and(|cached| cached.token == refused) {
+            *access = None;
+        }
+        drop(access);
+        self.access_token()
+    }
+
     /// True when the session has `scope`.
     pub fn permits(&self, scope: &str) -> Result<bool> {
         self.access_token()?;
@@ -341,6 +352,16 @@ mod tests {
             slept.access_token().unwrap_err().to_string(),
             "A test build sends no request"
         );
+    }
+
+    #[test]
+    fn a_refused_token_is_dropped() {
+        let auth = signed_in("refused", std::time::SystemTime::now());
+        assert!(auth.renew("refused").is_err());
+        assert!(auth.access.lock().unwrap().is_none());
+        // Another thread got a new token already. It stays.
+        let auth = signed_in("new", std::time::SystemTime::now());
+        assert_eq!(auth.renew("refused").unwrap(), "new");
     }
 
     #[test]
