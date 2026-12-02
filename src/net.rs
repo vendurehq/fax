@@ -147,6 +147,19 @@ impl std::fmt::Display for Unsure {
 
 impl std::error::Error for Unsure {}
 
+/// Gmail refused the access token (HTTP 401), so it did nothing. The text is the
+/// error of the answer.
+#[derive(Debug)]
+pub struct Unauthorized(pub String);
+
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unauthorized {}
+
 #[derive(Debug, PartialEq)]
 pub enum Retry {
     No,
@@ -242,6 +255,9 @@ fn retry(
         if (200..300).contains(&reply.status) {
             return Ok(reply);
         }
+        if reply.status == 401 {
+            return Err(Unauthorized(error_text(&reply)).into());
+        }
         let class = classify(reply.status, &reply.body);
         if class == Retry::NotAccepted {
             let reason = google_error(&reply.body)
@@ -298,6 +314,23 @@ pub fn call(
         std::thread::sleep,
         rand::random::<f64>,
     )
+}
+
+/// Send a request with `token`. If Gmail refuses the token, Gmail did nothing, so
+/// the request goes one more time with the token from `renew`. This is also correct
+/// for a request that must not repeat. A second refusal is the error.
+pub fn authorized(
+    token: String,
+    renew: impl FnOnce() -> Result<String>,
+    mut send: impl FnMut(&str) -> Result<Reply>,
+) -> Result<Reply> {
+    match send(&token) {
+        Err(error) if error.is::<Unauthorized>() => {
+            eprintln!("fax: gmail refused the access token, getting a new one");
+            send(&renew()?)
+        }
+        result => result,
+    }
 }
 
 /// Percent-encode everything except RFC 3986 unreserved characters.
@@ -676,6 +709,66 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!(waits, [Duration::from_secs(1)]);
+    }
+
+    #[test]
+    fn a_refused_token_gets_one_more_try_with_a_new_token() {
+        let invalid = google(401, "authError", "Invalid Credentials");
+        for repeatable in [true, false] {
+            let mut sent = Vec::new();
+            let mut renewed = 0;
+            let result = authorized(
+                "old".into(),
+                || {
+                    renewed += 1;
+                    Ok("new".into())
+                },
+                |token| {
+                    sent.push(if token == "old" { "old" } else { "new" });
+                    let status = if token == "old" { 401 } else { 200 };
+                    run(vec![reply_with(status, &invalid)], repeatable).0
+                },
+            );
+            assert_eq!(result.unwrap().status, 200);
+            assert_eq!((sent, renewed), (vec!["old", "new"], 1));
+        }
+        // A second 401 is the error. The text stays as before.
+        let mut tries = 0;
+        let result = authorized(
+            "old".into(),
+            || Ok("new".into()),
+            |_| {
+                tries += 1;
+                run(vec![reply_with(401, &invalid)], false).0
+            },
+        );
+        assert_eq!(tries, 2);
+        let error = result.err().unwrap();
+        assert_eq!(error.to_string(), "HTTP 401 authError: Invalid Credentials");
+        // Gmail refused the request, so it is not a request that may have run.
+        assert!(error.downcast::<Unsure>().is_err());
+        // A failed renewal is the error, and the request does not go again.
+        let mut tries = 0;
+        let result = authorized(
+            "old".into(),
+            || bail!("Google revoked the session. Sign in again."),
+            |_| {
+                tries += 1;
+                Err(Unauthorized("HTTP 401".into()).into())
+            },
+        );
+        assert_eq!(tries, 1);
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Google revoked the session. Sign in again."
+        );
+        // Other failures do not get a new token.
+        let result = authorized(
+            "old".into(),
+            || panic!("no new token"),
+            |_| Ok(reply_with(200, "{}")),
+        );
+        assert!(result.is_ok());
     }
 
     #[test]
