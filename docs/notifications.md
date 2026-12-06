@@ -2,13 +2,14 @@
 
 ## New mail
 
-When a sync of the inbox finds a new unread thread, macOS shows a notification with the sender and the subject, and plays the default notification sound. A click on the notification brings Fax to the front, opens the inbox and opens the thread.
+When a sync of the inbox finds new mail, macOS shows a notification with the sender and the subject of the newest message, and plays the default notification sound. New mail is a thread whose newest message is unread, is in the inbox, is not from you (no `SENT` label) and was not known to Fax before this sync. So a new thread and a reply in a thread that Fax knows both show a notification. A click on the notification brings Fax to the front, opens the inbox and opens the thread.
 
 - The first sync after the start shows no notification. That mail is not new.
-- A thread shows a notification once. A thread that the app knew before does not show one, also when it gets a new message.
-- There is no notification for a thread that is open, read, in Spam or in Trash, or whose newest message is from you.
+- A message shows a notification once. A label change or a read in another client is no new mail.
+- There is no notification for a thread that is open or in Spam or Trash.
+- A thread far down the list, below the first 50, has no message data in Fax. When it comes into the first 50 with a changed history id and an unread newest message from another person, Fax counts that message as new. A label change in another client on such an unread thread can thus show a notification.
 - There is no notification while the Fax window is active and shows the inbox.
-- When one sync finds more than 3 new threads, the first 3 show a notification each, and one more notification says how many others came. A click on it opens the inbox.
+- When one sync finds new mail in more than 3 threads, the first 3 show a notification each, and one more notification says how many others came. A click on it opens the inbox.
 - Fax asks macOS for the permission the first time it would show a notification, not at the start. If you deny it, Fax shows no error. The settings row (`⌘,`) then says `Off in macOS`. To change the permission, open **System Settings › Notifications › Fax**.
 - Fax checks for new mail each 60 seconds while the window is active and each 5 minutes while it is not (see [Sync and Gmail quota](sync-and-quota.md)). The check syncs the open view. So new inbox mail shows a notification only while the inbox (or one of its parts, such as Action required) is the open view.
 

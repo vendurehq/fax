@@ -29,7 +29,7 @@ Fax keeps the threads of your views with their bodies in `~/Library/Application 
 
 ## Notifications
 
-When **New mail** is on in the settings (`⌘,`) and you allowed notifications for Fax, Fax gives the sender name (or the address) and the subject of each new inbox thread to the notification system of macOS (`UNUserNotificationCenter`). That is the purpose of a notification. macOS can show it on the lock screen and keeps it in the Notification Center until you remove it. **System Settings › Notifications › Fax** sets where and how it shows, for example **Show previews: Never** or no lock screen. The badge on the Dock icon shows a count only. Fax sends no notification data to a service, and writes no sender or subject to its log. See [Notifications and the Dock badge](notifications.md).
+When **New mail** is on in the settings (`⌘,`) and you allowed notifications for Fax, Fax gives the sender name (or the address) and the subject of new inbox mail to the notification system of macOS (`UNUserNotificationCenter`). That is the purpose of a notification. macOS can show it on the lock screen and keeps it in the Notification Center until you remove it. **System Settings › Notifications › Fax** sets where and how it shows, for example **Show previews: Never** or no lock screen. The badge on the Dock icon shows a count only. Fax sends no notification data to a service, and writes no sender or subject to its log. See [Notifications and the Dock badge](notifications.md).
 
 ## Feedback
 

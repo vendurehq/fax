@@ -1,8 +1,8 @@
-//! New mail: a notification for each new unread inbox thread, and the count of
+//! New mail: a notification for each inbox thread with a new unread message, and the count of
 //! unread inbox threads on the Dock icon. `crate::notifications` makes the calls
 //! to macOS. This file decides what to show. See `docs/notifications.md`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -19,10 +19,19 @@ const SENT: &str = "SENT";
 /// count of the others.
 const SHOWN: usize = 3;
 
+/// What the app knows of the inbox.
+#[derive(Default)]
+struct Known {
+    /// The ids of the messages of the inbox threads that the app had data for.
+    messages: HashSet<String>,
+    /// The listed inbox threads that had no data, with their history ids.
+    listed: HashMap<String, String>,
+}
+
 pub(super) struct Notify {
-    /// The inbox threads that the app knows. `None` until the first inbox sync
-    /// of the session ends, so that the mail of the start shows no notification.
-    known: Option<HashSet<String>>,
+    /// What the app knows of the inbox. `None` until the first inbox sync of
+    /// the session ends, so that the mail of the start shows no notification.
+    known: Option<Known>,
     /// The setting "Notifications".
     pub(super) on: bool,
     /// The setting "Dock badge".
@@ -66,8 +75,9 @@ impl Notify {
     }
 }
 
-/// The threads that are new mail: in the inbox, not in `known`, unread, not open,
-/// not in Spam or Trash, and the newest message is not from the user.
+/// The threads with new mail: the newest message is not in `known`, is unread,
+/// is in the inbox and is not from the user (no `SENT`). The open thread and a
+/// thread in Spam or Trash have no new mail.
 fn fresh<'a>(
     threads: &'a [Thread],
     known: &HashSet<String>,
@@ -75,10 +85,12 @@ fn fresh<'a>(
 ) -> Vec<&'a Thread> {
     threads
         .iter()
-        .filter(|t| !known.contains(&t.id) && open != Some(t.id.as_str()))
-        .filter(|t| t.unread() && t.has_label(INBOX))
-        .filter(|t| !t.has_label(SPAM) && !t.has_label(TRASH))
-        .filter(|t| !t.last().label_ids.iter().any(|l| l == SENT))
+        .filter(|t| open != Some(t.id.as_str()) && !t.has_label(SPAM) && !t.has_label(TRASH))
+        .filter(|t| {
+            let last = t.last();
+            let has = |label: &str| last.label_ids.iter().any(|l| l == label);
+            !known.contains(&last.id) && last.unread && has(INBOX) && !has(SENT)
+        })
         .collect()
 }
 
@@ -111,7 +123,7 @@ fn notes(threads: &[&Thread]) -> Vec<Note> {
             id: MORE.into(),
             title: "Fax".into(),
             body: format!(
-                "{more} more new {} in the inbox",
+                "{more} more {} with new mail",
                 if more == 1 { "thread" } else { "threads" }
             ),
         });
@@ -121,7 +133,7 @@ fn notes(threads: &[&Thread]) -> Vec<Note> {
 
 impl Fax {
     /// Show a notification for the new mail in `threads`. `known` has the ids of
-    /// the inbox threads that the app knew before. Each sync that finds inbox
+    /// the messages that the app knew before. Each sync that finds inbox
     /// threads calls it. There is no notification while the setting is off, or
     /// while the window is active and shows the inbox.
     pub(super) fn notify_new_mail(
@@ -147,26 +159,49 @@ impl Fax {
         }
     }
 
-    /// A sync of the inbox ended. `top`: it listed from the top, so a thread
-    /// that the app did not know is new. A next page only adds known threads.
+    /// A sync of the inbox ended. `top`: it listed from the top, so a message
+    /// that the app did not know is new. A next page only adds known mail.
     pub(super) fn inbox_synced(&mut self, top: bool, cx: &mut Context<Self>) {
         if self.loaded != INBOX {
             return;
         }
+        let history: HashMap<String, String> = self
+            .listed
+            .iter()
+            .map(|r| (r.id.clone(), r.history_id.clone()))
+            .collect();
         let mut known = match self.notify.known.take() {
-            Some(known) if top => {
-                let new: Vec<Thread> = self
-                    .threads
-                    .iter()
-                    .filter(|t| !known.contains(&t.id))
-                    .cloned()
-                    .collect();
-                self.notify_new_mail(&new, &known, cx);
+            Some(mut known) => {
+                // A thread that the list had without data, and that did not change
+                // since then, has no new message.
+                for thread in &self.threads {
+                    if let Some(before) = known.listed.get(&thread.id)
+                        && history.get(&thread.id) == Some(before)
+                    {
+                        known.messages.extend(thread.messages.iter().map(|m| m.id.clone()));
+                    }
+                }
+                if top {
+                    let new: Vec<Thread> = self
+                        .threads
+                        .iter()
+                        .filter(|t| !known.messages.contains(&t.last().id))
+                        .cloned()
+                        .collect();
+                    self.notify_new_mail(&new, &known.messages, cx);
+                }
                 known
             }
-            known => known.unwrap_or_default(),
+            None => Known::default(),
         };
-        known.extend(self.listed.iter().map(|r| r.id.clone()));
+        let have: HashSet<&str> = self.threads.iter().map(|t| t.id.as_str()).collect();
+        for thread in &self.threads {
+            known.messages.extend(thread.messages.iter().map(|m| m.id.clone()));
+        }
+        known.listed = history
+            .into_iter()
+            .filter(|(id, _)| !have.contains(id.as_str()))
+            .collect();
         self.notify.known = Some(known);
     }
 
@@ -342,7 +377,7 @@ mod tests {
 
     use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-    use super::super::test_support::{inbox, refs, run, thread};
+    use super::super::test_support::{inbox, listed as listed_ref, names, run, thread};
     use super::super::{Fax, Kind, View};
     use super::{MORE, Note, fresh, notes};
     use crate::gmail::{Fetched, SPAM, TRASH, Thread};
@@ -378,7 +413,7 @@ mod tests {
             sent,
             archived,
         ];
-        let known: HashSet<String> = ["known".to_string()].into();
+        let known: HashSet<String> = ["known-1".to_string()].into();
         assert_eq!(ids(&fresh(&threads, &known, Some("open"))), ["new"]);
     }
 
@@ -409,8 +444,8 @@ mod tests {
         );
         assert_eq!(shown[2].id, "t3");
         assert_eq!(shown[3].id, MORE);
-        assert_eq!(shown[3].body, "2 more new threads in the inbox");
-        assert_eq!(notes(&all[..4])[3].body, "1 more new thread in the inbox");
+        assert_eq!(shown[3].body, "2 more threads with new mail");
+        assert_eq!(notes(&all[..4])[3].body, "1 more thread with new mail");
         assert_eq!(notes(&all[..3]).len(), 3);
         assert!(notes(&[]).is_empty());
     }
@@ -440,21 +475,117 @@ mod tests {
 
     /// A sync of the inbox that lists `ids`. The threads in `new` arrive unread.
     fn sync(fax: &mut Fax, listed: &[&str], new: &[&str], cx: &mut gpui_kit::Context<Fax>) {
+        let listed: Vec<(&str, &str)> = listed.iter().map(|id| (*id, "1")).collect();
+        let arrive = |id: &str| if new.contains(&id) { unread(id) } else { thread(id) };
+        sync_with(fax, &listed, &arrive, cx);
+    }
+
+    /// A sync of the inbox that lists each `(id, history id)`. A thread that the
+    /// app does not have with this history id arrives as `arrive` gives it.
+    fn sync_with(
+        fax: &mut Fax,
+        listed: &[(&str, &str)],
+        arrive: &dyn Fn(&str) -> Thread,
+        cx: &mut gpui_kit::Context<Fax>,
+    ) {
         let session = fax.gmail.clone().unwrap();
+        let history: std::collections::HashMap<&str, &str> = listed.iter().copied().collect();
         fax.sync(cx);
-        fax.take_list(run(fax), &session, Ok(refs(listed)), cx);
+        let refs = listed.iter().map(|(id, h)| listed_ref(id, h)).collect();
+        fax.take_list(run(fax), &session, Ok(refs), cx);
         while fax.run.as_ref().is_some_and(|run| run.wanted.is_some()) {
             let piece = fax.piece();
             let arrived = piece
                 .iter()
                 .map(|(id, _)| Fetched {
-                    thread: if new.contains(&id.as_str()) { unread(id) } else { thread(id) },
-                    history_id: "1".into(),
+                    thread: arrive(id),
+                    history_id: history[id.as_str()].into(),
                     full: false,
                 })
                 .collect();
             fax.take_piece(run(fax), &session, piece.len(), arrived, Ok(()), cx);
         }
+    }
+
+    /// `thread(id)` with a second message: `from` wrote it. With `SENT`, it is
+    /// from the user.
+    fn answered(id: &str, label: Option<&str>) -> Thread {
+        let mut thread = thread(id);
+        let mut reply = thread.messages[0].clone();
+        reply.id = format!("{id}-2");
+        reply.subject = format!("Re: Subject {id}");
+        reply.unread = label.is_none();
+        if let Some(label) = label {
+            reply.label_ids.push(label.into());
+        }
+        thread.messages.push(reply);
+        thread
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_in_a_known_thread_notifies(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            sync(fax, &["a", "b", "c"], &[], cx);
+            sync_with(fax, &[("a", "2"), ("b", "1"), ("c", "1")], &|id| answered(id, None), cx);
+            assert_eq!(sent(fax), ["a"]);
+            assert_eq!(fax.notify.sent[0].body, "Re: Subject a");
+            // The same reply does not notify again.
+            sync_with(fax, &[("a", "3"), ("b", "1"), ("c", "1")], &|id| answered(id, None), cx);
+            assert_eq!(sent(fax), ["a"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_thread_from_below_the_first_page_notifies_only_when_it_changed(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        let all = names(0..60);
+        let ids: Vec<&str> = all.iter().map(String::as_str).collect();
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            // The first page has data. The rows below it have none.
+            let first: Vec<(&str, &str)> = ids.iter().map(|id| (*id, "1")).collect();
+            sync_with(fax, &first, &unread, cx);
+            assert!(fax.threads.iter().all(|t| t.id != "t050"));
+            // Two threads left the inbox. "t050" and "t051" come into the first
+            // page. Only "t051" changed: it has a new message.
+            let moved: Vec<(&str, &str)> = ids[2..]
+                .iter()
+                .map(|id| (*id, if *id == "t051" { "2" } else { "1" }))
+                .collect();
+            let arrive = |id: &str| if id == "t051" { answered(id, None) } else { unread(id) };
+            sync_with(fax, &moved, &arrive, cx);
+            assert_eq!(sent(fax), ["t051"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_known_thread_without_a_new_message_does_not_notify(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            sync(fax, &["u", "a", "b", "c"], &["u"], cx);
+            // A label change gives "u" a new history id, with the same unread message.
+            sync_with(fax, &[("u", "2"), ("a", "1"), ("b", "1"), ("c", "1")], &unread, cx);
+            assert!(sent(fax).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_known_thread_whose_new_message_is_from_the_user_does_not_notify(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            sync(fax, &["u", "a", "b", "c"], &["u"], cx);
+            let reply = |id: &str| {
+                let mut thread = answered(id, Some("SENT"));
+                thread.messages[0].unread = true;
+                thread
+            };
+            sync_with(fax, &[("u", "2"), ("a", "1"), ("b", "1"), ("c", "1")], &reply, cx);
+            assert!(sent(fax).is_empty());
+        });
     }
 
     fn sent(fax: &Fax) -> Vec<String> {
