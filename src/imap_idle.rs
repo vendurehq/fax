@@ -181,9 +181,12 @@ impl<S: Read + Write, C: Fn() -> SystemTime> Conn<S, C> {
         }
     }
 
-    /// The next line without its CRLF and without the bytes of its literals, or `None`
-    /// after a read timeout.
+    /// The next line without its CRLF and without the bytes of its literals. `None`
+    /// when one read of the socket gave no complete line, for example after a read
+    /// timeout. Thus a slow server cannot stop the checks of the clock and of the
+    /// stop flag.
     fn read_line(&mut self) -> Result<Option<Vec<u8>>, End> {
+        let mut read = false;
         loop {
             if self.skip > 0 {
                 let skipped = self.skip.min(self.buf.len());
@@ -212,6 +215,10 @@ impl<S: Read + Write, C: Fn() -> SystemTime> Conn<S, C> {
             if self.skip == 0 && self.line.len() + self.buf.len() > MAX_LINE {
                 return Err(End::Lost("line"));
             }
+            if read {
+                return Ok(None);
+            }
+            read = true;
             let mut chunk = [0; 4096];
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err(End::Lost("closed")),
@@ -241,25 +248,26 @@ impl<S: Read + Write, C: Fn() -> SystemTime> Conn<S, C> {
     }
 
     /// Read until the tagged answer to `tag` or a continuation request. Each change
-    /// before it adds one to `changes`.
+    /// before it adds one to `changes`. Other lines do not extend the time limit.
     fn answer(&mut self, tag: &str, changes: &mut u32) -> Result<Answer, End> {
         let start = (self.clock)();
         loop {
-            match self.read_line()? {
-                None if since(start, (self.clock)()) >= ANSWER => return Err(End::Lost("timeout")),
-                None => {}
-                Some(line) if line.starts_with(b"+") => return Ok(Answer::Continue),
-                Some(line) => {
-                    if let Some(status) = status(&line, tag) {
-                        return Ok(Answer::Tagged(status));
-                    }
-                    if bye(&line) {
-                        return Err(End::Lost("bye"));
-                    }
-                    if change(&line) {
-                        *changes += 1;
-                    }
+            if let Some(line) = self.read_line()? {
+                if line.starts_with(b"+") {
+                    return Ok(Answer::Continue);
                 }
+                if let Some(status) = status(&line, tag) {
+                    return Ok(Answer::Tagged(status));
+                }
+                if bye(&line) {
+                    return Err(End::Lost("bye"));
+                }
+                if change(&line) {
+                    *changes += 1;
+                }
+            }
+            if since(start, (self.clock)()) >= ANSWER {
+                return Err(End::Lost("timeout"));
             }
         }
     }
@@ -463,7 +471,14 @@ pub fn run<S: Read + Write>(
         let mut left = wait;
         while !left.is_zero() && !stop.load(Ordering::Relaxed) {
             let step = left.min(Duration::from_secs(1));
+            let before = clock();
             sleep(step);
+            // The Mac slept during the wait. The network can be different now, so
+            // Fax connects again at once.
+            if since(before, clock()) > WOKE {
+                failures = 0;
+                break;
+            }
             left -= step;
         }
     }
@@ -493,11 +508,16 @@ pub fn connect() -> io::Result<Tls> {
         })
         .clone()
         .map_err(io::Error::other)?;
-    let address = (HOST, PORT)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::other("No address"))?;
-    let tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    // Try each address, because an IPv6 address can be first on a network without
+    // IPv6.
+    let mut tcp = Err(io::Error::other("No address"));
+    for address in (HOST, PORT).to_socket_addrs()? {
+        tcp = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT);
+        if tcp.is_ok() {
+            break;
+        }
+    }
+    let tcp = tcp?;
     tcp.set_read_timeout(Some(STEP))?;
     tcp.set_write_timeout(Some(ANSWER))?;
     let name = rustls::pki_types::ServerName::try_from(HOST).map_err(io::Error::other)?;
@@ -518,11 +538,15 @@ mod tests {
         Data(&'static [u8]),
         /// A read timeout. The clock goes on by this time.
         Timeout(Duration),
+        /// Bytes from the server after this time.
+        Late(Duration, &'static [u8]),
     }
-    use Step::{Data, Timeout};
+    use Step::{Data, Late, Timeout};
 
     thread_local! {
         static NOW: Cell<SystemTime> = Cell::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+        /// The Mac sleeps for this time during the next wait of the client.
+        static NAP: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     }
 
     fn now() -> SystemTime {
@@ -547,6 +571,11 @@ mod tests {
                 Some(Timeout(time)) => {
                     advance(time);
                     Err(ErrorKind::WouldBlock.into())
+                }
+                Some(Late(time, bytes)) => {
+                    advance(time);
+                    self.steps.push_front(Data(bytes));
+                    self.read(buf)
                 }
                 Some(Data(bytes)) => {
                     let read = bytes.len().min(buf.len());
@@ -645,7 +674,10 @@ mod tests {
             },
             &stop,
             now,
-            |time| sleeps.push(time),
+            |time| {
+                sleeps.push(time);
+                advance(time + NAP.take());
+            },
             |event| {
                 events.push(event);
                 let changes = events.iter().filter(|e| **e == Event::Change).count();
@@ -898,6 +930,45 @@ mod tests {
         }
         let outcome = play(&account, vec![vec![Data(b"* BYE go away\r\n")], silent], None);
         assert_eq!(outcome.events, [CONNECTING, CONNECTING, CONNECTING]);
+    }
+
+    #[test]
+    fn a_slow_line_does_not_stop_the_renewal_of_idle() {
+        let account = account(&["token"]);
+        let mut steps = vec![Data(GREETING), Data(b"f1 OK\r\n"), Data(b"f2 OK\r\n"), Data(b"+ idling\r\n")];
+        // One byte each 30 s, without the end of the line, for more than 10 minutes.
+        for _ in 0..25 {
+            steps.push(Late(STEP, b"x"));
+        }
+        let outcome = play(&account, vec![steps], None);
+        assert_eq!(outcome.sent[2..4], ["f3 IDLE", "DONE"]);
+        assert_eq!(outcome.events[..2], [ON, CONNECTING]);
+    }
+
+    #[test]
+    fn other_lines_do_not_extend_the_time_for_an_answer() {
+        let account = account(&["token"]);
+        let mut steps = vec![Data(GREETING), Data(b"f1 OK\r\n")];
+        // Untagged lines for 35 s, then the answer to EXAMINE.
+        for _ in 0..7 {
+            steps.push(Late(Duration::from_secs(5), b"* OK still here\r\n"));
+        }
+        steps.extend([Data(b"f2 OK\r\n"), Data(b"+ idling\r\n")]);
+        let outcome = play(&account, vec![steps], None);
+        assert!(!outcome.events.contains(&ON), "{:?}", outcome.events);
+        assert!(!outcome.sent.contains(&"f3 IDLE".to_string()));
+    }
+
+    #[test]
+    fn a_wake_during_the_wait_connects_again_at_once() {
+        let account = account(&["token"]);
+        let bad = || vec![Data(b"* BYE go away\r\n")];
+        NAP.set(Duration::from_secs(7_200));
+        let outcome = play(&account, vec![bad(), bad()], None);
+        // The first wait (2 s) ends after the sleep of the Mac. The failures start
+        // again, so the next wait is 2 s, not 4 s.
+        assert_eq!(outcome.sleeps.iter().map(Duration::as_secs).sum::<u64>(), 1 + 2);
+        assert_eq!(outcome.connects, 3);
     }
 
     #[test]
