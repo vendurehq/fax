@@ -7,7 +7,7 @@ use gpui_kit::{Context, Window};
 use super::Fax;
 use crate::compose::{Prefill, Recipient};
 
-const SCHEME: &str = "vendure-fax";
+const SCHEME: &str = "fax";
 const URL_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 8 * 1024;
 const FIELD_LIMIT: usize = 1024;
@@ -16,8 +16,10 @@ const REJECTED: &str = "Fax link rejected";
 const COMPOSER_OPEN: &str = "Close the composer";
 const DIALOG_OPEN: &str = "Close the dialog first";
 
+/// Only the authority form belongs to another app. Mail controls use
+/// `fax:<token>/…`.
 pub(super) fn handles(url: &str) -> bool {
-    url.split_once(':')
+    url.split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(SCHEME))
 }
 
@@ -39,9 +41,9 @@ fn parse(url: &str) -> Result<Action, &'static str> {
         return Err("syntax");
     }
     let rest = url
-        .split_once(':')
+        .split_once("://")
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(SCHEME))
-        .and_then(|(_, rest)| rest.strip_prefix("//"))
+        .map(|(_, rest)| rest)
         .ok_or("syntax")?;
     let (action, query) = rest.split_once('?').unwrap_or((rest, ""));
     let allowed: &[&str] = match action {
@@ -194,7 +196,7 @@ mod tests {
 
     #[test]
     fn decodes_once_and_keeps_plus() {
-        let Action::Compose(fields) = parse("vendure-fax://compose?to=anna+fax%40example.com,bob%40example.com&cc=cy@example.com&bcc=dee@example.com&subject=Test%20%2B+1&body=One%0ATwo%20%2520%20%C3%A9%26%3D%23").unwrap() else {
+        let Action::Compose(fields) = parse("fax://compose?to=anna+fax%40example.com,bob%40example.com&cc=cy@example.com&bcc=dee@example.com&subject=Test%20%2B+1&body=One%0ATwo%20%2520%20%C3%A9%26%3D%23").unwrap() else {
             panic!("expected compose");
         };
         assert_eq!(
@@ -210,11 +212,11 @@ mod tests {
         assert_eq!(fields.subject, "Test ++1");
         assert_eq!(fields.body, "One\nTwo %20 é&=#");
         assert_eq!(
-            parse("vendure-fax://compose"),
+            parse("fax://compose"),
             Ok(Action::Compose(Prefill::default()))
         );
         assert_eq!(
-            parse("VENDURE-FAX://search?%71=a+b"),
+            parse("FAX://search?%71=a+b"),
             Ok(Action::Search("a+b".into()))
         );
     }
@@ -244,16 +246,12 @@ mod tests {
             ("search?q=%20", "query"),
             ("search?q=a%0Ab", "control"),
         ] {
-            assert_eq!(
-                parse(&format!("vendure-fax://{tail}")),
-                Err(reason),
-                "{tail}"
-            );
+            assert_eq!(parse(&format!("fax://{tail}")), Err(reason), "{tail}");
         }
         for field in ["to", "cc", "bcc", "subject"] {
             for line_break in ["%0A", "%0D", "%E2%80%A8", "%E2%80%A9"] {
                 assert_eq!(
-                    parse(&format!("vendure-fax://compose?{field}=a{line_break}b")),
+                    parse(&format!("fax://compose?{field}=a{line_break}b")),
                     Err("control")
                 );
             }
@@ -271,7 +269,7 @@ mod tests {
             "x@example.com,y",
         ] {
             assert_eq!(
-                parse(&format!("vendure-fax://compose?to={address}")),
+                parse(&format!("fax://compose?to={address}")),
                 Err("address"),
                 "{address}"
             );
@@ -282,27 +280,16 @@ mod tests {
     fn bounds_encoded_and_decoded_sizes() {
         let subject = "x".repeat(FIELD_LIMIT);
         let body = "x".repeat(BODY_LIMIT);
-        assert!(
-            parse(&format!(
-                "vendure-fax://compose?subject={subject}&body={body}"
-            ))
-            .is_ok()
-        );
-        assert_eq!(
-            parse(&format!("vendure-fax://compose?body={body}x")),
-            Err("size")
-        );
+        assert!(parse(&format!("fax://compose?subject={subject}&body={body}")).is_ok());
+        assert_eq!(parse(&format!("fax://compose?body={body}x")), Err("size"));
         for field in ["subject", "to", "cc", "bcc"] {
             assert_eq!(
-                parse(&format!("vendure-fax://compose?{field}={subject}x")),
+                parse(&format!("fax://compose?{field}={subject}x")),
                 Err("size")
             );
         }
-        assert_eq!(
-            parse(&format!("vendure-fax://search?q={subject}x")),
-            Err("size")
-        );
-        let prefix = "vendure-fax://compose?body=";
+        assert_eq!(parse(&format!("fax://search?q={subject}x")), Err("size"));
+        let prefix = "fax://compose?body=";
         let n = URL_LIMIT - prefix.len();
         let body = format!("{}{}", "%78".repeat(n / 3), "x".repeat(n % 3));
         assert!(parse(&format!("{prefix}{body}")).is_ok());
@@ -327,7 +314,7 @@ mod tests {
                 fax.demo_drafts(false, cx);
             })
         });
-        let url = "vendure-fax://compose?to=anna%40example.com&cc=bob%40example.com&bcc=cy%40example.com&subject=Test+1&body=One%0ATwo";
+        let url = "fax://compose?to=anna%40example.com&cc=bob%40example.com&bcc=cy%40example.com&subject=Test+1&body=One%0ATwo";
         open(cx, window, &fax, url);
         let composer = cx.read(|cx| {
             let view = &fax.read(cx).compose.as_ref().unwrap().view;
@@ -342,8 +329,8 @@ mod tests {
             assert!(!view.read(cx).editor().read(cx).is_empty(cx));
             view.clone()
         });
-        open(cx, window, &fax, "vendure-fax://compose?subject=Other");
-        open(cx, window, &fax, "vendure-fax://search?q=Other");
+        open(cx, window, &fax, "fax://compose?subject=Other");
+        open(cx, window, &fax, "fax://search?q=Other");
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(10));
         cx.run_until_parked();
@@ -386,14 +373,14 @@ mod tests {
     #[gpui_kit::test]
     fn search_waits_for_return_and_rejection_preserves_the_field(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, false);
-        open(cx, window, &fax, "vendure-fax://search?q=from%3Aanna+tag");
+        open(cx, window, &fax, "fax://search?q=from%3Aanna+tag");
         cx.read(|cx| {
             let fax = fax.read(cx);
             assert!(fax.view == View::Inbox);
             assert!(fax.run.is_none());
             assert_eq!(fax.search.text(cx).as_deref(), Some("from:anna+tag"));
         });
-        open(cx, window, &fax, "vendure-fax://search?q=bad&file=test");
+        open(cx, window, &fax, "fax://search?q=bad&file=test");
         cx.read(|cx| {
             let fax = fax.read(cx);
             assert_eq!(fax.search.text(cx).as_deref(), Some("from:anna+tag"));
@@ -401,6 +388,49 @@ mod tests {
         });
         press(cx, window, "enter");
         cx.read(|cx| assert!(fax.read(cx).view == View::Search("from:anna+tag".into())));
+    }
+
+    #[test]
+    fn the_mail_view_blocks_action_links_and_keeps_tokenized_controls() {
+        use crate::ui::{navigate_mail, open_mail_link_outside};
+
+        for url in [
+            "fax://compose?to=x@example.com",
+            "fax://search?q=has%3Aattachment",
+            "FAX://compose?subject=Example",
+        ] {
+            // The navigation callback must deny the URL and skip mail controls.
+            assert!(!navigate_mail(url.into(), "data:page", |_| {
+                panic!("an action link reached the mail controls")
+            }));
+            // The new-window callback uses this allowlist before it denies.
+            assert!(!open_mail_link_outside(url));
+        }
+
+        let link = "fax:0123456789abcdef/reply-all/example";
+        let mut seen = None;
+        assert!(!navigate_mail(link.into(), "data:page", |url| seen = Some(url)));
+        assert_eq!(seen.as_deref(), Some(link));
+        assert!(!open_mail_link_outside(link));
+    }
+
+    #[gpui_kit::test]
+    fn app_open_ignores_mail_view_controls(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        open(cx, window, &fax, "fax:0123456789abcdef/reply-all/example");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(fax.status.is_empty());
+            assert!(fax.compose.is_none());
+            assert!(fax.search.text(cx).is_none());
+        });
+
+        open(cx, window, &fax, "fax://compose?subject=Example");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            let compose = fax.compose.as_ref().unwrap();
+            assert_eq!(compose.view.read(cx).recipients(cx).2, "Example");
+        });
     }
 
     #[gpui_kit::test]
@@ -417,8 +447,8 @@ mod tests {
                 });
             })
             .unwrap();
-            open(cx, window, &fax, "vendure-fax://compose?subject=Test");
-            open(cx, window, &fax, "vendure-fax://search?q=Test");
+            open(cx, window, &fax, "fax://compose?subject=Test");
+            open(cx, window, &fax, "fax://search?q=Test");
             cx.read(|cx| {
                 let fax = fax.read(cx);
                 assert!(fax.compose.is_none());

@@ -2808,37 +2808,47 @@ fn own_page(url: &str, loaded: &str) -> bool {
     !loaded.is_empty() && url.split('#').next() == Some(loaded)
 }
 
+fn open_mail_link_outside(url: &str) -> bool {
+    let external = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme));
+    // In a capture, the browser would take the focus.
+    if external && !cfg!(test) && !crate::focus_guard::in_capture() {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    external
+}
+
+fn navigate_mail(url: String, page: &str, on_link: impl FnOnce(String)) -> bool {
+    // A mail cannot invoke an action through the app URL handler.
+    if external::handles(&url) {
+        return false;
+    }
+    if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
+        on_link(url);
+        return false;
+    }
+    // A link or refresh in a mail cannot load a different page.
+    !open_mail_link_outside(&url) && own_page(&url, page)
+}
+
 fn mail_web_view(
     page: Rc<RefCell<String>>,
     on_link: impl Fn(String, bool) + 'static,
 ) -> WebViewBuilder<'static> {
-    fn open_outside(url: &str) -> bool {
-        let external = ["http://", "https://", "mailto:"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme));
-        // In a capture, the browser would take the focus.
-        if external && !crate::focus_guard::in_capture() {
-            let _ = std::process::Command::new("open").arg(url).spawn();
-        }
-        external
-    }
     WebViewBuilder::new()
         .with_javascript_disabled()
         // A store that is not saved: an image host gets no cookie of an
         // earlier session, and none of the editor.
         .with_incognito(true)
         .with_navigation_handler(move |url| {
-            if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
+            navigate_mail(url, &page.borrow(), |url| {
                 // The page has no script, so the modifiers come from AppKit.
                 on_link(url, crate::quick_look::command_down());
-                return false;
-            }
-            // Each other URL, such as `data:`, `about:` or `file:` from a link
-            // or a meta refresh of a mail, does not load.
-            !open_outside(&url) && own_page(&url, &page.borrow())
+            })
         })
         .with_new_window_req_handler(|url, _| {
-            open_outside(&url);
+            open_mail_link_outside(&url);
             NewWindowResponse::Deny
         })
 }

@@ -80,7 +80,7 @@ cat > "$app/Contents/Info.plist" <<EOF
         <dict>
             <key>CFBundleURLName</key><string>$bundle_id.actions</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
-            <key>CFBundleURLSchemes</key><array><string>vendure-fax</string></array>
+            <key>CFBundleURLSchemes</key><array><string>fax</string></array>
         </dict>
     </array>
     <key>CFBundleDocumentTypes</key>

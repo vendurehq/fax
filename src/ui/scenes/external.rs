@@ -24,10 +24,10 @@ impl Act for Unedited {
 }
 
 const COMPOSE: &OpenUrl = &OpenUrl(concat!(
-    "vendure-fax://compose?to=anna%40example.com&cc=bob%40example.com",
+    "fax://compose?to=anna%40example.com&cc=bob%40example.com",
     "&bcc=cy%40example.com&subject=Test%20%2B%201&body=One%0ATwo"
 ));
-const SEARCH: &OpenUrl = &OpenUrl("vendure-fax://search?q=has%3Aattachment");
+const SEARCH: &OpenUrl = &OpenUrl("fax://search?q=has%3Aattachment");
 
 pub const SCENES: &[Scene] = &[
     Scene {
@@ -43,7 +43,7 @@ pub const SCENES: &[Scene] = &[
     Scene {
         name: "url-rejected",
         about: "A Fax link with an unsupported parameter was rejected",
-        steps: &[Do(&OpenUrl("vendure-fax://compose?attachment=example.txt"))],
+        steps: &[Do(&OpenUrl("fax://compose?attachment=example.txt"))],
     },
     Scene {
         name: "url-compose-busy",
@@ -55,7 +55,7 @@ pub const SCENES: &[Scene] = &[
         about: "A Fax link fills plain text without an edit event",
         steps: &[
             Do(&OpenUrl(concat!(
-                "vendure-fax://compose?body=One%0A%0ATwo%20%2A%2Abold%2A%2A",
+                "fax://compose?body=One%0A%0ATwo%20%2A%2Abold%2A%2A",
                 "%20%3Cb%3Ex%3C%2Fb%3E%20%3Cimg%20src%3D%22https%3A%2F%2Fexample.com%2Fimage.png%22%3E"
             ))),
             Expect(concat!(
