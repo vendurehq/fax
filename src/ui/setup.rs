@@ -253,6 +253,7 @@ impl Fax {
         }
         self.setup._events.push(events);
         self.setup.jev = Some(input);
+        self.check_blocked(cx);
         cx.notify();
     }
 
@@ -400,6 +401,7 @@ impl Fax {
             .child(body)
             .child(self.render_send_settings(p, cx))
             .child(self.render_image_settings(p, cx))
+            .child(self.render_notify_settings(p, cx))
             .child(self.render_local_mail_settings(p, cx))
             .child(self.render_setup_file_settings(p, cx))
             .child(self.render_update_settings(p, cx));

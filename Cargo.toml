@@ -9,6 +9,8 @@ repository = "https://github.com/vendurehq/fax"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
+# The completion handlers of the notification center.
+block2 = "0.6.2"
 chrono = "0.4.45"
 dirs = "7.0.0"
 # Updates: the archive of a release is a tar.gz file.
@@ -25,6 +27,9 @@ libc = "0.2.191"
 markdown = "1.0.0"
 # The screenshot of a scene reads the window number of its own window.
 objc2 = "0.6.5"
+# Notifications for new mail and the Dock badge. GPUI already builds these crates.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 rand = "0.10.4"
 raw-window-handle = "0.6.2"
 # The local mail store. `bundled` builds SQLite from source, so the app needs no system library.

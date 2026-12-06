@@ -47,6 +47,7 @@ mod labels;
 mod local_mail;
 pub(crate) mod later;
 mod local_search;
+mod notify;
 mod palette;
 mod poll;
 mod profile;
@@ -386,6 +387,8 @@ pub struct Fax {
     poll: poll::Poll,
     /// The threads with bodies on disk. See `local_mail`.
     local: local_mail::LocalMail,
+    /// Notifications for new mail and the Dock badge. See `notify`.
+    notify: notify::Notify,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -423,6 +426,7 @@ impl Fax {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activated(window.is_window_active(), cx);
             }),
+            cx.observe_self(|this, _| this.update_badge()),
         ];
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -491,6 +495,7 @@ impl Fax {
             scheduled: scheduled::Scheduled::default(),
             poll: poll::Poll::new(window.is_window_active()),
             local: local_mail::LocalMail::default(),
+            notify: notify::Notify::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -554,6 +559,7 @@ impl Fax {
         self.load_photo(gmail, cx);
         self.drafts.undo_send = crate::config::undo_send_seconds();
         self.show_images = crate::config::shows_images();
+        self.notify = notify::Notify::load();
         self.drafts.held = crate::hold::Records::load();
         self.unsent_at_start(cx);
         self.load_schedule(cx);
@@ -706,6 +712,7 @@ impl Fax {
         self.smart = smart::Smart::default();
         self.gmail = None;
         self.poll.stop();
+        self.notify.forget();
         self.clear_drafts();
         self.clear_schedule();
         self.me.clear();
@@ -1308,6 +1315,7 @@ impl Fax {
             if !run.fill {
                 let now = chrono::Local::now().format("%H:%M");
                 self.set_status(format!("Synced {now}"), cx);
+                self.inbox_synced(run.page.is_none(), cx);
                 self.start_caching(cx);
             }
             self.load_near(cx);
