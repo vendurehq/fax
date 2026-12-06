@@ -1899,6 +1899,7 @@ impl Fax {
         }
         // The text of the reply box saves as a draft before the box resets.
         self.close_reply(cx);
+        self.end_preview(cx);
         self.selected = Some(id.to_string());
         self.open_from_disk(id);
         self.images = self.show_images;
@@ -2536,7 +2537,7 @@ impl Fax {
             return self.close_labels(window, cx);
         }
         if self.files.picker.is_some() {
-            return self.close_files(window, cx);
+            return self.escape_files(window, cx);
         }
         if self.search.is_open() {
             return self.close_search(window, cx);

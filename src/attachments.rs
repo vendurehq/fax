@@ -1,5 +1,5 @@
 //! Attachments of incoming mail: file names, the list of a message, `cid:`
-//! images, and the files that "Open" and "Save" write.
+//! images, and the files that "Open", "Save" and the preview write.
 //!
 //! A file name from a mail is hostile input. It is never a path: `safe_name`
 //! removes directory parts, control characters and leading dots, and
@@ -509,6 +509,39 @@ pub fn save_dir(demo: bool) -> Result<PathBuf> {
     dirs::download_dir().context("No Downloads folder")
 }
 
+/// The directory where a preview writes its file for the Quick Look panel:
+/// private to the user, in the temporary directory of macOS. Demo mode writes
+/// into `fax-demo`. A test build and a capture have none, because a capture
+/// shows no panel.
+pub fn preview_dir(demo: bool) -> Result<PathBuf> {
+    if cfg!(test) {
+        bail!("A test build shows no previews");
+    }
+    if crate::focus_guard::in_capture() {
+        bail!("A capture shows no previews");
+    }
+    let dir = preview_path(demo);
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn preview_path(demo: bool) -> PathBuf {
+    match demo {
+        true => std::env::temp_dir().join("fax-demo").join("Preview"),
+        false => std::env::temp_dir().join("fax-preview"),
+    }
+}
+
+/// Remove the files of the previews. The app calls it when it quits.
+pub fn remove_previews() {
+    if cfg!(test) {
+        return;
+    }
+    for demo in [false, true] {
+        let _ = fs::remove_dir_all(preview_path(demo));
+    }
+}
+
 fn private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -679,7 +712,24 @@ mod tests {
         assert!(open_dir().is_err());
         assert!(save_dir(false).is_err());
         assert!(save_dir(true).is_err());
+        assert!(preview_dir(false).is_err());
+        assert!(preview_dir(true).is_err());
         assert!(launch(Path::new("/tmp/x.pdf"), false).is_err());
+    }
+
+    #[test]
+    fn a_preview_file_is_private_and_has_a_safe_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("fax-test-{}", rand::random::<u64>()))
+            .join("fax-preview");
+        private_dir(&dir).unwrap();
+        let path = write_new(&dir, "../../.hidden report.pdf", b"data").unwrap();
+        assert_eq!(path, dir.join("hidden report.pdf"));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

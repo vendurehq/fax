@@ -1,14 +1,17 @@
 //! The attachments of the open thread: the rows in the mail page, the file
-//! picker (`v`), "Open" and "Save", and the inline `cid:` images.
+//! picker (`v`), "Open", "Save", the Quick Look preview and the inline
+//! `cid:` images.
 //!
 //! A row in the page is a link with the token of the page. A click on it is a
 //! navigation, which `mail_web_view` gives to `file_link`. The bytes load on a
 //! background thread and go to a file at once.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::base::async_util::{Sender, unbounded};
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -18,6 +21,7 @@ use super::actions::kbd;
 use crate::attachments::{self, MAX_IMAGE, MAX_IMAGES};
 use crate::gmail::{Attachment, Gmail, Thread};
 use crate::mail_html::{self, FileAction};
+use crate::quick_look::{self, Event};
 use crate::theme::{self, Palette};
 
 const ROWS: f32 = 8.;
@@ -35,6 +39,17 @@ pub(super) struct Files {
     /// The attachments whose bytes load, by message id and part id.
     pub(super) busy: HashMap<(String, String), FileAction>,
     pub(super) picker: Option<Picker>,
+    /// The file of the list that the Quick Look panel shows or loads.
+    pub(super) preview: Option<Preview>,
+    /// Where the panel sends its keys. See `quick_look_events`.
+    events: Option<Sender<Event>>,
+}
+
+pub(super) struct Preview {
+    /// The message id and the part id.
+    key: (String, String),
+    /// The file that the panel shows. `None` while the bytes load.
+    path: Option<PathBuf>,
 }
 
 pub(super) struct Picker {
@@ -179,6 +194,21 @@ impl Fax {
         }
     }
 
+    /// A scene shows a preview that loads. No request goes out.
+    pub(super) fn show_previewing(&mut self, name: &str, cx: &mut Context<Self>) {
+        let found = self.picker_files(cx).into_iter().position(|(_, a)| a.name == name);
+        let (Some(index), Some(picker)) = (found, &mut self.files.picker) else {
+            return;
+        };
+        picker.highlight = index;
+        let (message, attachment) = self.picker_files(cx).swap_remove(index);
+        self.files.preview = Some(Preview {
+            key: (message, attachment.part_id),
+            path: None,
+        });
+        cx.notify();
+    }
+
     // ---- inline images ----
 
     /// Load the inline images of the open thread once, when its bodies are
@@ -318,6 +348,7 @@ impl Fax {
     }
 
     pub(super) fn close_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_preview(cx);
         self.files.picker = None;
         self.focus.focus(window, cx);
         cx.notify();
@@ -329,8 +360,141 @@ impl Fax {
             && count > 0
         {
             picker.highlight = picker.highlight.saturating_add_signed(delta).min(count - 1);
+            let highlight = picker.highlight;
+            if self.files.preview.is_some() {
+                self.preview_file(highlight, cx);
+            }
             cx.notify();
         }
+    }
+
+    // ---- Quick Look ----
+
+    /// Space, or the preview button of a row: show file `index` of the list in
+    /// the Quick Look panel, or close the panel when it shows this file.
+    fn toggle_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+        let key = self
+            .picker_files(cx)
+            .get(index)
+            .map(|(message, attachment)| (message.clone(), attachment.part_id.clone()));
+        match &self.files.preview {
+            Some(preview) if Some(&preview.key) == key.as_ref() => self.end_preview(cx),
+            _ => self.preview_file(index, cx),
+        }
+    }
+
+    /// Show file `index` of the list in the Quick Look panel. The bytes load
+    /// as for "Open" (one `messages.attachments.get`, 20 units, unless they
+    /// came with the message) and go to a private file. The file of the last
+    /// preview goes away.
+    fn preview_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((message, attachment)) = self.picker_files(cx).get(index).cloned() else {
+            return;
+        };
+        let Some(gmail) = self.gmail.clone() else {
+            return;
+        };
+        if let Some(picker) = &mut self.files.picker {
+            picker.highlight = index;
+        }
+        let key = (message.clone(), attachment.part_id.clone());
+        if self.files.preview.as_ref().is_some_and(|p| p.key == key) {
+            return;
+        }
+        if let Some(path) = self.files.preview.take().and_then(|p| p.path) {
+            let _ = fs::remove_file(path);
+        }
+        self.files.preview = Some(Preview {
+            key: key.clone(),
+            path: None,
+        });
+        let events = self.quick_look_events(cx);
+        let demo = self.fixture.is_some();
+        cx.spawn(async move |this, cx| {
+            let session = gmail.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { write_preview(&gmail, &message, &attachment, demo) })
+                .await;
+            this.update(cx, |this, cx| {
+                // A sign-out, another file or the end of the preview came meanwhile.
+                let same = this.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, &session));
+                let preview = this
+                    .files
+                    .preview
+                    .as_mut()
+                    .filter(|p| same && p.key == key && p.path.is_none());
+                match (preview, result) {
+                    (Some(preview), Ok(path)) => {
+                        quick_look::show(&path, events);
+                        preview.path = Some(path);
+                    }
+                    (None, Ok(path)) => {
+                        let _ = fs::remove_file(path);
+                    }
+                    (Some(_), Err(error)) => {
+                        this.files.preview = None;
+                        this.set_status(format!("Not shown: {error}"), cx);
+                    }
+                    (None, Err(_)) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Close the panel and remove its file.
+    pub(super) fn end_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.files.preview.take() else {
+            return;
+        };
+        quick_look::close();
+        if let Some(path) = preview.path {
+            let _ = fs::remove_file(path);
+        }
+        cx.notify();
+    }
+
+    /// Escape ends the preview first, then closes the file list.
+    pub(super) fn escape_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files.preview.is_some() {
+            return self.end_preview(cx);
+        }
+        self.close_files(window, cx);
+    }
+
+    /// A key of the panel, when the panel is the key window, or its end.
+    pub(super) fn quick_look_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        if self.files.preview.is_none() {
+            return;
+        }
+        match event {
+            Event::Up => self.move_file_highlight(-1, cx),
+            Event::Down => self.move_file_highlight(1, cx),
+            Event::Close | Event::Closed => self.end_preview(cx),
+        }
+    }
+
+    /// The channel of the panel. The panel calls back outside GPUI, so its
+    /// events come to `quick_look_event` through a task.
+    fn quick_look_events(&mut self, cx: &mut Context<Self>) -> Sender<Event> {
+        if let Some(events) = &self.files.events {
+            return events.clone();
+        }
+        let (events, received) = unbounded();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = received.recv().await {
+                if this.update(cx, |this, cx| this.quick_look_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.files.events = Some(events.clone());
+        events
     }
 
     /// A dialog as the label picker. The web view is hidden while it shows.
@@ -340,6 +504,7 @@ impl Fax {
         let rows = files.iter().enumerate().map(|(index, (message, attachment))| {
             let key = (message.clone(), attachment.part_id.clone());
             let busy = self.files.busy.get(&key).copied();
+            let loading = self.files.preview.as_ref().is_some_and(|p| p.key == key && p.path.is_none());
             let (open_key, save_key) = (key.clone(), key);
             div()
                 .id(SharedString::from(format!("file-{}-{}", message, attachment.part_id)))
@@ -374,8 +539,21 @@ impl Fax {
                         .child(match busy {
                             Some(FileAction::Open) => "Opening…".to_string(),
                             Some(FileAction::Save) => "Saving…".to_string(),
+                            None if loading => "Loading…".to_string(),
                             None => attachments::size(attachment.size),
                         }),
+                )
+                .child(
+                    super::icon_button(
+                        SharedString::from(format!("preview-{}-{}", message, attachment.part_id)),
+                        if loading { "loader-circle" } else { "eye" },
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_preview(index, cx)
+                    }))
+                    .test_support(),
                 )
                 .child(
                     super::icon_button(
@@ -420,6 +598,7 @@ impl Fax {
             .border_color(p.border)
             .text_size(theme::TEXT_MINI)
             .text_color(p.text_tertiary)
+            .child(div().flex().items_center().gap(px(6.)).child("Preview").child(kbd("Space", p)))
             .child(div().flex().items_center().gap(px(6.)).child("Open").child(kbd("↵", p)))
             .child(
                 div()
@@ -442,6 +621,14 @@ impl Fax {
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_file_highlight(-1, cx)))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_file_highlight(1, cx)))
+            // Before the filter field: the filter takes no space.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "space" && !event.keystroke.modifiers.modified() {
+                    let highlight = this.files.picker.as_ref().map_or(0, |p| p.highlight);
+                    this.toggle_preview(highlight, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -515,10 +702,22 @@ fn write(
     Ok(path)
 }
 
+/// Load the bytes of a preview and write its file. Demo mode writes into
+/// `fax-demo`. A test build and a capture write nothing.
+fn write_preview(gmail: &Gmail, message: &str, attachment: &Attachment, demo: bool) -> anyhow::Result<PathBuf> {
+    // The directory first, so that a test build loads nothing.
+    let dir = attachments::preview_dir(demo)?;
+    let bytes = gmail.attachment(message, attachment)?;
+    attachments::write_new(&dir, &attachment.name, &bytes)
+}
+
 #[cfg(test)]
 mod tests {
     // No `use super::*`: it would bring in GPUI's `test` macro.
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use std::path::PathBuf;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext};
+    use super::Preview;
     use crate::ui::Fax;
     use crate::ui::test_support::{inbox, open, press};
 
@@ -596,5 +795,131 @@ mod tests {
         cx.read(|cx| assert!(fax.read(cx).files.picker.is_some()));
         press(cx, window, "escape");
         cx.read(|cx| assert!(fax.read(cx).files.picker.is_none()));
+    }
+
+    /// The file list of thread "b" with two files, and the id of their message.
+    fn file_list(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Fax>, String) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| fax.update(cx, |fax, _| with_attachments(fax, "b")));
+        open(cx, window, "b");
+        press(cx, window, "v");
+        let message = cx.read(|cx| fax.read(cx).selected_thread().unwrap().messages[0].id.clone());
+        (window, fax, message)
+    }
+
+    /// A file in a new temporary directory, as the panel of part `part` shows it.
+    fn shown(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>, message: &str, part: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fax-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.pdf");
+        std::fs::write(&path, b"data").unwrap();
+        let preview = Preview {
+            key: (message.into(), part.into()),
+            path: Some(path.clone()),
+        };
+        cx.update(|cx| fax.update(cx, |fax, _| fax.files.preview = Some(preview)));
+        path
+    }
+
+    fn previewed(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<String> {
+        cx.read(|cx| fax.read(cx).files.preview.as_ref().map(|p| p.key.1.clone()))
+    }
+
+    fn highlight(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> usize {
+        cx.read(|cx| fax.read(cx).files.picker.as_ref().unwrap().highlight)
+    }
+
+    #[gpui_kit::test]
+    fn space_previews_the_highlighted_file_and_types_no_space(cx: &mut TestAppContext) {
+        let (window, fax, _) = file_list(cx);
+        press(cx, window, "space");
+        assert_eq!(previewed(cx, &fax).as_deref(), Some("1"));
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.files.picker.as_ref().unwrap().input.read(cx).value(), "");
+            // The row shows the load until the file is there.
+            assert!(fax.files.preview.as_ref().unwrap().path.is_none());
+        });
+        // A test build writes no file and shows no panel.
+        cx.run_until_parked();
+        assert_eq!(previewed(cx, &fax), None);
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.status, "Not shown: A test build shows no previews");
+            assert!(fax.files.picker.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn space_and_escape_end_the_preview_and_remove_its_file(cx: &mut TestAppContext) {
+        let (window, fax, message) = file_list(cx);
+        let file = shown(cx, &fax, &message, "1");
+        press(cx, window, "space");
+        assert_eq!(previewed(cx, &fax), None);
+        assert!(!file.exists());
+        // Escape ends the preview first, then closes the list.
+        let file = shown(cx, &fax, &message, "1");
+        press(cx, window, "escape");
+        assert_eq!(previewed(cx, &fax), None);
+        assert!(!file.exists());
+        cx.read(|cx| assert!(fax.read(cx).files.picker.is_some()));
+        press(cx, window, "escape");
+        cx.read(|cx| assert!(fax.read(cx).files.picker.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_keys_of_the_panel_move_and_end_the_preview(cx: &mut TestAppContext) {
+        use crate::quick_look::Event;
+        let (window, fax, message) = file_list(cx);
+        let event = |cx: &mut TestAppContext, event: Event| {
+            cx.update(|cx| fax.update(cx, |fax, cx| fax.quick_look_event(event, cx)));
+        };
+        // Without a preview, the keys of the panel do nothing.
+        event(cx, Event::Down);
+        assert_eq!(highlight(cx, &fax), 0);
+        let first = shown(cx, &fax, &message, "1");
+        press(cx, window, "down");
+        assert_eq!(highlight(cx, &fax), 1);
+        assert_eq!(previewed(cx, &fax).as_deref(), Some("2"));
+        assert!(!first.exists());
+        event(cx, Event::Up);
+        assert_eq!(highlight(cx, &fax), 0);
+        assert_eq!(previewed(cx, &fax).as_deref(), Some("1"));
+        let file = shown(cx, &fax, &message, "1");
+        event(cx, Event::Closed);
+        assert_eq!(previewed(cx, &fax), None);
+        assert!(!file.exists());
+        let file = shown(cx, &fax, &message, "1");
+        event(cx, Event::Close);
+        assert!(!file.exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_preview_button_of_a_row_previews_its_file(cx: &mut TestAppContext) {
+        let (window, fax, message) = file_list(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("preview-{message}-2")), cx);
+        })
+        .unwrap();
+        assert_eq!(highlight(cx, &fax), 1);
+        assert_eq!(previewed(cx, &fax).as_deref(), Some("2"));
+    }
+
+    #[gpui_kit::test]
+    fn another_thread_and_a_closed_list_end_the_preview(cx: &mut TestAppContext) {
+        let (window, fax, message) = file_list(cx);
+        let file = shown(cx, &fax, &message, "1");
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.close_files(window, cx))
+        })
+        .unwrap();
+        assert!(!file.exists());
+        press(cx, window, "v");
+        let file = shown(cx, &fax, &message, "1");
+        cx.update_window(window, |_, window, cx| fax.update(cx, |fax, cx| fax.select("a", window, cx)))
+            .unwrap();
+        assert_eq!(previewed(cx, &fax), None);
+        assert!(!file.exists());
     }
 }
