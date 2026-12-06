@@ -141,6 +141,7 @@ impl Fax {
             _jev_events: events,
             scroll: ScrollHandle::new(),
         });
+        self.check_blocked(cx);
         cx.notify();
     }
 
