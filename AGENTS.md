@@ -42,7 +42,8 @@ The test `plays_each_scene` plays each scene headless. Run `cargo test` after yo
 ## Add a feature to the app
 
 - Put the code, the state and the tests of a feature in its file below `src/ui/`. The state is one field of `Fax`. Shared test helpers are in `src/ui/test_support.rs`. `src/ui/tests.rs` is only for sync, list, store and session.
-- A new dialog needs three lines in `src/ui.rs`: in `Fax::dialog_open` (the web views hide and `⌘K` does not open), in `escape` (the order is the priority) and in `render` (the last child is on top). Dialogs can show together, for example `⌘,` over another dialog, so there is no single overlay field.
+- A new dialog needs three lines in `src/ui.rs`: in `Fax::dialog_open` (the web views hide and `⌘K` does not open), in `escape` (the order is the priority) and in `render` (the last child is on top). Dialogs can show together, for example the setup file dialog over a label dialog, so there is no single overlay field.
+- A new setting is a row on the settings page (`src/ui/settings.rs`), not a dialog. Write a render function in the file of the feature that returns `settings::row(icon, title).help(…).control(…).render(p)`, and add one line to a `section` in `render_settings`. Add or change a scene that opens the page with `⌘,`. The `End` step of `src/ui/scenes/settings.rs` scrolls the page to its end.
 
 ## Check the editor
 
