@@ -28,7 +28,7 @@
 | `⇧R` / `⇧D` | Rename or delete the label of the open view |
 | `⇧F` | Filters |
 | `;` | Open each message of the thread, or close all but the newest |
-| `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
+| `v` | Attachments of the open thread. In the list, `Space` shows a file in Quick Look (`↑` / `↓` go to the next file, `Space` or `Esc` closes it), `↵` opens a file and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
 | `o` | While a notice about a message that was not sent shows: open the message, or Drafts. While the notice about a changed scheduled message shows: open the draft |
