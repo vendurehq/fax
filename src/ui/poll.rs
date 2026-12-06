@@ -1,7 +1,7 @@
 //! The check for new mail. Gmail push needs Cloud Pub/Sub and a server, and Fax has
 //! no server. So Fax asks Gmail at each tick for the history id of the mailbox
 //! (`users.getProfile`, 1 quota unit). A new id starts the sync of the open view, the
-//! same sync as the refresh button.
+//! same sync as the refresh button: a history sync when it can (see `history_sync`).
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -27,7 +27,7 @@ pub(super) struct Poll {
     /// The window is the active window.
     active: bool,
     /// The history id of the mailbox at the last check that started a sync.
-    history_id: String,
+    pub(super) history_id: String,
     /// Ticks since the last check.
     ticks: u32,
     /// A check waits for Gmail.
@@ -167,6 +167,7 @@ impl Fax {
         match result {
             Ok(id) => {
                 self.poll.failures = 0;
+                self.history.known = id.clone();
                 if id == self.poll.history_id || self.run.is_some() {
                     return;
                 }
