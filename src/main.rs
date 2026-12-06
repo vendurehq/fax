@@ -11,6 +11,7 @@ mod filters;
 mod focus_guard;
 mod gmail;
 mod hold;
+mod imap_idle;
 mod jev;
 mod key_log;
 mod mail_html;
