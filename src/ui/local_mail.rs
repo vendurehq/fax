@@ -221,6 +221,10 @@ impl Fax {
     /// Delete the store, and start an empty one while signed in. Signed out, it deletes
     /// the file that a sign-out kept. The bodies in memory stay.
     pub(super) fn clear_local_mail(&mut self, cx: &mut Context<Self>) {
+        // Signed out, the file can have offline changes of the last session.
+        if self.gmail.is_none() && !self.confirm_drop(cx) {
+            return;
+        }
         let mut result = self.end_local_mail(true);
         // Demo mode has its store in memory only.
         if self.fixture.is_none() {
@@ -229,6 +233,10 @@ impl Fax {
             } else {
                 result = result.and_then(|()| mail_store::delete_file());
             }
+        }
+        // The offline changes have no mail content, and they stay.
+        if self.gmail.is_some() {
+            self.keep_queue();
         }
         match result {
             Ok(()) => self.set_status("Local mail cleared", cx),

@@ -167,6 +167,7 @@ impl Fax {
         match result {
             Ok(id) => {
                 self.poll.failures = 0;
+                self.replay(cx);
                 self.history.known = id.clone();
                 if id == self.poll.history_id || self.run.is_some() {
                     return;

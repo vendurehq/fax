@@ -193,10 +193,11 @@ pub(super) enum Status {
 #[derive(Clone)]
 pub(super) struct Done {
     pub(super) thread: String,
+    pub(super) ops: Vec<Op>,
     pub(super) undo: Vec<Op>,
     /// The position in the list and the data of the thread before the action.
     pub(super) index: usize,
-    before: Thread,
+    pub(super) before: Thread,
     /// The meta entry before the action: `Some(bodies)`, or `None` for no entry.
     bodies: Option<bool>,
     /// The view in which the action took the thread out of the list.
@@ -208,6 +209,8 @@ pub(super) struct Done {
     selected: bool,
     /// The action moves the thread to Trash or Spam.
     throws_away: bool,
+    /// The id of the action in the offline queue, after its request did not reach Gmail.
+    pub(super) queued: Option<i64>,
 }
 
 pub(super) struct Notice {
@@ -271,6 +274,7 @@ impl Fax {
         let at = self.listed.iter().position(|r| r.id == id).unwrap_or(index);
         let done = Done {
             thread: id.to_string(),
+            ops: plan.ops.clone(),
             undo: plan.undo.clone(),
             index: at,
             before: self.threads[index].clone(),
@@ -281,6 +285,7 @@ impl Fax {
             leaves_inbox: plan.leaves_inbox,
             selected: self.selected.as_deref() == Some(id),
             throws_away: super::local_mail::throws_away(&plan.ops),
+            queued: None,
         };
         if plan.leaves_inbox {
             self.removed.lock().unwrap().insert(id.to_string());
@@ -362,8 +367,19 @@ impl Fax {
     }
 
     /// Send the requests. `action` is the action that they do, or `None` for an undo.
-    /// Demo mode sends nothing and keeps the change in the fixture data.
-    fn send_ops(&mut self, id: &str, ops: Vec<Op>, action: Option<u64>, cx: &mut Context<Self>) {
+    /// Demo mode sends nothing and keeps the change in the fixture data. A thread that
+    /// waits in the offline queue gets the requests at the end of the queue, so that
+    /// Gmail gets the changes in their order.
+    pub(super) fn send_ops(&mut self, id: &str, ops: Vec<Op>, action: Option<u64>, cx: &mut Context<Self>) {
+        if self.offline.waits(id) {
+            let before = action.and_then(|action| self.actions.get(&action)).map(|done| done.before.clone());
+            let queued = self.enqueue(id, &ops, before);
+            if let Some(done) = action.and_then(|action| self.actions.get_mut(&action)) {
+                done.status = Status::Done;
+                done.queued = queued;
+            }
+            return self.replay(cx);
+        }
         let (Some(gmail), false) = (self.gmail.clone(), self.config.is_err()) else {
             if let Some(done) = action.and_then(|action| self.actions.get_mut(&action)) {
                 done.status = Status::Done;
@@ -420,8 +436,22 @@ impl Fax {
                         self.actions.remove(&action);
                     }
                 }
+                // The connection works: send the changes that wait.
+                self.replay(cx);
             }
             Err(error) => {
+                let (id, ops, before) = (done.thread.clone(), done.ops.clone(), done.before.clone());
+                // Without a connection, the change stays and waits in the queue.
+                if !done.undone
+                    && let Some(queued) = self.queue_failed(&error, &id, &ops, Some(before))
+                {
+                    if current && let Some(done) = self.actions.get_mut(&action) {
+                        done.queued = Some(queued);
+                    } else {
+                        self.actions.remove(&action);
+                    }
+                    return cx.notify();
+                }
                 let done = self.actions.remove(&action).expect("the action exists");
                 if !done.undone {
                     self.revert(&done);
@@ -448,6 +478,10 @@ impl Fax {
         }
         self.stale(id);
         if let Err(error) = result {
+            // Without a connection, the undo waits in the queue.
+            if self.queue_failed(&error, id, ops, None).is_some() {
+                return cx.notify();
+            }
             // Gmail kept the action. Show it again as Gmail has it.
             self.edit(id, &undo_of(ops));
             // A thread without data loads again as Gmail has it.
@@ -512,8 +546,10 @@ impl Fax {
             Status::Running => done.clone(),
             Status::Done => self.actions.remove(&action).expect("the action exists"),
         };
+        // An action that waits in the offline queue leaves it, and nothing goes to Gmail.
+        let unqueued = done.queued.is_some_and(|queued| self.unqueue(queued));
         self.revert(&done);
-        if done.status == Status::Done {
+        if done.status == Status::Done && !unqueued {
             self.send_ops(&done.thread, done.undo.clone(), None, cx);
         }
         if done.selected && self.threads.iter().any(|t| t.id == done.thread) {
@@ -648,7 +684,7 @@ impl Fax {
 }
 
 /// The requests that reverse `ops`, as far as the local data needs it.
-fn undo_of(ops: &[Op]) -> Vec<Op> {
+pub(super) fn undo_of(ops: &[Op]) -> Vec<Op> {
     ops.iter()
         .rev()
         .map(|op| match op {

@@ -49,6 +49,7 @@ mod local_mail;
 pub(crate) mod later;
 mod local_search;
 mod notify;
+mod offline;
 mod palette;
 mod poll;
 mod profile;
@@ -398,6 +399,8 @@ pub struct Fax {
     history: history_sync::History,
     /// Notifications for new mail and the Dock badge. See `notify`.
     notify: notify::Notify,
+    /// The changes that wait for a connection. See `offline`.
+    offline: offline::Offline,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -511,6 +514,7 @@ impl Fax {
             local: local_mail::LocalMail::default(),
             history: history_sync::History::default(),
             notify: notify::Notify::default(),
+            offline: offline::Offline::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -565,6 +569,7 @@ impl Fax {
         self.smart.sync.state = crate::smart_sync::SyncState::load();
         self.open_local_mail(cx);
         self.show_stored(cx);
+        self.load_queue(cx);
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -767,6 +772,7 @@ impl Fax {
         self.search = search::Search::default();
         self.removed = Arc::default();
         self.history = history_sync::History::default();
+        self.offline = offline::Offline::default();
         self.set_status("", cx);
     }
 
@@ -955,6 +961,7 @@ impl Fax {
                     self.load_contacts(me.clone(), cx);
                     self.me = me;
                     self.account_known(cx);
+                    self.load_queue(cx);
                     if self.loaded == INBOX {
                         self.triage_unsorted(cx);
                     }
@@ -1347,6 +1354,7 @@ impl Fax {
                 self.set_status(format!("Synced {now}"), cx);
                 self.inbox_synced(run.page.is_none(), cx);
                 self.start_caching(cx);
+                self.replay(cx);
             }
             self.load_near(cx);
         }
@@ -1616,7 +1624,7 @@ impl Fax {
     }
 
     fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
-        self.threads = threads;
+        self.threads = self.overlay(threads);
         self.keep_selection();
         self.trim();
         self.triage = self
@@ -2080,6 +2088,8 @@ impl Fax {
             history_id,
             ..
         } = fetched;
+        // A queued change shows until Gmail has it.
+        self.offline.overlay_one(&mut thread);
         // The thread can leave the list while Gmail answers.
         let Some(slot) = self.threads.iter_mut().find(|t| t.id == thread.id) else {
             return;
@@ -3342,6 +3352,7 @@ impl Fax {
                     .child(self.render_label_nav(p, cx)),
             )
             .children(self.render_update(p, cx))
+            .children(self.render_offline(p))
             .child(
                 div()
                     .flex()
@@ -3376,8 +3387,11 @@ impl Fax {
                         "⇧F",
                     ))
                     .child(
-                        icon_button("sign-out", "log-out", p)
-                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                        icon_button("sign-out", "log-out", p).on_click(cx.listener(|this, _, _, cx| {
+                            if this.confirm_drop(cx) {
+                                this.sign_out(cx);
+                            }
+                        })),
                     ),
             )
     }
