@@ -7,11 +7,13 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::sound::{Sound, Sounds};
 use super::{Fax, INBOX, View, icon};
 use crate::config;
 use crate::gmail::{SPAM, TRASH, Thread};
+use crate::jev::Triage;
 use crate::notifications::{self, MORE, Note};
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 
 /// The label of a message that the user sent.
 const SENT: &str = "SENT";
@@ -36,6 +38,14 @@ pub(super) struct Notify {
     pub(super) on: bool,
     /// The setting "Dock badge".
     pub(super) badge: bool,
+    /// The setting "Only for Action required": new mail alerts only when Jev
+    /// puts it in "Action required". It has no effect while Jev is off.
+    pub(super) action_only: bool,
+    /// The new mail that waits for the answer of Jev: thread id and the id of
+    /// its newest message.
+    waiting: HashMap<String, String>,
+    /// The settings of the sounds. See `sound.rs`.
+    pub(super) sounds: Sounds,
     /// The count that the Dock shows. `None` before the first change.
     shown: Option<usize>,
     /// macOS blocks the notifications of Fax. The settings page asks macOS.
@@ -51,6 +61,9 @@ impl Default for Notify {
             known: None,
             on: true,
             badge: true,
+            action_only: false,
+            waiting: HashMap::new(),
+            sounds: Sounds::default(),
             shown: None,
             blocked: false,
             #[cfg(test)]
@@ -65,6 +78,8 @@ impl Notify {
         Self {
             on: config::notifies(),
             badge: config::shows_badge(),
+            action_only: config::notifies_action_only(),
+            sounds: Sounds::load(),
             ..Self::default()
         }
     }
@@ -72,6 +87,7 @@ impl Notify {
     /// A sign-out: the next account starts with a first sync again.
     pub(super) fn forget(&mut self) {
         self.known = None;
+        self.waiting.clear();
     }
 }
 
@@ -131,32 +147,128 @@ fn notes(threads: &[&Thread]) -> Vec<Note> {
     notes
 }
 
+/// A checkbox with a label, for a row of the settings page.
+pub(super) fn check(id: &'static str, label: &'static str, checked: bool, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .text_color(p.text_secondary)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(14.))
+                .rounded(px(4.))
+                .border_1()
+                .map(|check| {
+                    if checked {
+                        check
+                            .border_color(p.primary)
+                            .bg(p.primary)
+                            .child(icon("check", p.primary_text).size(px(10.)))
+                    } else {
+                        check.border_color(p.control_border).bg(p.panel)
+                    }
+                }),
+        )
+        .child(label)
+}
+
 impl Fax {
-    /// Show a notification for the new mail in `threads`. `known` has the ids of
-    /// the messages that the app knew before. Each sync that finds inbox
-    /// threads calls it. There is no notification while the setting is off, or
-    /// while the window is active and shows the inbox.
+    /// Alert for the new mail in `threads`. `known` has the ids of the messages
+    /// that the app knew before. Each sync that finds inbox threads calls it.
     pub(super) fn notify_new_mail(
         &mut self,
         threads: &[Thread],
         known: &HashSet<String>,
         cx: &mut Context<Self>,
     ) {
+        let fresh = fresh(threads, known, self.selected.as_deref());
+        let wanted = self.wanted(fresh);
+        self.alert(&wanted, cx);
+    }
+
+    /// The new mail that alerts now. With "Only for Action required" and Jev on,
+    /// only the mail that Jev puts in "Action required" alerts. Mail that Jev did
+    /// not sort yet waits for its answer (`jev_answered`). Jev sorts the inbox
+    /// only, so new mail that the sync of another view finds alerts at once.
+    fn wanted<'a>(&mut self, fresh: Vec<&'a Thread>) -> Vec<&'a Thread> {
+        if !self.notify.action_only || self.jev_key().is_none() {
+            return fresh;
+        }
+        let mut wanted = Vec::new();
+        for thread in fresh {
+            let last = &thread.last().id;
+            match self.cache.get(&thread.id, last) {
+                Some(triage) if triage.needs_action() => wanted.push(thread),
+                Some(_) => {}
+                None if self.loaded != INBOX => wanted.push(thread),
+                None => {
+                    self.notify.waiting.insert(thread.id.clone(), last.clone());
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Play the sound for new mail and show a notification for each thread.
+    /// There is no notification while the setting is off, or while the window
+    /// is active and shows the inbox. The sound plays also then.
+    fn alert(&mut self, threads: &[&Thread], cx: &mut Context<Self>) {
+        if threads.is_empty() {
+            return;
+        }
+        // One sound for each alert: with the sound of Fax, the notifications are silent.
+        let chime = self.notify.sounds.new_mail;
+        self.play(Sound::NewMail);
         let inbox_seen = self.poll.active() && self.loaded == INBOX;
         if !self.notify.on || inbox_seen {
             return;
         }
-        let notes = notes(&fresh(threads, known, self.selected.as_deref()));
-        if notes.is_empty() {
-            return;
-        }
+        let notes = notes(threads);
         #[cfg(test)]
         self.notify.sent.extend(notes.iter().cloned());
         // Demo mode shows no notification.
         if self.fixture.is_none() {
-            cx.background_spawn(async move { notifications::post(notes) })
+            cx.background_spawn(async move { notifications::post(notes, !chime) })
                 .detach();
         }
+    }
+
+    /// Jev answered for the newest message `message` of a thread: its triage, or
+    /// `None` after an error. New mail that waits for this answer alerts when Jev
+    /// puts it in "Action required", or when Jev failed. It must still be new
+    /// mail: unread, in the inbox and not open.
+    pub(super) fn jev_answered(
+        &mut self,
+        thread: &str,
+        message: &str,
+        triage: Option<Triage>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notify.waiting.get(thread).map(String::as_str) != Some(message) {
+            return;
+        }
+        self.notify.waiting.remove(thread);
+        if triage.is_some_and(|triage| !triage.needs_action()) {
+            return;
+        }
+        let Some(current) = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread && t.last().id == message)
+            .cloned()
+        else {
+            return;
+        };
+        let still = fresh(std::slice::from_ref(&current), &HashSet::new(), self.selected.as_deref());
+        self.alert(&still, cx);
     }
 
     /// New inbox mail that a history sync of another view found (`History::new_inbox`).
@@ -297,6 +409,16 @@ impl Fax {
         cx.notify();
     }
 
+    fn set_action_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.fixture.is_none()
+            && let Err(error) = config::save_notify_action_only(on)
+        {
+            return self.set_status(format!("Setting not saved: {error}"), cx);
+        }
+        self.notify.action_only = on;
+        cx.notify();
+    }
+
     fn set_badge(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.fixture.is_none()
             && let Err(error) = config::save_badge(on)
@@ -308,40 +430,11 @@ impl Fax {
     }
 
     /// The row "Notifications" of the settings page: one control for the
-    /// notifications and one for the Dock badge.
+    /// notifications and one for the Dock badge, and below them the control
+    /// "Only for Action required".
     pub(super) fn render_notify_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let (on, badge) = (self.notify.on, self.notify.badge);
-        let control = |id: &'static str, label: &'static str, checked: bool| {
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .text_color(p.text_secondary)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(14.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .map(|check| {
-                            if checked {
-                                check
-                                    .border_color(p.primary)
-                                    .bg(p.primary)
-                                    .child(icon("check", p.primary_text).size(px(10.)))
-                            } else {
-                                check.border_color(p.control_border).bg(p.panel)
-                            }
-                        }),
-                )
-                .child(label)
-        };
+        let (on, badge, action_only) = (self.notify.on, self.notify.badge, self.notify.action_only);
+        let control = |id: &'static str, label: &'static str, checked: bool| check(id, label, checked, p);
         let blocked = self.notify.blocked && on;
         let row = super::settings::row(if blocked { "bell-off" } else { "bell" }, "Notifications").control(
             div()
@@ -357,7 +450,27 @@ impl Fax {
                 ),
         );
         let row = if blocked { row.help("Off in macOS") } else { row };
-        row.render(p)
+        let jev_off = self.jev_key().is_none();
+        row.below(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    control("notify-action-only", "Only for Action required", action_only)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_action_only(!action_only, cx))),
+                )
+                .when(action_only && jev_off, |below| {
+                    below.child(
+                        div()
+                            .pl(px(20.))
+                            .text_size(theme::TEXT_MINI)
+                            .text_color(p.text_tertiary)
+                            .child("Jev is off, so all new mail notifies"),
+                    )
+                }),
+        )
+        .render(p)
     }
 }
 
@@ -369,9 +482,12 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
     use super::super::test_support::{inbox, listed as listed_ref, names, run, thread};
-    use super::super::{Fax, Kind, View};
+    use super::super::sound::Sound;
+    use super::super::{Asked, Change, Fax, Kind, View};
     use super::{MORE, Note, fresh, notes};
+    use crate::config::KeySource;
     use crate::gmail::{Fetched, SPAM, TRASH, Thread};
+    use crate::jev::{Category, Triage};
 
     fn unread(id: &str) -> Thread {
         let mut thread = thread(id);
@@ -683,19 +799,135 @@ mod tests {
         });
     }
 
+    /// The answer of Jev: in "Action required" or not.
+    fn triage(action: bool) -> Triage {
+        Triage {
+            action: if action { 0.9 } else { 0.1 },
+            category: Category::Update,
+        }
+    }
+
+    /// "Only for Action required" on, with Jev on or off.
+    fn action_only(fax: &mut Fax, jev: bool) {
+        fax.notify.action_only = true;
+        fax.config.as_mut().unwrap().jev_key_from = jev.then_some(KeySource::Keychain);
+    }
+
+    #[gpui_kit::test]
+    fn only_for_action_required_with_jev_off_notifies_all_new_mail(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            action_only(fax, false);
+            sync(fax, &["a", "b", "c"], &[], cx);
+            sync(fax, &["n", "a", "b", "c"], &["n"], cx);
+            assert_eq!(sent(fax), ["n"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn only_for_action_required_notifies_the_mail_that_jev_sorted_into_it(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            action_only(fax, true);
+            sync(fax, &["a", "b", "c"], &[], cx);
+            // Jev answered before the end of the sync.
+            fax.cache.insert("act", "act-1", triage(true));
+            fax.cache.insert("fyi", "fyi-1", triage(false));
+            sync(fax, &["act", "fyi", "a", "b", "c"], &["act", "fyi"], cx);
+            assert_eq!(sent(fax), ["act"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_mail_that_jev_did_not_sort_waits_for_its_answer(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.window_activated(false, cx);
+            action_only(fax, true);
+            sync(fax, &["a", "b", "c"], &[], cx);
+            sync(fax, &["x", "y", "z", "a", "b", "c"], &["x", "y", "z"], cx);
+            assert!(sent(fax).is_empty());
+            let session = fax.gmail.clone().unwrap();
+            let answer = |action: bool| {
+                Ok(Asked {
+                    triage: triage(action),
+                    revisions: Default::default(),
+                    answers: Default::default(),
+                    acted: Default::default(),
+                    done: Default::default(),
+                    change: Change { add: Vec::new(), remove: Vec::new() },
+                })
+            };
+            fax.triaged(&session, &unread("y"), answer(false), cx);
+            assert!(sent(fax).is_empty());
+            fax.triaged(&session, &unread("x"), answer(true), cx);
+            assert_eq!(sent(fax), ["x"]);
+            // When Jev fails, the mail notifies: the safe side.
+            fax.triaged(&session, &unread("z"), Err(anyhow::anyhow!("HTTP 500")), cx);
+            assert_eq!(sent(fax), ["x", "z"]);
+            // A second answer does not notify again.
+            fax.triaged(&session, &unread("x"), answer(true), cx);
+            assert_eq!(sent(fax), ["x", "z"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_for_mail_that_is_read_or_open_now_does_not_notify(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, window, cx| {
+            fax.window_activated(false, cx);
+            action_only(fax, true);
+            sync(fax, &["a", "b", "c"], &[], cx);
+            sync(fax, &["x", "y", "a", "b", "c"], &["x", "y"], cx);
+            fax.select("x", window, cx);
+            fax.jev_answered("x", "x-1", Some(triage(true)), cx);
+            // An answer for an older message of the thread.
+            fax.jev_answered("y", "y-0", Some(triage(true)), cx);
+            assert!(sent(fax).is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_new_mail_sound_plays_once_for_each_alert_and_follows_the_filter(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        with(cx, window, &fax, |fax, _, cx| {
+            fax.notify.sounds.new_mail = true;
+            sync(fax, &["a", "b", "c"], &[], cx);
+            assert!(fax.notify.sounds.played.is_empty());
+            // The window is active and shows the inbox: no notification, but the sound.
+            fax.window_activated(true, cx);
+            sync(fax, &["m", "n", "a", "b", "c"], &["m", "n"], cx);
+            assert!(sent(fax).is_empty());
+            assert_eq!(fax.notify.sounds.played, [Sound::NewMail]);
+            // Mail that Jev puts in another group plays no sound.
+            action_only(fax, true);
+            fax.cache.insert("o", "o-1", triage(false));
+            sync(fax, &["o", "m", "n", "a", "b", "c"], &["o"], cx);
+            assert_eq!(fax.notify.sounds.played, [Sound::NewMail]);
+            // Without a sync that finds new mail, there is no sound.
+            sync(fax, &["o", "m", "n", "a", "b", "c"], &[], cx);
+            assert_eq!(fax.notify.sounds.played, [Sound::NewMail]);
+        });
+    }
+
     #[gpui_kit::test]
     fn a_test_build_saves_no_setting(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, false);
         with(cx, window, &fax, |fax, _, cx| {
+            assert!(!fax.notify.action_only);
             fax.set_notify(false, cx);
             fax.set_badge(false, cx);
-            assert!(fax.notify.on && fax.notify.badge);
+            fax.set_action_only(true, cx);
+            assert!(fax.notify.on && fax.notify.badge && !fax.notify.action_only);
             assert!(fax.status.starts_with("Setting not saved"), "{}", fax.status);
             // Demo mode keeps the change in memory.
             fax.fixture = Some(Vec::new());
             fax.set_notify(false, cx);
             fax.set_badge(false, cx);
-            assert!(!fax.notify.on && !fax.notify.badge);
+            fax.set_action_only(true, cx);
+            assert!(!fax.notify.on && !fax.notify.badge && fax.notify.action_only);
         });
     }
 }

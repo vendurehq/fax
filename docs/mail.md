@@ -49,6 +49,10 @@ A view loads 50 threads first. When you scroll to 30 rows before the end of the 
 - **Inbox sections.** Jev sorts the first page of the inbox, the 50 newest threads, as before. The threads of later pages go to the section "Older", in the order of Gmail. So a scroll through old mail starts no Jev request.
 - **Actions.** Actions and Undo work on each row that has data, also far down the list. Undo puts a thread back in its place in the list. A page or a reload of rows does not change that place.
 
+## Empty inbox
+
+When a sync of the inbox ends without an error and lists no thread, the list shows **Inbox zero** in place of the rows. It stays while the next check for new mail runs, and goes away when new mail comes. It does not show while the first sync loads (the list shows loading rows), after a sync that failed (the error is in the status line), or in another view. An empty label view or search shows its own text.
+
 ## Mail rendering
 
 A WKWebView shows the mail of the open thread. Mail is untrusted, so the view has these rules:

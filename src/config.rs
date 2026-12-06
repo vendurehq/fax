@@ -52,6 +52,12 @@ struct File {
     notify_new_mail: Option<bool>,
     /// `false` removes the count of unread inbox threads from the Dock icon.
     dock_badge: Option<bool>,
+    /// `true` plays a sound for new mail. See `ui/sound.rs`.
+    sound_new_mail: Option<bool>,
+    /// `true` plays a sound when a message goes out.
+    sound_sent: Option<bool>,
+    /// `true` shows notifications only for the mail that Jev puts in "Action required".
+    notify_action_only: Option<bool>,
 }
 
 /// A secret in the keychain. Tests use a fake, so that no test reaches the
@@ -315,6 +321,52 @@ pub fn save_badge(on: bool) -> Result<()> {
     write_fields(&path(), &[("dock_badge", Some(on.into()))])
 }
 
+/// Whether new mail plays a sound. It is off when `config.json` does not turn it
+/// on. A test build reads no file of the user.
+pub fn sounds_new_mail() -> bool {
+    !cfg!(test) && read(&path()).sound_new_mail == Some(true)
+}
+
+/// Turn the sound for new mail on or off in `config.json`. A test build writes
+/// no file of the user.
+pub fn save_sound_new_mail(on: bool) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("sound_new_mail", Some(on.into()))])
+}
+
+/// Whether a sent message plays a sound. It is off when `config.json` does not
+/// turn it on. A test build reads no file of the user.
+pub fn sounds_sent() -> bool {
+    !cfg!(test) && read(&path()).sound_sent == Some(true)
+}
+
+/// Turn the sound for a sent message on or off in `config.json`. A test build
+/// writes no file of the user.
+pub fn save_sound_sent(on: bool) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("sound_sent", Some(on.into()))])
+}
+
+/// Whether only the mail that Jev puts in "Action required" shows a
+/// notification. It is off when `config.json` does not turn it on. A test build
+/// reads no file of the user.
+pub fn notifies_action_only() -> bool {
+    !cfg!(test) && read(&path()).notify_action_only == Some(true)
+}
+
+/// Turn the filter "Action required only" on or off in `config.json`. A test
+/// build writes no file of the user.
+pub fn save_notify_action_only(on: bool) -> Result<()> {
+    if cfg!(test) {
+        bail!("A test build writes no configuration");
+    }
+    write_fields(&path(), &[("notify_action_only", Some(on.into()))])
+}
+
 /// Write the client id, and remove a client secret of an older version.
 fn write_client(path: &Path, id: &str) -> Result<()> {
     write_fields(
@@ -413,6 +465,9 @@ mod tests {
             show_images: None,
             notify_new_mail: None,
             dock_badge: None,
+            sound_new_mail: None,
+            sound_sent: None,
+            notify_action_only: None,
         }
     }
 
@@ -797,6 +852,27 @@ mod tests {
     }
 
     #[test]
+    fn sounds_and_the_action_filter_are_off_unless_the_file_turns_them_on() {
+        let (dir, path) = temp_config();
+        let file = read(&path);
+        assert_eq!((file.sound_new_mail, file.sound_sent, file.notify_action_only), (None, None, None));
+        write_fields(&path, &[("dock_badge", Some(false.into()))]).unwrap();
+        write_fields(&path, &[("sound_new_mail", Some(true.into()))]).unwrap();
+        write_fields(&path, &[("sound_sent", Some(true.into()))]).unwrap();
+        write_fields(&path, &[("notify_action_only", Some(true.into()))]).unwrap();
+        let file = read(&path);
+        assert_eq!(
+            (file.sound_new_mail, file.sound_sent, file.notify_action_only),
+            (Some(true), Some(true), Some(true))
+        );
+        assert_eq!(file.dock_badge, Some(false));
+        write_fields(&path, &[("sound_sent", Some(false.into()))]).unwrap();
+        assert_eq!(read(&path).sound_sent, Some(false));
+        assert_eq!(read(&path).sound_new_mail, Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_test_build_writes_no_user_file_and_has_no_keychain() {
         assert!(save_show_images(false).is_err());
         assert!(shows_images());
@@ -804,6 +880,12 @@ mod tests {
         assert!(notifies());
         assert!(save_badge(false).is_err());
         assert!(shows_badge());
+        assert!(save_sound_new_mail(true).is_err());
+        assert!(!sounds_new_mail());
+        assert!(save_sound_sent(true).is_err());
+        assert!(!sounds_sent());
+        assert!(save_notify_action_only(true).is_err());
+        assert!(!notifies_action_only());
         assert!(save_update_check(false).is_err());
         assert!(checks_updates());
         assert!(save_undo_send(30).is_err());
