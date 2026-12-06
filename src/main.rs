@@ -20,6 +20,7 @@ mod markdown;
 mod menu;
 mod mime;
 mod net;
+mod notifications;
 mod oauth;
 mod panic_log;
 mod quick_look;
@@ -170,6 +171,19 @@ fn main() {
                 })
             })
             .expect("the window opens");
+            // A click on a notification for new mail. See `notifications`.
+            if let Some(clicks) = notifications::install() {
+                let fax = fax.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(id) = clicks.recv().await {
+                        let _ = window.update(cx, |_, window, cx| {
+                            cx.activate(true);
+                            fax.update(cx, |fax, cx| fax.open_notified(&id, window, cx))
+                        });
+                    }
+                })
+                .detach();
+            }
             cx.spawn(async move |cx| {
                 while let Ok(urls) = opened_urls.recv().await {
                     let _ = window.update(cx, |_, window, cx| {
