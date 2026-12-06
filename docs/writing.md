@@ -42,6 +42,18 @@ Each message of an open thread has reply, reply all and forward links next to it
 - **Quote.** The answer has the original below your signature, as Gmail sends it: an attribution line, a `gmail_quote` block quote in HTML and `> ` lines in the text part. The quote is closed. Click `•••` or press `⌘⇧O` to open it. You can edit it, or remove it with "Remove quote". `⌘⇧S` removes only the signature. The quote goes through the same clean step as pasted HTML and loses the styles of the original. Remote images in it do not load in the editor. The sent mail keeps their URL. A `cid:` image of the original that the mail view showed is in the quote, and goes with the answer as an inline part with its `Content-ID`. If you remove the image or the quote, the part is not sent.
 - **Partial thread.** While the bodies of the thread load, the composer says "Loading the original…" and does not send.
 
+## Templates
+
+A template is a text that you save once and insert into many messages. Press `⌘⇧T` in a new message or in the reply box, or click the page button next to the paperclip.
+
+- **Insert.** Type a part of the name to filter the list. Up and Down move the highlight. Enter or a click inserts the template at the caret, with its format. `⌘Z` removes it again. When the caret is in the signature or in the quote, the template goes at the end of your text. Escape closes the list, and the caret is in the text again.
+- **Save.** Choose **Save message as template**, the last row of the list. Type a name and press Enter. Fax saves your text as Markdown, without the signature and without the quote. The text in the filter is the first name. Two templates cannot have the same name.
+- **Rename and delete.** `⌘R` renames and `⌘D` deletes the highlighted template. The pencil and the trash button of the row do the same. Fax asks before it deletes a template. There is no Undo.
+- **No placeholders.** A template is fixed text. It has no fields that Fax fills in.
+- **Safe text.** A template goes into the editor through the clean step of pasted HTML. HTML in a template shows as text, and script in it does not run.
+- **On this Mac only.** The Gmail API has no method for templates. Fax keeps them in `~/Library/Application Support/fax/templates.json`, with mode 0600. Gmail web and the Gmail apps do not show them, and the templates of Gmail web do not show in Fax. Sign-out keeps the file. See [Privacy](privacy.md).
+- **Quota.** Templates make no request to Gmail.
+
 ## Drafts
 
 Fax saves each new message, each answer and the text of the reply box as a Gmail draft. Gmail web and the Gmail apps show the same drafts, and Fax shows the drafts that you wrote there.

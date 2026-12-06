@@ -28,6 +28,7 @@
 - Find a thread with `⌘K`: the mail in memory shows at once, and the results of Gmail follow.
 - Write a new message with `c`. Type Markdown for headings, lists, links and code, with your Gmail signature below.
 - Reply all with `a`, forward with `f`, and attach files with `⌘⇧A`.
+- Save a reply that you write often as a template, and insert it with `⌘⇧T`.
 - Describe a smart filter in plain words. Preview its matches before you turn on its label and other actions.
 - Select conversations with `x`, extend the range with `⇧J` or `⇧K`, then archive, star or label them together.
 - Open a thread without a wait. Fax keeps the mail of your views on this Mac and loads the bodies in the background. See [Privacy](docs/privacy.md#local-mail).
