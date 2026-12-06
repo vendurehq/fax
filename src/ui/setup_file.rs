@@ -667,7 +667,7 @@ impl Fax {
 }
 
 /// A button with a border, as "Check now" of the updates.
-fn button(
+pub(super) fn button(
     id: &'static str,
     label: &'static str,
     key: Option<&'static str>,

@@ -15,6 +15,7 @@ mod jev;
 mod key_log;
 mod mail_html;
 mod mail_quote;
+mod mail_store;
 mod markdown;
 mod menu;
 mod mime;

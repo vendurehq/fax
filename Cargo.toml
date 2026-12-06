@@ -27,6 +27,8 @@ markdown = "1.0.0"
 objc2 = "0.6.5"
 rand = "0.10.4"
 raw-window-handle = "0.6.2"
+# The local mail store. `bundled` builds SQLite from source, so the app needs no system library.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 # Updates: Ed25519 verification of a release. rustls already uses it.
 ring = "0.17.14"
 serde = { version = "1.0.229", features = ["derive"] }
