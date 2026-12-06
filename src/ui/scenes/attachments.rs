@@ -1,8 +1,8 @@
 //! Attachments: the rows below the mail, the file list (`v`), an inline
-//! `cid:` image, a save that loads, and the notice after a save. Files on an
-//! outgoing message: the chips in the composer and in the reply box, a
-//! forward whose files load, the limit of Gmail, and the inline image of a
-//! quote. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and
+//! `cid:` image, a save that loads, a preview that loads, and the notice
+//! after a save. Files on an outgoing message: the chips in the composer and
+//! in the reply box, a forward whose files load, the limit of Gmail, and the
+//! inline image of a quote. In demo mode, `⌘⇧A` attaches two fixture files from `demo.rs` and
 //! opens no panel, and a save writes into `fax-demo/Downloads` in the
 //! temporary folder, not into `~/Downloads`.
 
@@ -27,6 +27,16 @@ impl Act for Busy {
             }),
             None => fax.show_busy(name, cx),
         }
+    }
+}
+
+/// In the open file list, show the attachment with this name as a Quick
+/// Look preview whose bytes load. No request goes out, and no panel opens.
+struct Previewing(&'static str);
+
+impl Act for Previewing {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.show_previewing(self.0, cx);
     }
 }
 
@@ -133,6 +143,11 @@ pub const SCENES: &[Scene] = &[
         name: "attachment-busy",
         about: "The file list while a save loads its bytes",
         steps: &[Open("roadmap"), Press("v"), Do(&Busy("brand-assets.zip"))],
+    },
+    Scene {
+        name: "attachment-preview-busy",
+        about: "The file list while the Quick Look preview of a file loads its bytes: the row of the ZIP file is highlighted and shows the load",
+        steps: &[Open("roadmap"), Press("v"), Do(&Previewing("brand-assets.zip"))],
     },
     Scene {
         name: "attachment-saved",

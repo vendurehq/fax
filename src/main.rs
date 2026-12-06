@@ -22,6 +22,7 @@ mod mime;
 mod net;
 mod oauth;
 mod panic_log;
+mod quick_look;
 mod recipients;
 mod reply;
 mod schedule;
@@ -180,6 +181,12 @@ fn main() {
         }
         if !background {
             cx.activate(true);
+            // The file of an open Quick Look panel stays until here.
+            cx.on_app_quit(|_| {
+                attachments::remove_previews();
+                async {}
+            })
+            .detach();
         }
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });

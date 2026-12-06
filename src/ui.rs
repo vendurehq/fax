@@ -1903,6 +1903,7 @@ impl Fax {
         }
         // The text of the reply box saves as a draft before the box resets.
         self.close_reply(cx);
+        self.end_preview(cx);
         self.selected = Some(id.to_string());
         self.open_from_disk(id);
         self.images = self.show_images;
@@ -1918,12 +1919,12 @@ impl Fax {
             let async_cx = window.to_async(cx);
             // The handler runs on the main thread, outside of GPUI updates.
             // Each handler checks the token of the page and ignores other URLs.
-            let on_link = move |url: String| {
+            let on_link = move |url: String, command: bool| {
                 let weak = weak.clone();
                 async_cx
                     .spawn(async move |cx| {
                         weak.update_in(cx, |this, window, cx| {
-                            this.file_link(&url, window, cx);
+                            this.file_link(&url, command, window, cx);
                             this.mail_link(&url, window, cx);
                             this.draft_link(&url, window, cx);
                             this.fold_link(&url, cx);
@@ -2540,8 +2541,8 @@ impl Fax {
         if self.picker.is_some() {
             return self.close_labels(window, cx);
         }
-        if self.files.picker.is_some() {
-            return self.close_files(window, cx);
+        if self.files.picker.is_some() || self.files.preview.is_some() {
+            return self.escape_files(window, cx);
         }
         if self.search.is_open() {
             return self.close_search(window, cx);
@@ -2728,7 +2729,7 @@ fn own_page(url: &str, loaded: &str) -> bool {
 
 fn mail_web_view(
     page: Rc<RefCell<String>>,
-    on_link: impl Fn(String) + 'static,
+    on_link: impl Fn(String, bool) + 'static,
 ) -> WebViewBuilder<'static> {
     fn open_outside(url: &str) -> bool {
         let external = ["http://", "https://", "mailto:"]
@@ -2747,7 +2748,8 @@ fn mail_web_view(
         .with_incognito(true)
         .with_navigation_handler(move |url| {
             if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
-                on_link(url);
+                // The page has no script, so the modifiers come from AppKit.
+                on_link(url, crate::quick_look::command_down());
                 return false;
             }
             // Each other URL, such as `data:`, `about:` or `file:` from a link
