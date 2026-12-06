@@ -32,6 +32,7 @@ mod smart_log;
 mod smart_suggest;
 mod smart_sync;
 mod store;
+mod templates;
 mod theme;
 mod ui;
 mod update;
