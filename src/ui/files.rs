@@ -64,12 +64,17 @@ pub(super) fn token() -> String {
 }
 
 impl Fax {
-    /// A click on a row of the mail page. Links of the mail itself and links of
-    /// an older page have another token and do nothing.
-    pub(super) fn file_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// A click on a row of the mail page. A click on the row shows the file in
+    /// Quick Look, and a Command-click opens it with the default app. Links of
+    /// the mail itself and links of an older page have another token and do
+    /// nothing.
+    pub(super) fn file_link(&mut self, url: &str, command: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some((action, message, part)) = mail_html::parse_link(url, &self.files.token) else {
             return;
         };
+        if action == FileAction::Open && !command {
+            return self.preview(&message, &part, cx);
+        }
         self.file_action(&message, &part, action, window, cx);
     }
 
@@ -325,14 +330,11 @@ impl Fax {
                 }
                 InputEvent::PressEnter { secondary, .. } => {
                     let highlight = this.files.picker.as_ref().map_or(0, |p| p.highlight);
-                    if let Some((message, attachment)) = this.picker_files(cx).get(highlight) {
-                        let action = if *secondary {
-                            FileAction::Save
-                        } else {
-                            FileAction::Open
-                        };
-                        let (message, part) = (message.clone(), attachment.part_id.clone());
-                        this.file_action(&message, &part, action, window, cx);
+                    if !*secondary {
+                        return this.toggle_preview(highlight, cx);
+                    }
+                    if let Some((message, part)) = this.list_key(highlight, cx) {
+                        this.file_action(&message, &part, FileAction::Save, window, cx);
                     }
                 }
                 _ => {}
@@ -361,8 +363,10 @@ impl Fax {
         {
             picker.highlight = picker.highlight.saturating_add_signed(delta).min(count - 1);
             let highlight = picker.highlight;
-            if self.files.preview.is_some() {
-                self.preview_file(highlight, cx);
+            if self.files.preview.is_some()
+                && let Some((message, part)) = self.list_key(highlight, cx)
+            {
+                self.preview(&message, &part, cx);
             }
             cx.notify();
         }
@@ -373,30 +377,47 @@ impl Fax {
     /// Space, or the preview button of a row: show file `index` of the list in
     /// the Quick Look panel, or close the panel when it shows this file.
     fn toggle_preview(&mut self, index: usize, cx: &mut Context<Self>) {
-        let key = self
-            .picker_files(cx)
-            .get(index)
-            .map(|(message, attachment)| (message.clone(), attachment.part_id.clone()));
-        match &self.files.preview {
-            Some(preview) if Some(&preview.key) == key.as_ref() => self.end_preview(cx),
-            _ => self.preview_file(index, cx),
-        }
-    }
-
-    /// Show file `index` of the list in the Quick Look panel. The bytes load
-    /// as for "Open" (one `messages.attachments.get`, 20 units, unless they
-    /// came with the message) and go to a private file. The file of the last
-    /// preview goes away.
-    fn preview_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some((message, attachment)) = self.picker_files(cx).get(index).cloned() else {
-            return;
-        };
-        let Some(gmail) = self.gmail.clone() else {
+        let Some(key) = self.list_key(index, cx) else {
             return;
         };
         if let Some(picker) = &mut self.files.picker {
             picker.highlight = index;
         }
+        match &self.files.preview {
+            Some(preview) if preview.key == key => self.end_preview(cx),
+            _ => self.preview(&key.0, &key.1, cx),
+        }
+    }
+
+    /// The message id and the part id of file `index` of the list.
+    fn list_key(&self, index: usize, cx: &App) -> Option<(String, String)> {
+        let files = self.picker_files(cx);
+        let (message, attachment) = files.get(index)?;
+        Some((message.clone(), attachment.part_id.clone()))
+    }
+
+    /// Open file `index` of the list with the default app of macOS
+    /// (Command-click, `⌘O`).
+    fn open_in_app(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((message, part)) = self.list_key(index, cx) else {
+            return;
+        };
+        if let Some(picker) = &mut self.files.picker {
+            picker.highlight = index;
+        }
+        self.end_preview(cx);
+        self.file_action(&message, &part, FileAction::Open, window, cx);
+    }
+
+    /// Show the attachment `part` of `message` in the Quick Look panel. The
+    /// bytes load as for "Open" (one `messages.attachments.get`, 20 units,
+    /// unless they came with the message) and go to a private file. The panel
+    /// opens when the file is there. The file of the last preview goes away.
+    fn preview(&mut self, message: &str, part: &str, cx: &mut Context<Self>) {
+        let (Some(attachment), Some(gmail)) = (self.attachment(message, part), self.gmail.clone()) else {
+            return;
+        };
+        let message = message.to_string();
         let key = (message.clone(), attachment.part_id.clone());
         if self.files.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
@@ -505,7 +526,7 @@ impl Fax {
             let key = (message.clone(), attachment.part_id.clone());
             let busy = self.files.busy.get(&key).copied();
             let loading = self.files.preview.as_ref().is_some_and(|p| p.key == key && p.path.is_none());
-            let (open_key, save_key) = (key.clone(), key);
+            let save_key = key.clone();
             div()
                 .id(SharedString::from(format!("file-{}-{}", message, attachment.part_id)))
                 .flex()
@@ -520,8 +541,12 @@ impl Fax {
                 .cursor_pointer()
                 .when(index == picker.highlight, |row| row.bg(p.selected))
                 .hover(|style| style.bg(p.hover))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.file_action(&open_key.0, &open_key.1, FileAction::Open, window, cx)
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.modifiers().platform {
+                        this.open_in_app(index, window, cx);
+                    } else {
+                        this.toggle_preview(index, cx);
+                    }
                 }))
                 .child(super::icon(attachments::icon_name(attachment), p.text_tertiary))
                 .child(
@@ -544,21 +569,25 @@ impl Fax {
                         }),
                 )
                 .child(
-                    super::icon_button(
-                        SharedString::from(format!("preview-{}-{}", message, attachment.part_id)),
-                        if loading { "loader-circle" } else { "eye" },
-                        p,
+                    super::with_tip(
+                        super::icon_button(
+                            SharedString::from(format!("open-{}-{}", message, attachment.part_id)),
+                            if busy == Some(FileAction::Open) { "loader-circle" } else { "external-link" },
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_in_app(index, window, cx)
+                        })),
+                        "Open in app",
+                        "⌘O",
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_preview(index, cx)
-                    }))
                     .test_support(),
                 )
                 .child(
                     super::icon_button(
                         SharedString::from(format!("save-{}-{}", message, attachment.part_id)),
-                        if busy.is_some() { "loader-circle" } else { "download" },
+                        if busy == Some(FileAction::Save) { "loader-circle" } else { "download" },
                         p,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -598,8 +627,8 @@ impl Fax {
             .border_color(p.border)
             .text_size(theme::TEXT_MINI)
             .text_color(p.text_tertiary)
-            .child(div().flex().items_center().gap(px(6.)).child("Preview").child(kbd("Space", p)))
-            .child(div().flex().items_center().gap(px(6.)).child("Open").child(kbd("↵", p)))
+            .child(div().flex().items_center().gap(px(6.)).child("Preview").child(kbd("↵", p)))
+            .child(div().flex().items_center().gap(px(6.)).child("Open in app").child(kbd("⌘O", p)))
             .child(
                 div()
                     .flex()
@@ -621,13 +650,22 @@ impl Fax {
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_file_highlight(-1, cx)))
             .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_file_highlight(1, cx)))
-            // Before the filter field: the filter takes no space.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "space" && !event.keystroke.modifiers.modified() {
-                    let highlight = this.files.picker.as_ref().map_or(0, |p| p.highlight);
-                    this.toggle_preview(highlight, cx);
-                    cx.stop_propagation();
+            // Before the filter field. An empty filter takes no space: Space
+            // shows the preview.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let Some(picker) = &this.files.picker else {
+                    return;
+                };
+                let (highlight, empty) = (picker.highlight, picker.input.read(cx).value().is_empty());
+                let modifiers = event.keystroke.modifiers;
+                match event.keystroke.key.as_str() {
+                    "space" if empty && !modifiers.modified() => this.toggle_preview(highlight, cx),
+                    "o" if modifiers.platform && !modifiers.shift && !modifiers.alt => {
+                        this.open_in_app(highlight, window, cx)
+                    }
+                    _ => return,
                 }
+                cx.stop_propagation();
             }))
             .child(
                 div()
@@ -719,7 +757,7 @@ mod tests {
     use gpui_kit::{AppContext as _, SharedString, TestAppContext};
     use super::Preview;
     use crate::ui::Fax;
-    use crate::ui::test_support::{inbox, open, press};
+    use crate::ui::test_support::{inbox, input, open, press};
 
     fn with_attachments(fax: &mut Fax, id: &str) {
         use crate::gmail::{Attachment, AttachmentBody};
@@ -747,8 +785,9 @@ mod tests {
         cx.update(|cx| fax.update(cx, |fax, _| with_attachments(fax, "b")));
         open(cx, window, "b");
         let link = |cx: &mut TestAppContext, url: String| {
+            // As a Command-click: open with the default app.
             cx.update_window(window, |_, window, cx| {
-                fax.update(cx, |fax, cx| fax.file_link(&url, window, cx))
+                fax.update(cx, |fax, cx| fax.file_link(&url, true, window, cx))
             })
             .unwrap();
             cx.run_until_parked();
@@ -773,6 +812,18 @@ mod tests {
         link(cx, format!("fax-attachment:{token}/open/{message}/1"));
         assert_eq!(status(cx), "Not opened: A test build opens no files");
         cx.read(|cx| assert!(fax.read(cx).files.busy.is_empty()));
+        // A click without Command shows each type in Quick Look.
+        let url = format!("fax-attachment:{token}/open/{message}/2");
+        cx.update_window(window, |_, window, cx| {
+            fax.update(cx, |fax, cx| fax.file_link(&url, false, window, cx))
+        })
+        .unwrap();
+        cx.read(|cx| {
+            let preview = fax.read(cx).files.preview.as_ref().map(|p| p.key.clone());
+            assert_eq!(preview, Some((message.clone(), "2".into())));
+        });
+        cx.run_until_parked();
+        assert_eq!(status(cx), "Not shown: A test build shows no previews");
         // A new page has a new token, and the old one does nothing.
         cx.update(|cx| fax.update(cx, |fax, cx| fax.load_mail(cx)));
         cx.read(|cx| assert_ne!(fax.read(cx).files.token, token));
@@ -851,6 +902,64 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn enter_and_a_click_preview_and_command_opens_with_the_app(cx: &mut TestAppContext) {
+        let (window, fax, message) = file_list(cx);
+        let status = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).status.to_string());
+        press(cx, window, "enter");
+        assert_eq!(previewed(cx, &fax).as_deref(), Some("1"));
+        cx.run_until_parked();
+        assert_eq!(status(cx), "Not shown: A test build shows no previews");
+        // A click on a row previews it, a Command-click opens it with the app.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("file-{message}-1")), cx);
+        })
+        .unwrap();
+        assert_eq!(previewed(cx, &fax).as_deref(), Some("1"));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click_with_modifiers(SharedString::from(format!("file-{message}-2")), gpui_kit::Modifiers::command(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(previewed(cx, &fax), None);
+        assert!(status(cx).starts_with("Fax does not open .command files"), "{}", status(cx));
+        assert_eq!(highlight(cx, &fax), 1);
+        // ⌘O opens the highlighted file with the app, ⌘↵ saves it.
+        press(cx, window, "up");
+        press(cx, window, "cmd-o");
+        cx.run_until_parked();
+        assert_eq!(status(cx), "Not opened: A test build opens no files");
+        press(cx, window, "cmd-enter");
+        cx.run_until_parked();
+        assert_eq!(status(cx), "Not saved: A test build saves no files");
+        assert_eq!(previewed(cx, &fax), None);
+    }
+
+    #[gpui_kit::test]
+    fn space_types_into_a_filter_with_text(cx: &mut TestAppContext) {
+        let (window, fax, _) = file_list(cx);
+        input(cx, window, "report");
+        press(cx, window, "space");
+        assert_eq!(previewed(cx, &fax), None);
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert_eq!(fax.files.picker.as_ref().unwrap().input.read(cx).value(), "report ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn escape_ends_a_preview_of_the_page(cx: &mut TestAppContext) {
+        let (window, fax, message) = file_list(cx);
+        press(cx, window, "escape");
+        let file = shown(cx, &fax, &message, "1");
+        press(cx, window, "escape");
+        assert_eq!(previewed(cx, &fax), None);
+        assert!(!file.exists());
+    }
+
+    #[gpui_kit::test]
     fn space_and_escape_end_the_preview_and_remove_its_file(cx: &mut TestAppContext) {
         let (window, fax, message) = file_list(cx);
         let file = shown(cx, &fax, &message, "1");
@@ -895,15 +1004,18 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_preview_button_of_a_row_previews_its_file(cx: &mut TestAppContext) {
+    fn the_open_button_of_a_row_opens_with_the_app(cx: &mut TestAppContext) {
         let (window, fax, message) = file_list(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click(SharedString::from(format!("preview-{message}-2")), cx);
+            window.click(SharedString::from(format!("open-{message}-2")), cx);
         })
         .unwrap();
+        cx.run_until_parked();
         assert_eq!(highlight(cx, &fax), 1);
-        assert_eq!(previewed(cx, &fax).as_deref(), Some("2"));
+        assert_eq!(previewed(cx, &fax), None);
+        let status = cx.read(|cx| fax.read(cx).status.to_string());
+        assert!(status.starts_with("Fax does not open .command files"), "{status}");
     }
 
     #[gpui_kit::test]
