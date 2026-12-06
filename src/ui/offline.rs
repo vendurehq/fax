@@ -12,14 +12,13 @@
 //! Until then, the queued changes show on the threads: each list and each thread that
 //! loads gets them again (`overlay`), so a sync does not show the old state of Gmail.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::*;
 
 use super::actions::{in_view, undo_of};
 use super::{Fax, bulk, icon};
-use crate::gmail::{Fetched, Gmail, INBOX, Op, Thread, ThreadRef};
+use crate::gmail::{Fetched, Gmail, INBOX, Op, TRASH, Thread, ThreadRef};
 use crate::mail_store::{self, Queued};
 use crate::net;
 use crate::theme::{self, Palette};
@@ -30,9 +29,6 @@ pub(super) struct Offline {
     account: String,
     /// The actions that wait for Gmail, in their order. The store has the same rows.
     pub(super) queue: Vec<Queued>,
-    /// The thread before each action of the queue, for the actions of this session.
-    /// Two actions that cancel each other compare with it.
-    before: HashMap<i64, Thread>,
     /// The id of the next action.
     next: i64,
     /// The queue goes to Gmail now.
@@ -65,6 +61,35 @@ impl Offline {
         for queued in self.queue.iter().filter(|queued| queued.thread == id) {
             queued.ops.iter().for_each(|op| thread.apply(op));
         }
+    }
+}
+
+/// The label ids of each message of `thread`, sorted. Gmail gives the labels in any
+/// order, so two actions that cancel each other compare these sets.
+fn labels_of(thread: &Thread) -> Vec<(String, Vec<String>)> {
+    let sorted = |labels: &[String]| {
+        let mut labels = labels.to_vec();
+        labels.sort();
+        labels
+    };
+    thread.messages.iter().map(|m| (m.id.clone(), sorted(&m.label_ids))).collect()
+}
+
+/// Do `op` on the label sets of `labels_of`, as `Thread::apply` does on a thread.
+fn apply_labels(labels: &mut [(String, Vec<String>)], op: &Op) {
+    let trash = [TRASH.to_string()];
+    for (id, ids) in labels {
+        let (add, remove): (&[String], &[String]) = match op {
+            Op::Labels { add, remove } => (add, remove),
+            Op::Message { id: message, add, remove } if message == id => (add, remove),
+            Op::Message { .. } => continue,
+            Op::Trash => (&trash, &[]),
+            Op::Untrash => (&[], &trash),
+        };
+        ids.retain(|label| !remove.contains(label));
+        ids.extend(add.iter().cloned());
+        ids.sort();
+        ids.dedup();
     }
 }
 
@@ -107,7 +132,7 @@ impl Fax {
     /// the thread before the action. When the action reverses the last queued action of
     /// the thread, that action leaves the queue and nothing goes to Gmail. The result is
     /// the id of the action, or `None` when the app has no account for the queue.
-    pub(super) fn enqueue(&mut self, id: &str, ops: &[Op], before: Option<Thread>) -> Option<i64> {
+    pub(super) fn enqueue(&mut self, id: &str, ops: &[Op], before: Option<&Thread>) -> Option<i64> {
         let account = self.queue_account()?;
         if account != self.offline.account {
             let queue = self.local.store.queue(&account);
@@ -123,12 +148,10 @@ impl Fax {
         self.offline.next = action + 1;
         let last = self.offline.queue.iter().rev().find(|queued| queued.thread == id);
         let flight = self.offline.flight.map(|(action, _)| action);
-        if let Some(last) = last.filter(|last| Some(last.action) != flight)
-            && let Some(start) = self.offline.before.get(&last.action)
-        {
-            let mut after = start.clone();
-            last.ops.iter().chain(ops).for_each(|op| after.apply(op));
-            if after == *start {
+        if let Some(last) = last.filter(|last| Some(last.action) != flight && !last.before.is_empty()) {
+            let mut after = last.before.clone();
+            last.ops.iter().chain(ops).for_each(|op| apply_labels(&mut after, op));
+            if after == last.before {
                 let cancelled = last.action;
                 self.drop_queued(cancelled);
                 return Some(action);
@@ -139,12 +162,10 @@ impl Fax {
             thread: id.to_string(),
             ops: ops.to_vec(),
             at: mail_store::now(),
+            before: before.map(labels_of).unwrap_or_default(),
         };
         self.local.store.enqueue(&account, &queued);
         self.offline.queue.push(queued);
-        if let Some(before) = before {
-            self.offline.before.insert(action, before);
-        }
         Some(action)
     }
 
@@ -155,7 +176,7 @@ impl Fax {
         error: &anyhow::Error,
         id: &str,
         ops: &[Op],
-        before: Option<Thread>,
+        before: Option<&Thread>,
     ) -> Option<i64> {
         if !net::not_reached(error) {
             return None;
@@ -184,7 +205,6 @@ impl Fax {
 
     fn drop_queued(&mut self, action: i64) {
         self.offline.queue.retain(|queued| queued.action != action);
-        self.offline.before.remove(&action);
         let account = self.offline.account.clone();
         self.local.store.dequeue(&account, action);
     }
@@ -568,6 +588,28 @@ mod tests {
             act_offline(fax, "c", Kind::Archive, window, cx);
             fax.act("c", Kind::Star, window, cx);
             assert_eq!(queued(fax).len(), 2, "{:?}", queued(fax));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn actions_that_cancel_compare_label_sets_and_cancel_after_a_restart(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, window, cx| {
+            // Gmail gives the labels in any order. Move to inbox puts INBOX at the end.
+            fax.threads[1].messages[0].label_ids = vec![INBOX.into(), "Label_1".into()];
+            fax.set_view(super::super::View::All, cx);
+            let session = fax.gmail.clone().unwrap();
+            fax.take_page(super::super::test_support::run(fax), &session, Ok((refs(&["a", "b", "c"]), None)), cx);
+            act_offline(fax, "b", Kind::Archive, window, cx);
+            fax.act("b", Kind::MoveToInbox, window, cx);
+            assert!(queued(fax).is_empty(), "{:?}", queued(fax));
+            // A restart: the queue and the state before each action come from the store.
+            act_offline(fax, "a", Kind::Star, window, cx);
+            fax.offline = super::Offline::default();
+            fax.load_queue(cx);
+            assert_eq!(queued(fax).len(), 1);
+            fax.act("a", Kind::Star, window, cx);
+            assert!(queued(fax).is_empty(), "{:?}", queued(fax));
         });
     }
 

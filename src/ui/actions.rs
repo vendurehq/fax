@@ -373,7 +373,7 @@ impl Fax {
     pub(super) fn send_ops(&mut self, id: &str, ops: Vec<Op>, action: Option<u64>, cx: &mut Context<Self>) {
         if self.offline.waits(id) {
             let before = action.and_then(|action| self.actions.get(&action)).map(|done| done.before.clone());
-            let queued = self.enqueue(id, &ops, before);
+            let queued = self.enqueue(id, &ops, before.as_ref());
             if let Some(done) = action.and_then(|action| self.actions.get_mut(&action)) {
                 done.status = Status::Done;
                 done.queued = queued;
@@ -443,7 +443,7 @@ impl Fax {
                 let (id, ops, before) = (done.thread.clone(), done.ops.clone(), done.before.clone());
                 // Without a connection, the change stays and waits in the queue.
                 if !done.undone
-                    && let Some(queued) = self.queue_failed(&error, &id, &ops, Some(before))
+                    && let Some(queued) = self.queue_failed(&error, &id, &ops, Some(&before))
                 {
                     if current && let Some(done) = self.actions.get_mut(&action) {
                         done.queued = Some(queued);

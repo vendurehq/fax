@@ -395,7 +395,7 @@ impl Fax {
         }
         let item = self.bulks.get(&action).and_then(|bulk| bulk.items.get(index));
         let before = item.filter(|_| !undo).map(|item| item.done.before.clone());
-        let queued = self.enqueue(id, ops, before);
+        let queued = self.enqueue(id, ops, before.as_ref());
         if !undo && let Some(item) = self.bulks.get_mut(&action).and_then(|bulk| bulk.items.get_mut(index)) {
             item.state = State::Done;
             item.done.queued = queued;
@@ -467,7 +467,7 @@ impl Fax {
         // Without a connection, the change stays and waits in the offline queue.
         if !bulk.undone {
             let before = bulk.items[index].done.before.clone();
-            if let Some(queued) = self.queue_failed(&error, id, ops, Some(before)) {
+            if let Some(queued) = self.queue_failed(&error, id, ops, Some(&before)) {
                 if let Some(item) = self.bulks.get_mut(&action).and_then(|bulk| bulk.items.get_mut(index)) {
                     item.state = State::Done;
                     item.done.queued = Some(queued);

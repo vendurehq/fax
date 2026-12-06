@@ -47,7 +47,8 @@ const BUSY: std::time::Duration = std::time::Duration::from_secs(2);
 /// `queue` has one row for each request of the offline queue, in the order of `id`.
 /// `action` groups the requests of one action on one thread. `method` is `modify`,
 /// `trash` or `untrash`. `message` is set for a `modify` of one message. The labels are
-/// JSON arrays of label ids. `queued` is the time of the action.
+/// JSON arrays of label ids. `queued` is the time of the action. `before` is the JSON of
+/// `Queued::before`: message ids and label ids.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         account TEXT NOT NULL,
@@ -93,7 +94,8 @@ const SCHEMA: &str = "
         method TEXT NOT NULL,
         add_labels TEXT NOT NULL,
         remove_labels TEXT NOT NULL,
-        queued INTEGER NOT NULL
+        queued INTEGER NOT NULL,
+        before TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS queue_account ON queue (account, id);
 ";
@@ -105,6 +107,9 @@ pub struct Queued {
     pub thread: String,
     pub ops: Vec<Op>,
     pub at: i64,
+    /// The label ids of each message of the thread before the action, sorted. Empty
+    /// when the app does not know them. Two actions that cancel each other give it back.
+    pub before: Vec<(String, Vec<String>)>,
 }
 
 /// The columns `message`, `method`, `add_labels` and `remove_labels` of `op`.
@@ -750,14 +755,15 @@ impl MailStore {
     /// Add the requests of an action to the end of the offline queue of `account`, in
     /// one transaction. False when the store did not write them.
     pub fn enqueue(&mut self, account: &str, queued: &Queued) -> bool {
+        let before = serde_json::to_string(&queued.before).unwrap_or_else(|_| "[]".into());
         let result = (|| -> rusqlite::Result<()> {
             let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for op in &queued.ops {
                 let (message, method, add, remove) = op_columns(op);
                 tx.execute(
-                    "INSERT INTO queue (account, action, thread, message, method, add_labels, remove_labels, queued)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![account, queued.action, queued.thread, message, method, add, remove, queued.at],
+                    "INSERT INTO queue (account, action, thread, message, method, add_labels, remove_labels, queued, before)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![account, queued.action, queued.thread, message, method, add, remove, queued.at, before],
                 )?;
             }
             tx.commit()
@@ -772,7 +778,7 @@ impl MailStore {
         let rows = self
             .conn
             .prepare(
-                "SELECT action, thread, message, method, add_labels, remove_labels, queued
+                "SELECT action, thread, message, method, add_labels, remove_labels, queued, before
                  FROM queue WHERE account = ?1 ORDER BY id",
             )
             .and_then(|mut query| {
@@ -780,16 +786,17 @@ impl MailStore {
                     .query_map([account], |row| {
                         let (method, add, remove): (String, String, String) = (row.get(3)?, row.get(4)?, row.get(5)?);
                         let op = row_op(row.get(2)?, &method, &add, &remove);
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, op, row.get::<_, i64>(6)?))
+                        let before = serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default();
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, op, row.get::<_, i64>(6)?, before))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
             .unwrap_or_default();
         let mut queue: Vec<Queued> = Vec::new();
-        for (action, thread, op, at) in rows {
+        for (action, thread, op, at, before) in rows {
             match queue.iter_mut().find(|queued| queued.action == action) {
                 Some(queued) => queued.ops.extend(op),
-                None => queue.push(Queued { action, thread, ops: op.into_iter().collect(), at }),
+                None => queue.push(Queued { action, thread, ops: op.into_iter().collect(), at, before }),
             }
         }
         queue.retain(|queued| !queued.ops.is_empty());
@@ -1131,7 +1138,7 @@ mod tests {
     }
 
     fn queued(action: i64, thread: &str, ops: Vec<Op>) -> Queued {
-        Queued { action, thread: thread.into(), ops, at: 1_700_000_000 }
+        Queued { action, thread: thread.into(), ops, at: 1_700_000_000, before: Vec::new() }
     }
 
     #[test]
@@ -1139,7 +1146,10 @@ mod tests {
         let dir = directory("queue");
         let path = dir.join(FILE);
         let mut store = MailStore::at(path.clone());
-        let restore = queued(1, "a", vec![Op::Untrash, Op::labels(&["INBOX"], &[])]);
+        let restore = Queued {
+            before: vec![("a-1".into(), vec!["IMPORTANT".into(), "TRASH".into()])],
+            ..queued(1, "a", vec![Op::Untrash, Op::labels(&["INBOX"], &[])])
+        };
         let star = queued(2, "b", vec![Op::Message { id: "b-1".into(), add: vec!["STARRED".into()], remove: Vec::new() }]);
         let trash = queued(3, "a", vec![Op::Trash]);
         for action in [&restore, &star, &trash] {
@@ -1162,7 +1172,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             columns,
-            ["id", "account", "action", "thread", "message", "method", "add_labels", "remove_labels", "queued"]
+            ["id", "account", "action", "thread", "message", "method", "add_labels", "remove_labels", "queued", "before"]
         );
         for file in files(&path) {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
