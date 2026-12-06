@@ -49,7 +49,7 @@
 | `⌘⇧T` | Templates of the message or the reply: `↵` inserts the highlighted template. The last row saves the text as a new template |
 | `⌘R` / `⌘D` | In the template list: rename or delete the highlighted template |
 | `⌘R` | Sync |
-| `⌘,` | Open or close the settings page (also **Fax › Settings…**). It takes the place of the list and the thread. The keys of the list and the thread do nothing there. The page has these settings: add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Open or close the settings page (also **Fax › Settings…**). It takes the place of the list and the thread. The keys of the list and the thread do nothing there. The page has these settings: add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the state of Instant new mail, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
 | `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |

@@ -207,6 +207,7 @@ impl Fax {
                     self.render_send_settings(p, cx).into_any_element(),
                     self.render_notify_settings(p, cx).into_any_element(),
                     self.render_sound_settings(p, cx).into_any_element(),
+                    self.render_instant_settings(p).into_any_element(),
                 ],
                 p,
             ))
