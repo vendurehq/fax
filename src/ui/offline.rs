@@ -606,8 +606,13 @@ mod tests {
             assert_eq!(ids(fax), ["a", "c"]);
             assert!(fax.threads[1].starred());
             assert_eq!(queued(fax).len(), 2);
-            // A thread that loads its bodies gets the change too.
+            // A sync while the replay sends the first action keeps both changes.
             let session = fax.gmail.clone().unwrap();
+            assert_eq!(fax.next_queued(&session).unwrap().thread, "b");
+            fax.set_listed(refs(&["a", "b", "c"]), gmail(), cx);
+            assert_eq!(ids(fax), ["a", "c"]);
+            assert!(fax.threads[1].starred());
+            // A thread that loads its bodies gets the change too.
             let epoch = fax.epoch;
             fax.take_thread(&session, 0, "c".into(), epoch, Ok(Some(fetched("c", "3", true))), cx);
             assert!(fax.threads[1].starred());
