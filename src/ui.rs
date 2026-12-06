@@ -1606,10 +1606,10 @@ impl Fax {
         }
     }
 
-    /// The count after the title of the list. Only a view whose list has one group
-    /// has it, because that view shows no header row.
+    /// The count after the title of the list. Each view but the inbox has one group
+    /// and no header row, so its count is here.
     fn list_count(&self) -> Option<usize> {
-        if !matches!(self.view, View::Label(_) | View::All | View::Search(_) | View::Smart(_)) {
+        if self.view == View::Inbox {
             return None;
         }
         Some(self.rows().len()).filter(|count| *count > 0)
@@ -1850,14 +1850,16 @@ impl Fax {
                 (Group::Unsorted, unsorted),
                 (Group::Older, older),
             ],
-            View::Action => vec![(Group::Action, action)],
-            View::Rest => vec![(Group::Rest, rest)],
+            // A view with one group shows no header row. The header of the list
+            // shows its title and its count.
+            View::Action => return action,
+            View::Rest => return rest,
             View::Category(category) => {
                 rest.retain(|row| {
                     matches!(row, Row::Thread(_, Some(index))
                         if self.triage[&self.threads[*index].id].category == category)
                 });
-                vec![(Group::Category(category), rest)]
+                return rest;
             }
             View::Smart(id) => {
                 let mut matches = action;
