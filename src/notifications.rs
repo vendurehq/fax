@@ -61,11 +61,11 @@ pub fn install() -> Option<Receiver<String>> {
     Some(clicks)
 }
 
-/// Show the notes with the default sound. The first time, macOS asks the user
-/// for the permission. When the user denies it, nothing shows and there is no
-/// error. The calls can wait for the notification service, so do not call this
-/// on the main thread.
-pub fn post(notes: Vec<Note>) {
+/// Show the notes, with the default sound when `sound` is true. The first
+/// time, macOS asks the user for the permission. When the user denies it,
+/// nothing shows and there is no error. The calls can wait for the notification
+/// service, so do not call this on the main thread.
+pub fn post(notes: Vec<Note>, sound: bool) {
     if !available() || notes.is_empty() {
         return;
     }
@@ -76,9 +76,9 @@ pub fn post(notes: Vec<Note>) {
         };
         // SAFETY: the center gives a valid object for the time of the call.
         match unsafe { settings.as_ref() }.authorizationStatus() {
-            UNAuthorizationStatus::NotDetermined => ask(notes),
+            UNAuthorizationStatus::NotDetermined => ask(notes, sound),
             UNAuthorizationStatus::Denied => {}
-            _ => add(notes),
+            _ => add(notes, sound),
         }
     });
     UNUserNotificationCenter::currentNotificationCenter()
@@ -86,13 +86,13 @@ pub fn post(notes: Vec<Note>) {
 }
 
 /// Ask for the permission, then show the notes if the user gave it.
-fn ask(notes: Vec<Note>) {
+fn ask(notes: Vec<Note>, sound: bool) {
     let notes = Mutex::new(Some(notes));
     let then = RcBlock::new(move |granted: Bool, _: *mut NSError| {
         if granted.as_bool()
             && let Some(notes) = notes.lock().ok().and_then(|mut notes| notes.take())
         {
-            add(notes);
+            add(notes, sound);
         }
     });
     UNUserNotificationCenter::currentNotificationCenter()
@@ -102,13 +102,15 @@ fn ask(notes: Vec<Note>) {
         );
 }
 
-fn add(notes: Vec<Note>) {
+fn add(notes: Vec<Note>, sound: bool) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     for note in notes {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&note.title));
         content.setBody(&NSString::from_str(&note.body));
-        content.setSound(Some(&UNNotificationSound::defaultSound()));
+        if sound {
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
+        }
         // A new notification with the same identifier replaces the old one.
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSString::from_str(&note.id),
@@ -194,7 +196,7 @@ mod tests {
             id: "t1".into(),
             title: "Ann Lee".into(),
             body: "Subject".into(),
-        }]);
+        }], true);
         set_badge(3);
     }
 }

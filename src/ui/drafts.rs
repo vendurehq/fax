@@ -845,6 +845,7 @@ impl Fax {
                             this.compose = None;
                         }
                         this.set_status("Sent", cx);
+                        this.play(super::sound::Sound::Sent);
                         this.load_draft_count(cx);
                         this.sync(cx);
                     }
@@ -1378,6 +1379,7 @@ impl Fax {
             Ok(Outcome::Done(_)) => {
                 self.drafts.jobs.remove(&id);
                 self.set_status("Sent", cx);
+                self.play(super::sound::Sound::Sent);
                 self.show_notice("Message sent".into(), None, cx);
                 self.load_draft_count(cx);
                 self.sync(cx);
@@ -1512,6 +1514,44 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
     use crate::oauth;
     use crate::ui::test_support::{conversation, demo_drafts, inbox, input, open, press};
+
+    /// The sent sound plays when Gmail has the message, after the Undo Send
+    /// hold. A send that waits in the hold or that failed plays nothing.
+    #[gpui_kit::test]
+    fn the_sent_sound_plays_only_when_the_message_went_out(cx: &mut TestAppContext) {
+        use crate::ui::sound::Sound;
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+                fax.notify.sounds.sent = true;
+            })
+        });
+        let played = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).notify.sounds.played.clone());
+        press(cx, window, "c");
+        input(cx, window, "ann@example.com,");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(gpui_kit::SharedString::from("compose-send"), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(played(cx).is_empty());
+        // Demo mode has no network, so the send after the hold fails.
+        cx.executor().advance_clock(std::time::Duration::from_secs(10));
+        cx.run_until_parked();
+        assert!(played(cx).is_empty());
+        // Gmail accepted the send.
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let id = *fax.drafts.jobs.keys().next().unwrap();
+                fax.held_result(id, Ok(crate::autosave::Outcome::Done(None)), cx);
+            })
+        });
+        assert_eq!(played(cx), [Sound::Sent]);
+    }
 
     #[gpui_kit::test]
     fn a_draft_in_a_thread_changes_no_answer(cx: &mut TestAppContext) {

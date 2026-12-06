@@ -78,7 +78,7 @@ The [docs](docs/README.md) folder has the full documentation:
 - [Triage and smart filters](docs/triage.md): Jev triage, smart filters and their sync across Macs.
 - [Mail](docs/mail.md): labels, filters, search, older threads, mail rendering, the conversation view, attachments, thread actions, selection.
 - [Writing](docs/writing.md): the editor, new messages, the From address, reply all and forward, drafts, Undo Send, Send later.
-- [Notifications and the Dock badge](docs/notifications.md): new mail and the count of unread inbox threads.
+- [Notifications, sounds and the Dock badge](docs/notifications.md): new mail, optional sounds and the count of unread inbox threads.
 - [Keys](docs/keys.md): the key tables.
 - [Sync and Gmail quota](docs/sync-and-quota.md): the cost of each request and the pace of the sync.
 - [Limits](docs/limits.md): what Fax does not do.

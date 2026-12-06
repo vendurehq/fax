@@ -63,6 +63,7 @@ mod setup_file;
 mod smart;
 mod smart_log;
 mod smart_sync;
+mod sound;
 pub(crate) mod templates;
 #[cfg(test)]
 mod test_support;
@@ -1784,6 +1785,7 @@ impl Fax {
             return false;
         }
         self.queued.remove(&thread.id);
+        let answer = result.as_ref().ok().map(|asked| asked.triage);
         match result {
             Ok(asked) => {
                 if !self.removed.lock().unwrap().contains(&thread.id) {
@@ -1806,6 +1808,7 @@ impl Fax {
             }
             Err(error) => self.set_status(format!("Jev: {error}"), cx),
         }
+        self.jev_answered(&thread.id, &thread.last().id, answer, cx);
         true
     }
 
