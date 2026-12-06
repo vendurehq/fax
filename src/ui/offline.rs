@@ -23,6 +23,9 @@ use crate::mail_store::{self, Queued};
 use crate::net;
 use crate::theme::{self, Palette};
 
+/// How long the second click of a click that drops the queue can come.
+const WARNING_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Default)]
 pub(super) struct Offline {
     /// The account of `queue`. Empty while no queue is loaded.
@@ -37,6 +40,8 @@ pub(super) struct Offline {
     flight: Option<(i64, bool)>,
     /// The size of the queue when the last click that drops it warned about it.
     warned: Option<usize>,
+    /// Ends the warning after `WARNING_TIME`.
+    warning: Option<Task<()>>,
     report: Report,
 }
 
@@ -286,12 +291,24 @@ impl Fax {
         };
         if count == 0 || self.offline.warned == Some(count) {
             self.offline.warned = None;
+            self.offline.warning = None;
             return true;
         }
         self.offline.warned = Some(count);
         let verb = if count == 1 { "is" } else { "are" };
-        let changes = changes(count);
-        self.set_status(format!("{changes} {verb} not in Gmail yet. Click again to drop them"), cx);
+        let text = format!("{} {verb} not in Gmail yet. Click again to drop them", changes(count));
+        self.set_status(text.clone(), cx);
+        self.offline.warning = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WARNING_TIME).await;
+            this.update(cx, |this, cx| {
+                this.offline.warned = None;
+                if this.status == text {
+                    this.set_status("", cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         false
     }
 
@@ -799,6 +816,24 @@ mod tests {
             // Signed out, no file of the user has a queue in a test build.
             assert!(fax.confirm_drop(cx));
             fax.gmail = Some(Arc::new(Gmail::offline()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_warning_of_a_click_that_drops_the_queue_ends(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, window, cx| {
+            act_offline(fax, "b", Kind::Archive, window, cx);
+            assert!(!fax.confirm_drop(cx));
+        });
+        // A click long after the warning is a first click again.
+        cx.executor().advance_clock(super::WARNING_TIME + std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        with(cx, window, &fax, |fax, _, cx| {
+            assert_eq!(fax.offline.warned, None);
+            assert!(fax.status.is_empty(), "{}", fax.status);
+            assert!(!fax.confirm_drop(cx));
+            assert_eq!(queued(fax).len(), 1);
         });
     }
 }
