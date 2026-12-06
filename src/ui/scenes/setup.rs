@@ -3,6 +3,7 @@
 //! of `ui/setup_file.rs`, and an export or an import saves nothing.
 
 use super::*;
+use super::settings::End;
 
 /// Show the setup screen, as a start without a Google client does.
 struct Setup;
@@ -16,7 +17,7 @@ impl Act for Setup {
 }
 
 /// Remove the Jev key of demo mode. Demo mode starts with a key in the
-/// keychain. The settings dialog (`⌘,`) adds or removes the key without the
+/// keychain. The settings page (`⌘,`) adds or removes the key without the
 /// keychain.
 pub(super) struct JevOff;
 
@@ -61,18 +62,18 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "jev-key",
-        about: "The Jev dialog (`⌘,`) without a key, with a masked key typed",
+        about: "The settings page (`⌘,`) without a Jev key, with a masked key typed in the row Jev key",
         steps: &[Do(&JevOff), Press("cmd-,"), Type("ts_demo_0000000000")],
     },
     Scene {
         name: "jev-key-saved",
-        about: "The Jev dialog with a key in the keychain: Remove key",
+        about: "The settings page with a Jev key in the keychain: Remove key",
         steps: &[Open("contract"), Press("cmd-,")],
     },
     Scene {
         name: "setup-file-settings",
-        about: "The settings dialog with the Google client (Sign out, Remove) and the setup file (Import, Export)",
-        steps: &[Open("contract"), Press("cmd-,")],
+        about: "The settings page scrolled to its end, with the Google client (Sign out, Remove) and the setup file (Import, Export)",
+        steps: &[Open("contract"), Press("cmd-,"), Do(&End)],
     },
     Scene {
         name: "setup-file-export",
@@ -81,7 +82,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "setup-file-import",
-        about: "The confirmation of an import (`⌘O`) in the settings: the client ID, the masked secret and key, what it replaces",
+        about: "The confirmation of an import (`⌘O`) above the settings page: the client ID, the masked secret and key, what it replaces",
         steps: &[Open("contract"), Press("cmd-,"), Press("cmd-o")],
     },
     Scene {

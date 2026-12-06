@@ -1,6 +1,6 @@
 //! Updates in the UI: the automatic check, the check on demand (`⌘⇧U`), the
-//! notice in the sidebar with the install and the restart, and the section in
-//! the settings dialog (`⌘,`). The install runs only after an action of the
+//! notice in the sidebar with the install and the restart, and the rows of the
+//! settings page (`⌘,`). The install runs only after an action of the
 //! user.
 
 use std::path::PathBuf;
@@ -395,10 +395,8 @@ impl Fax {
         )
     }
 
-    /// The updates section of the settings dialog: the version, the automatic
-    /// check and the check on demand.
+    /// The row of the version and the check on demand on the settings page.
     pub(super) fn render_update_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let auto = self.updates.auto;
         let state = match &self.updates.state {
             State::Available { update, .. } => format!("Fax {} is available.", update.version),
             State::Installing(update) => format!("Installing Fax {}…", update.version),
@@ -408,6 +406,33 @@ impl Fax {
             State::Checking => "Checking…".into(),
             State::Idle => String::new(),
         };
+        let row = super::settings::row("circle-arrow-down", format!("Version {VERSION}")).control(
+            div()
+                .id("update-check")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h_7()
+                .px_3()
+                .rounded(theme::RADIUS_6)
+                .border_1()
+                .border_color(p.control_border)
+                .shadow(p.control_shadow())
+                .font_weight(theme::WEIGHT_MEDIUM)
+                .cursor_pointer()
+                .hover(|style| style.bg(p.hover))
+                .on_click(cx.listener(|this, _, _, cx| this.check_updates(true, cx)))
+                .child("Check now")
+                .child(kbd("⌘⇧U", p)),
+        );
+        let row = if state.is_empty() { row } else { row.help(state) };
+        row.render(p)
+    }
+
+    /// The row of the automatic check on the settings page.
+    pub(super) fn render_auto_check_settings(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let auto = self.updates.auto;
         let checkbox = div()
             .flex()
             .flex_none()
@@ -426,73 +451,16 @@ impl Fax {
                     check.border_color(p.control_border).bg(p.panel)
                 }
             });
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon("circle-arrow-down", p.text_tertiary))
-                    .child(div().font_weight(theme::WEIGHT_MEDIUM).child("Updates"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.text_tertiary)
-                            .child(format!("Version {VERSION}")),
-                    )
-                    .child(
-                        div()
-                            .id("update-check")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .h_7()
-                            .px_3()
-                            .rounded(theme::RADIUS_6)
-                            .border_1()
-                            .border_color(p.control_border)
-                            .shadow(p.control_shadow())
-                            .font_weight(theme::WEIGHT_MEDIUM)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(p.hover))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_updates(true, cx)))
-                            .child("Check now")
-                            .child(kbd("⌘⇧U", p)),
-                    ),
+        super::settings::row("clock", "Check for updates at the start and once a day")
+            .help(
+                "The check asks api.github.com for the latest release. GitHub sees \
+                 your IP address and the version of Fax.",
             )
-            .child(
-                div()
-                    .id("update-auto")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .text_color(p.text_secondary)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_check(cx)))
-                    .child(checkbox)
-                    .child("Check for updates at the start and once a day"),
-            )
-            .when(!state.is_empty(), |section| {
-                section.child(div().text_color(p.text_secondary).child(state))
-            })
-            .child(
-                div()
-                    .text_size(theme::TEXT_MINI)
-                    .text_color(p.text_tertiary)
-                    .child(
-                        "The check asks api.github.com for the latest release. GitHub sees \
-                         your IP address and the version of Fax.",
-                    ),
-            )
+            .control(checkbox)
+            .render(p)
+            .id("update-auto")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_check(cx)))
     }
 }
 
@@ -668,7 +636,7 @@ mod tests {
         act(cx, crate::menu::CheckForUpdates);
         cx.read(|cx| assert!(matches!(fax.read(cx).updates.state, State::Available { .. })));
         act(cx, crate::menu::OpenSettings);
-        cx.read(|cx| assert!(fax.read(cx).setup.jev_is_open()));
+        cx.read(|cx| assert!(fax.read(cx).settings.is_some()));
     }
 
     #[gpui_kit::test]
@@ -695,7 +663,7 @@ mod tests {
         cx.read(|cx| {
             let fax = fax.read(cx);
             assert_eq!(fax.updates.state, State::Idle);
-            assert!(!fax.setup.jev_is_open());
+            assert!(fax.settings.is_none());
         });
     }
 

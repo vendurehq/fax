@@ -15,11 +15,11 @@ use std::time::Instant;
 
 use gpui_kit::*;
 
-use super::{Fax, icon};
+use super::Fax;
 use crate::gmail::{Fetched, Gmail, Op, SPAM, Source, TRASH};
 use crate::mail_store::{self, MailStore, thrown_away};
 use crate::net::Tally;
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 
 pub(super) struct LocalMail {
     pub(super) store: MailStore,
@@ -355,7 +355,7 @@ impl Fax {
         self.local.run.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The row of the settings dialog: the size of the store, and the button that clears
+    /// The row "Local mail" of the settings page: the size of the store, and the button that clears
     /// it. Signed out, the size is that of the file that a sign-out kept.
     pub(super) fn render_local_mail_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let size = if self.gmail.is_some() || self.fixture.is_some() {
@@ -363,27 +363,13 @@ impl Fax {
         } else {
             mail_store::file_size()
         };
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
-            .child(icon("hard-drive", p.text_tertiary))
-            .child(div().flex_none().font_weight(theme::WEIGHT_MEDIUM).child("Local mail"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(p.text_tertiary)
-                    .child(crate::attachments::size(size)),
-            )
-            .child(
+        super::settings::row("hard-drive", "Local mail")
+            .help(crate::attachments::size(size))
+            .control(
                 super::setup_file::button("settings-clear-local-mail", "Clear local mail", None, p.text, p)
                     .on_click(cx.listener(|this, _, _, cx| this.clear_local_mail(cx))),
             )
+            .render(p)
     }
 }
 

@@ -34,6 +34,7 @@ mod reply;
 mod schedule;
 mod search;
 mod select;
+mod settings;
 mod setup;
 mod smart;
 mod thread;
@@ -57,6 +58,7 @@ const FEATURES: &[&[Scene]] = &[
     schedule::SCENES,
     search::SCENES,
     select::SCENES,
+    settings::SCENES,
     setup::SCENES,
     smart::SCENES,
     thread::SCENES,

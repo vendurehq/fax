@@ -1,7 +1,7 @@
 //! Setup. The setup screen shows when no Google OAuth client is configured: the
-//! steps in Google Cloud and two fields for the client. The settings dialog (`⌘,`)
-//! adds the TypeSafe API key to the keychain, or removes it, and has the update
-//! settings of `update.rs`.
+//! steps in Google Cloud and two fields for the client. The row "Jev key" of the
+//! settings page (`settings.rs`) adds the TypeSafe API key to the keychain, or
+//! removes it.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
@@ -36,7 +36,6 @@ const STEPS: [&str; 6] = [
 #[derive(Default)]
 pub(super) struct Setup {
     form: Option<Form>,
-    jev: Option<Entity<InputState>>,
     /// Demo mode has no configuration. This is its Jev key.
     pub(super) demo_key: Option<KeySource>,
     /// The dialog of the setup file. See `setup_file.rs`.
@@ -50,14 +49,6 @@ struct Form {
 }
 
 impl Setup {
-    pub(super) fn jev_is_open(&self) -> bool {
-        self.jev.is_some()
-    }
-
-    pub(super) fn close_jev(&mut self) {
-        self.jev = None;
-    }
-
     /// Close the fields of the setup screen.
     pub(super) fn close_form(&mut self) {
         self.form = None;
@@ -228,16 +219,8 @@ impl Fax {
         }
     }
 
-    /// `⌘,` and "Settings…" in the app menu. Not on the first setup screen.
-    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let on = self.gmail.is_some() || self.config.is_ok();
-        if on {
-            self.open_jev(window, cx);
-        }
-        on
-    }
-
-    pub(super) fn open_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The field of the Jev key on the settings page. Enter saves the key.
+    pub(super) fn jev_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Entity<InputState>, Subscription) {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("TypeSafe API key")
@@ -248,22 +231,11 @@ impl Fax {
                 this.save_jev(window, cx);
             }
         });
-        if self.jev_key().is_none() {
-            input.update(cx, |input, cx| input.focus(window, cx));
-        }
-        self.setup._events.push(events);
-        self.setup.jev = Some(input);
-        cx.notify();
-    }
-
-    pub(super) fn close_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.setup.jev = None;
-        self.focus.focus(window, cx);
-        cx.notify();
+        (input, events)
     }
 
     fn save_jev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = &self.setup.jev else {
+        let Some(input) = self.settings.as_ref().map(|page| &page.jev) else {
             return;
         };
         let key = input.read(cx).value().trim().to_string();
@@ -281,7 +253,9 @@ impl Fax {
             // Demo mode has no keychain.
             Err(_) => self.setup.demo_key = Some(KeySource::Keychain),
         }
-        self.close_jev(window, cx);
+        // The page stays. The old field forgets the key.
+        self.reset_jev(window, cx);
+        self.focus.focus(window, cx);
         self.set_status("Jev key saved", cx);
         self.triage_unsorted(cx);
     }
@@ -300,7 +274,7 @@ impl Fax {
             }
             Err(_) => self.setup.demo_key = None,
         }
-        self.close_jev(window, cx);
+        self.reset_jev(window, cx);
         self.set_status("Jev key removed", cx);
     }
 
@@ -323,100 +297,54 @@ impl Fax {
             )
     }
 
-    /// The Jev dialog. The web view is hidden while it shows.
-    pub(super) fn render_jev(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let input = self.setup.jev.as_ref()?;
-        let text = |text: String| div().text_color(p.text_secondary).child(text);
-        let body = div().flex().flex_col().gap_3().p(px(16.));
-        let body = match self.jev_key() {
-            None => body
-                .child(text(
+    /// The row "Jev key" of the settings page.
+    pub(super) fn render_jev_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let row = super::settings::row("key-round", "Jev key");
+        let row = match (self.jev_key(), &self.settings) {
+            (None, Some(page)) => row
+                .help(
                     "Jev sorts the inbox into Action required and Everything else. For each \
-                     new inbox thread, Fax sends the newest message to api.typesafe.ai."
-                        .into(),
-                ))
-                .child(Input::new(input))
-                .child(
+                     new inbox thread, Fax sends the newest message to api.typesafe.ai.",
+                )
+                .below(
                     div()
                         .flex()
-                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(&page.jev)))
                         .child(primary_button("jev-save", "Save to keychain", p).on_click(
                             cx.listener(|this, _, window, cx| this.save_jev(window, cx)),
                         )),
                 ),
-            Some(KeySource::Keychain) => body
-                .child(text("The Jev key is in the macOS keychain.".into()))
-                .child(
-                    div().flex().justify_end().child(
-                        div()
-                            .id("jev-remove")
-                            .flex()
-                            .items_center()
-                            .h_7()
-                            .px_3()
-                            .rounded(theme::RADIUS_6)
-                            .bg(p.destructive)
-                            .shadow(p.control_shadow())
-                            .text_color(p.destructive_foreground)
-                            .font_weight(theme::WEIGHT_MEDIUM)
-                            .cursor_pointer()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.remove_jev(window, cx)),
-                            )
-                            .child("Remove key")
-                            .test_support(),
-                    ),
+            (None, None) => row,
+            (Some(KeySource::Keychain), _) => row
+                .help("The Jev key is in the macOS keychain.")
+                .control(
+                    div()
+                        .id("jev-remove")
+                        .flex()
+                        .items_center()
+                        .h_7()
+                        .px_3()
+                        .rounded(theme::RADIUS_6)
+                        .bg(p.destructive)
+                        .shadow(p.control_shadow())
+                        .text_color(p.destructive_foreground)
+                        .font_weight(theme::WEIGHT_MEDIUM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| this.remove_jev(window, cx)))
+                        .child("Remove key")
+                        .test_support(),
                 ),
-            Some(source) => body.child(text(format!(
+            (Some(source), _) => row.help(format!(
                 "The Jev key comes from {}. Change it there.",
                 match source {
                     KeySource::Env => "the variable TYPESAFE_API_KEY".to_string(),
                     _ => shown(&config::path()),
                 }
-            ))),
+            )),
         };
-        let dialog = div()
-            .id("jev")
-            .flex()
-            .flex_col()
-            .w(px(440.))
-            .rounded(theme::RADIUS_12)
-            .bg(p.menu)
-            .shadow(p.overlay_shadow())
-            .overflow_hidden()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(44.))
-                    .px(px(16.))
-                    .border_b_1()
-                    .border_color(p.border)
-                    .child(icon("settings", p.text_tertiary))
-                    .child(div().font_weight(theme::WEIGHT_MEDIUM).child("Settings")),
-            )
-            .child(body)
-            .child(self.render_send_settings(p, cx))
-            .child(self.render_image_settings(p, cx))
-            .child(self.render_local_mail_settings(p, cx))
-            .child(self.render_setup_file_settings(p, cx))
-            .child(self.render_update_settings(p, cx));
-        Some(
-            div()
-                .id("jev-overlay")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(96.))
-                .bg(p.scrim)
-                .on_click(cx.listener(|this, _, window, cx| this.close_jev(window, cx)))
-                .child(dialog),
-        )
+        row.render(p)
     }
 }
 
@@ -462,19 +390,20 @@ mod tests {
         assert_eq!(jev_key(cx, &fax), Some(KeySource::Keychain));
         cx.update(|cx| {
             let fax = fax.read(cx);
-            assert!(!fax.setup.jev_is_open());
+            // The page stays, and its new field is empty.
+            let page = fax.settings.as_ref().unwrap();
+            assert!(page.jev.read(cx).value().is_empty());
             assert_eq!(fax.status, "Jev key saved");
         });
-        press(cx, window, "cmd-,");
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("jev-remove", cx)
         })
             .unwrap();
         assert_eq!(jev_key(cx, &fax), None);
-        press(cx, window, "cmd-,");
+        cx.update(|cx| assert!(fax.read(cx).settings.is_some()));
         press(cx, window, "escape");
-        cx.update(|cx| assert!(!fax.read(cx).setup.jev_is_open()));
+        cx.update(|cx| assert!(fax.read(cx).settings.is_none()));
     }
 
     #[gpui_kit::test]
@@ -488,7 +417,7 @@ mod tests {
         cx.update(|cx| {
             let fax = fax.read(cx);
             assert!(fax.status.starts_with("Key not saved"), "{}", fax.status);
-            assert!(fax.setup.jev_is_open());
+            assert!(fax.settings.is_some());
         });
     }
 

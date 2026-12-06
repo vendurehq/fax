@@ -81,7 +81,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "undo-send-settings",
-        about: "The settings dialog (`⌘,`) with the Undo Send time 20 s",
+        about: "The settings page (`⌘,`) with the Undo Send time 20 s",
         steps: &[Do(&UndoSend(20)), Press("cmd-,")],
     },
     // Undo Send: Undo brings the message back with each part, and the send after
