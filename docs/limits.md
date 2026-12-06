@@ -5,7 +5,7 @@
 - Jev sorts the 50 newest threads of the inbox only.
 - Fax keeps no list of recent searches.
 - The local mail store keeps at most 2 GB of mail data. Above that, the threads opened or stored longest ago go. The file does not get smaller after an eviction. SQLite uses the free space again.
-- At the start, a view shows its threads only when the first sync answers. The local mail store does not keep the lists of the views.
+- At the start, the inbox shows the list of the last sync, with the threads whose headers the local mail store has. A thread that the list had but whose headers did not load shows only after the first sync.
 - The search palette finds locally only the threads in memory. Gmail web searches its full index at once, and suggests contacts and operators while you type. Fax has no search index on disk, and it does not search the local mail store.
 - Gmail matches whole words, and the local search of the palette matches the start of a word. So `invo` can show a thread from memory that Gmail does not list for `invo`.
 - Fax has no snooze and no mute. The Gmail API documents no way to snooze or mute a thread. A search for `in:snoozed` or `is:muted` goes to Gmail unchanged, but the API does not say that it supports these operators.

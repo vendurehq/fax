@@ -544,6 +544,7 @@ impl Fax {
         self.smart.log = crate::smart_log::Log::load();
         self.smart.sync.state = crate::smart_sync::SyncState::load();
         self.open_local_mail(cx);
+        self.show_stored(cx);
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -928,6 +929,7 @@ impl Fax {
                 if let Some(me) = me.filter(|_| self.me.is_empty()) {
                     self.load_contacts(me.clone(), cx);
                     self.me = me;
+                    self.account_known(cx);
                     if self.loaded == INBOX {
                         self.triage_unsorted(cx);
                     }
@@ -1306,6 +1308,7 @@ impl Fax {
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
             if !run.fill {
+                self.save_list(run.ticket);
                 let now = chrono::Local::now().format("%H:%M");
                 self.set_status(format!("Synced {now}"), cx);
                 self.start_caching(cx);
@@ -1472,6 +1475,12 @@ impl Fax {
             .lists
             .iter()
             .position(|(source, _)| *source == self.loaded);
+        // A view that the session did not open yet shows its stored list.
+        if at.is_none() && !self.me.is_empty() {
+            let me = self.me.clone();
+            self.show_from_disk(&me, cx);
+            return self.sync(cx);
+        }
         let listed = at.map(|at| self.lists.remove(at).1).unwrap_or_default();
         let mut threads = Vec::new();
         for r in &listed {

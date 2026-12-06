@@ -3,6 +3,11 @@
 //! the view that the store does not have, newest first, as background work. The
 //! settings show the size of the store and clear it. See `crate::mail_store`.
 //!
+//! The store also keeps the list of each view with the headers of its threads. At the
+//! start, the inbox of the account that signed in last shows from them at once, before
+//! `users.getProfile` gives the address. When the address is another one, that list
+//! goes and the normal start runs.
+//!
 //! A fetch takes a ticket (`Fax::ticket`) before it begins, and its data goes into the
 //! store only when the ticket is still valid. Clear, the end of the session and a
 //! confirmed move to Trash or Spam make the older tickets invalid, so that a late
@@ -15,8 +20,8 @@ use std::time::Instant;
 
 use gpui_kit::*;
 
-use super::{Fax, icon};
-use crate::gmail::{Fetched, Gmail, Op, SPAM, Source, TRASH};
+use super::{Fax, ThreadMeta, actions, icon};
+use crate::gmail::{self, Fetched, Gmail, Op, SPAM, Source, Thread, TRASH};
 use crate::mail_store::{self, MailStore, thrown_away};
 use crate::net::Tally;
 use crate::theme::{self, Palette};
@@ -33,6 +38,11 @@ pub(super) struct LocalMail {
     /// The tick at which a thread went to Trash or Spam. An older ticket does not
     /// write it again.
     gone: HashMap<String, u64>,
+    /// The account of the stored list that shows before `users.getProfile` gives the
+    /// address of the session.
+    pub(super) shown: Option<String>,
+    /// The tick at the start of the session.
+    session: u64,
 }
 
 impl Default for LocalMail {
@@ -43,6 +53,8 @@ impl Default for LocalMail {
             tick: 0,
             cleared: 0,
             gone: HashMap::new(),
+            shown: None,
+            session: 0,
         }
     }
 }
@@ -58,7 +70,19 @@ impl LocalMail {
         self.tick += 1;
         self.cleared = self.tick;
         self.gone.clear();
+        self.shown = None;
         self.run.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The name of the stored list of `source`: the label id, or `ALL`. The store keeps no
+/// list of a search, of Trash and of Spam.
+pub(super) fn view_key(source: &Source) -> Option<String> {
+    match source {
+        Source::Label(id) if id == TRASH || id == SPAM => None,
+        Source::Label(id) => Some(id.clone()),
+        Source::All => Some("ALL".into()),
+        Source::Search(_) => None,
     }
 }
 
@@ -80,8 +104,98 @@ impl Fax {
     /// Open the store of the user at the sign-in, and evict at the start.
     pub(super) fn open_local_mail(&mut self, cx: &mut Context<Self>) {
         self.local.clear();
+        self.local.session = self.local.tick;
         self.local.store = MailStore::open();
         self.evict_if_due(cx);
+    }
+
+    /// At the start, show the stored list of the open view of the account that signed in
+    /// last. `account_known` checks the account when Gmail gives the address.
+    pub(super) fn show_stored(&mut self, cx: &mut Context<Self>) {
+        if let Some(account) = self.local.store.last_account() {
+            self.show_from_disk(&account, cx);
+            self.local.shown = Some(account);
+        }
+    }
+
+    /// Show the stored list of the open view of `account`, with the threads that the
+    /// session or the store has and that are still in the view. Each of them loads its
+    /// bodies on demand.
+    pub(super) fn show_from_disk(&mut self, account: &str, cx: &mut Context<Self>) {
+        let listed = view_key(&self.loaded)
+            .and_then(|view| self.local.store.list(account, &view))
+            .map(|(listed, _)| listed)
+            .unwrap_or_default();
+        let mut heads: HashMap<String, (Thread, String)> = self
+            .local
+            .store
+            .heads(account, &listed)
+            .into_iter()
+            .map(|(thread, history_id)| (thread.id.clone(), (thread, history_id)))
+            .collect();
+        let mut threads = Vec::new();
+        for r in &listed {
+            let (thread, meta) = match self.store.remove(&r.id) {
+                Some(stored) => (stored.thread, stored.meta),
+                None => match heads.remove(&r.id) {
+                    Some((thread, history_id)) => (thread, ThreadMeta { history_id, bodies: false }),
+                    None => continue,
+                },
+            };
+            if actions::in_view(&thread, &self.loaded) {
+                self.meta.insert(r.id.clone(), meta);
+                threads.push(thread);
+            } else {
+                self.stow(thread, Some(meta));
+            }
+        }
+        let shown: std::collections::HashSet<&str> = threads.iter().map(|t: &Thread| t.id.as_str()).collect();
+        self.listed = listed.into_iter().filter(|r| shown.contains(r.id.as_str())).collect();
+        self.epoch += 1;
+        self.set_threads(threads, cx);
+    }
+
+    /// Gmail gave the address of the session. When the stored list of another account
+    /// shows, it goes and the normal start runs. Else the headers of the threads that the
+    /// view loaded before go into the store.
+    pub(super) fn account_known(&mut self, cx: &mut Context<Self>) {
+        if let Some(shown) = self.local.shown.take()
+            && shown != self.me
+        {
+            self.listed.clear();
+            self.threads.clear();
+            self.meta.clear();
+            self.store.clear();
+            self.lists.clear();
+            self.selected = None;
+            self.next_page = None;
+            self.reset_list();
+            self.epoch += 1;
+            self.set_threads(Vec::new(), cx);
+            return self.sync(cx);
+        }
+        let threads: Vec<(&Thread, &str)> = self
+            .threads
+            .iter()
+            .filter_map(|t| Some((t, self.meta.get(&t.id)?.history_id.as_str())))
+            .filter(|(t, _)| !thrown_away(t) && self.local.valid(self.local.session, &t.id))
+            .collect();
+        if !threads.is_empty() {
+            self.local.store.put_heads(&self.me, &threads);
+        }
+    }
+
+    /// Keep the list of the open view after a sync whose last piece took `ticket`. Only
+    /// a list of the account of the session goes in, and not after a clear.
+    pub(super) fn save_list(&mut self, ticket: u64) {
+        if self.me.is_empty() || self.local.shown.is_some() || ticket < self.local.cleared {
+            return;
+        }
+        let Some(view) = view_key(&self.loaded) else {
+            return;
+        };
+        let listed = &self.listed[..self.listed.len().min(gmail::MAX_RESULTS)];
+        self.local.store.put_list(&self.me, &view, listed, "");
     }
 
     /// Evict on a background thread, at the start and then at most once a day.
@@ -126,8 +240,9 @@ impl Fax {
     }
 
     /// Keep threads that Gmail gave to a fetch with `ticket`: one transaction for the
-    /// threads with bodies, and the labels of a stored thread whose headers loaded. A
-    /// thread in Trash or Spam leaves the store. The result is the bytes written.
+    /// threads with bodies, the labels of a stored thread whose headers loaded, and one
+    /// transaction for the headers of the lists. A thread in Trash or Spam leaves the
+    /// store. The result is the bytes written.
     pub(super) fn keep_on_disk(&mut self, fetched: &[Fetched], ticket: u64) -> u64 {
         if self.me.is_empty() {
             return 0;
@@ -150,6 +265,10 @@ impl Fax {
         let bytes = if full.is_empty() { 0 } else { self.local.store.put(&self.me, &full) };
         for f in kept.iter().filter(|f| !f.full) {
             self.local.store.relabel(&self.me, &f.thread, &f.history_id);
+        }
+        let heads: Vec<_> = kept.iter().map(|f| (&f.thread, f.history_id.as_str())).collect();
+        if !heads.is_empty() {
+            self.local.store.put_heads(&self.me, &heads);
         }
         bytes
     }
@@ -664,6 +783,118 @@ mod tests {
                 assert!(!fax.caching(run, &session));
                 let error = session.thread_later("a", &|| true, &Tally::default()).map(|_| ()).unwrap_err();
                 assert_eq!(error.to_string(), "The session ended");
+            })
+        })
+        .unwrap();
+    }
+
+    /// A start of the app: the view is empty, and the store has the inbox of `account`
+    /// with the threads "x" and "y" ("x" is newest) and their headers.
+    fn start_with_stored_inbox(fax: &mut Fax, account: &str) {
+        fax.listed.clear();
+        fax.threads.clear();
+        fax.meta.clear();
+        fax.store.clear();
+        fax.me.clear();
+        fax.local.store.put_heads(account, &[(&with_body("x", "Body"), "7"), (&thread("y"), "6")]);
+        // "z" has no headers in the store, so it does not show.
+        let list = vec![listed("x", "7"), listed("y", "6"), listed("z", "5")];
+        fax.local.store.put_list(account, "INBOX", &list, "");
+    }
+
+    #[gpui_kit::test]
+    fn the_stored_list_shows_at_the_start_before_the_address_is_known(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                start_with_stored_inbox(fax, ME);
+                fax.show_stored(cx);
+                assert_eq!(fax.local.shown.as_deref(), Some(ME));
+                let ids: Vec<&str> = fax.listed.iter().map(|r| r.id.as_str()).collect();
+                assert_eq!(ids, ["x", "y"]);
+                // Headers only: the bodies load on demand.
+                assert!(fax.partial("x"));
+                assert!(fax.threads[0].messages[0].body.is_empty());
+                // Before the address is known, nothing goes into the store.
+                fax.save_list(fax.ticket());
+                assert_eq!(fax.local.store.list(ME, "INBOX").unwrap().0.len(), 3);
+                // Gmail gives the same address: the list stays.
+                fax.me = ME.into();
+                fax.account_known(cx);
+                assert!(fax.local.shown.is_none());
+                assert_eq!(fax.listed.len(), 2);
+                // A sync keeps the new list.
+                fax.save_list(fax.ticket());
+                assert_eq!(fax.local.store.list(ME, "INBOX").unwrap().0.len(), 2);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_stored_list_of_another_account_goes_and_the_start_runs(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                start_with_stored_inbox(fax, ME);
+                fax.show_stored(cx);
+                assert_eq!(fax.listed.len(), 2);
+                fax.me = "other@example.com".into();
+                fax.account_known(cx);
+                assert!(fax.listed.is_empty() && fax.threads.is_empty() && fax.meta.is_empty());
+                assert!(fax.run.is_some(), "the normal start syncs");
+                // The store of the other account is not changed, and nothing of it shows.
+                assert!(fax.local.store.list("other@example.com", "INBOX").is_none());
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_first_start_keeps_the_headers_and_the_list(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                // The inbox loaded "a", "b" and "c" before the address was known.
+                assert!(fax.local.store.last_account().is_none());
+                fax.me = ME.into();
+                fax.account_known(cx);
+                fax.save_list(fax.ticket());
+                let (list, _) = fax.local.store.list(ME, "INBOX").unwrap();
+                assert_eq!(fax.local.store.heads(ME, &list).len(), 3);
+                // A list of a search, of Trash or of Spam does not go in.
+                fax.loaded = crate::gmail::Source::Search("from:ann".into());
+                fax.save_list(fax.ticket());
+                fax.loaded = TRASH.into();
+                fax.save_list(fax.ticket());
+                assert_eq!(fax.local.store.last_account().as_deref(), Some(ME));
+                // A sync whose last piece began before a clear keeps no list.
+                fax.loaded = "INBOX".into();
+                let ticket = fax.ticket();
+                fax.clear_local_mail(cx);
+                fax.save_list(ticket);
+                assert!(fax.local.store.list(ME, "INBOX").is_none());
+                fax.save_list(fax.ticket());
+                assert!(fax.local.store.list(ME, "INBOX").is_some());
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_view_that_the_session_did_not_open_shows_its_stored_list(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.me = ME.into();
+                let mut labeled = thread("x");
+                labeled.messages[0].label_ids = vec!["L1".into()];
+                fax.local.store.put_heads(ME, &[(&labeled, "7")]);
+                fax.local.store.put_list(ME, "L1", &[listed("x", "7")], "");
+                fax.set_view(crate::ui::View::Label("L1".into()), cx);
+                let ids: Vec<&str> = fax.listed.iter().map(|r| r.id.as_str()).collect();
+                assert_eq!(ids, ["x"]);
+                assert!(fax.run.is_some(), "a sync corrects the list");
             })
         })
         .unwrap();
