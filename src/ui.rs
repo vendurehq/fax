@@ -44,6 +44,7 @@ mod fold;
 mod history_sync;
 pub(crate) mod from;
 mod images;
+mod inbox_zero;
 mod instant;
 mod label_edit;
 mod labels;
@@ -66,6 +67,7 @@ mod setup_file;
 mod smart;
 mod smart_log;
 mod smart_sync;
+mod sound;
 pub(crate) mod templates;
 #[cfg(test)]
 mod test_support;
@@ -403,6 +405,8 @@ pub struct Fax {
     history: history_sync::History,
     /// Notifications for new mail and the Dock badge. See `notify`.
     notify: notify::Notify,
+    /// The last sync of the inbox listed no thread. See `inbox_zero`.
+    inbox_zero: bool,
     /// The changes that wait for a connection. See `offline`.
     offline: offline::Offline,
     /// The IMAP signal for new mail. See `instant`.
@@ -520,6 +524,7 @@ impl Fax {
             local: local_mail::LocalMail::default(),
             history: history_sync::History::default(),
             notify: notify::Notify::default(),
+            inbox_zero: false,
             offline: offline::Offline::default(),
             instant: instant::Instant::default(),
             _subscriptions: subscriptions,
@@ -816,6 +821,7 @@ impl Fax {
             self.loaded = source;
             self.epoch += 1;
             self.set_threads(threads, cx);
+            self.sync_ended(true);
             return self.set_status("Demo data", cx);
         }
         let Some(gmail) = self.gmail.clone() else {
@@ -1352,6 +1358,7 @@ impl Fax {
         let Some(run) = self.run.take() else {
             return;
         };
+        self.sync_ended(error.is_none());
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
             if !run.fill {
@@ -1801,6 +1808,7 @@ impl Fax {
             return false;
         }
         self.queued.remove(&thread.id);
+        let answer = result.as_ref().ok().map(|asked| asked.triage);
         match result {
             Ok(asked) => {
                 if !self.removed.lock().unwrap().contains(&thread.id) {
@@ -1823,6 +1831,7 @@ impl Fax {
             }
             Err(error) => self.set_status(format!("Jev: {error}"), cx),
         }
+        self.jev_answered(&thread.id, &thread.last().id, answer, cx);
         true
     }
 
@@ -3710,6 +3719,9 @@ impl Fax {
             }
             _ => 0,
         };
+        if rows.is_empty() && self.shows_inbox_zero() {
+            return column.child(inbox_zero::render(p));
+        }
         if rows.is_empty() && loading == 0 {
             let (icon_name, text) = self.empty_text();
             return column.child(empty_state(icon_name, text, p));

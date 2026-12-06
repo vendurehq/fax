@@ -57,6 +57,21 @@ impl Act for Loading {
     }
 }
 
+/// Archive each inbox thread of the fixture, as in another client, then sync:
+/// the sync ends with no inbox thread.
+struct Zero;
+
+impl Act for Zero {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        for thread in fax.fixture.iter_mut().flatten() {
+            for message in &mut thread.messages {
+                message.label_ids.retain(|label| label != INBOX);
+            }
+        }
+        fax.sync(cx);
+    }
+}
+
 /// Make the window 1720 × 900 points, so that the detail pane is wider
 /// than the mail column. Use it as the first step.
 struct Wide;
@@ -158,5 +173,11 @@ pub const SCENES: &[Scene] = &[
         name: "loading-rows",
         about: "The inbox while a sync loads it: four rows with data, the other rows load",
         steps: &[Do(&Loading(4))],
+    },
+    // The empty inbox.
+    Scene {
+        name: "inbox-zero",
+        about: "The inbox after a sync that listed no thread: \"Inbox zero\" in place of the list",
+        steps: &[Do(&Zero)],
     },
 ];
