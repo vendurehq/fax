@@ -130,11 +130,20 @@ impl Fax {
     pub(super) fn render_title(&self, p: Palette) -> Div {
         let Some(field) = &self.search.field else {
             return div()
+                .flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .items_center()
+                .gap_2()
                 .font_weight(theme::WEIGHT_MEDIUM)
-                .child(self.view_title(&self.view));
+                .child(div().min_w_0().truncate().child(self.view_title(&self.view)))
+                .children(self.list_count().map(|count| {
+                    div()
+                        .flex_none()
+                        .font_weight(theme::WEIGHT_NORMAL)
+                        .text_color(p.text_tertiary)
+                        .child(count.to_string())
+                }));
         };
         div()
             .flex()

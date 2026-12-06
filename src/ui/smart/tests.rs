@@ -103,6 +103,9 @@ fn more_like_this_makes_a_filter_whose_view_shows_its_matches(cx: &mut TestAppCo
         let fax = fax.read(cx);
         assert_eq!(fax.smart.store.filters[0].examples.len(), 2);
         assert_eq!(row_ids(fax), ["b", "c"]);
+        // The name of the filter is the title of the list. No header row repeats it.
+        assert_eq!(fax.rows().len(), 2);
+        assert_eq!(fax.list_count(), Some(2));
         assert_eq!(fax.notice.as_ref().unwrap().text, "Added to Trips as an example");
     });
 }

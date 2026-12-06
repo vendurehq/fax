@@ -57,7 +57,7 @@ pub(super) fn order(fax: &Fax) -> Vec<String> {
     fax.rows()
         .iter()
         .map(|row| match row {
-            Row::Header(group, count) => format!("{} {count}", fax.group_title(*group)),
+            Row::Header(group, count) => format!("{} {count}", group.title()),
             Row::Thread(_, Some(index)) => fax.threads[*index].id.clone(),
             Row::Thread(at, None) => format!("loading {}", fax.listed[*at].id),
         })
