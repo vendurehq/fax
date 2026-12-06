@@ -40,6 +40,7 @@ mod feedback;
 mod files;
 mod filter_list;
 mod fold;
+mod history_sync;
 pub(crate) mod from;
 mod images;
 mod label_edit;
@@ -238,6 +239,8 @@ struct Run {
     limits: u32,
     /// The ticket of the local mail store for the piece that loads. See `local_mail`.
     ticket: u64,
+    /// The history sync. See `history_sync`.
+    history: history_sync::Pass,
     /// Background work waits while the view loads.
     _hold: Hold,
 }
@@ -246,8 +249,9 @@ impl Run {
     /// One line on stderr. It has counts, a label id and times only, never mail content.
     fn report(&self, outcome: &str) {
         eprintln!(
-            "fax: sync view={} page={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
+            "fax: sync view={} path={} page={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
             self.source,
+            if self.history.start.is_some() { "history" } else { "list" },
             match (self.fill, &self.page) {
                 (true, _) => "fill",
                 (false, Some(_)) => "next",
@@ -386,6 +390,8 @@ pub struct Fax {
     poll: poll::Poll,
     /// The threads with bodies on disk. See `local_mail`.
     local: local_mail::LocalMail,
+    /// The base of the history sync. See `history_sync`.
+    history: history_sync::History,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -491,6 +497,7 @@ impl Fax {
             scheduled: scheduled::Scheduled::default(),
             poll: poll::Poll::new(window.is_window_active()),
             local: local_mail::LocalMail::default(),
+            history: history_sync::History::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -743,6 +750,7 @@ impl Fax {
         self.filter_list = None;
         self.search = search::Search::default();
         self.removed = Arc::default();
+        self.history = history_sync::History::default();
         self.set_status("", cx);
     }
 
@@ -787,7 +795,7 @@ impl Fax {
         self.start_run(None, size, cx);
         self.set_status("Syncing…", cx);
         self.load_labels(gmail, cx);
-        self.list(cx);
+        self.sync_requests(cx);
     }
 
     /// Start a run of the open view that lists `size` threads from the page `page` on.
@@ -815,6 +823,7 @@ impl Fax {
             fetched: 0,
             limits: 0,
             ticket: self.ticket(),
+            history: history_sync::Pass::default(),
             _hold: gmail.hold(),
         });
         cx.notify();
@@ -1198,7 +1207,7 @@ impl Fax {
             cx.background_executor().timer(wait).await;
             this.update(cx, |this, cx| match &this.run {
                 Some(active) if active.id == run && active.wanted.is_some() => this.fetch_next(cx),
-                Some(active) if active.id == run => this.list(cx),
+                Some(active) if active.id == run => this.request_list(cx),
                 _ => {}
             })
             .ok();
@@ -1255,6 +1264,9 @@ impl Fax {
             }
             active.fetched += fetched.len();
         }
+        if let Some(plan) = self.run.as_mut().and_then(|run| run.history.plan.as_mut()) {
+            plan.gone.extend(gone.iter().cloned());
+        }
         if !gone.is_empty() {
             self.listed.retain(|r| !gone.contains(&r.id));
             self.forget_on_disk(&gone);
@@ -1302,12 +1314,18 @@ impl Fax {
 
     /// End the sync that runs, with the error that ended it, if any.
     fn finish(&mut self, error: Option<&str>, cx: &mut Context<Self>) {
+        if error.is_none() && self.settle_history(cx) {
+            return;
+        }
         let Some(run) = self.run.take() else {
             return;
         };
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
             if !run.fill {
+                if run.page.is_none() {
+                    self.history_done(&run.history.known);
+                }
                 self.save_list(run.ticket);
                 let now = chrono::Local::now().format("%H:%M");
                 self.set_status(format!("Synced {now}"), cx);
@@ -1470,6 +1488,7 @@ impl Fax {
         self.reset_list();
         self.selected = None;
         self.next_page = None;
+        self.history.base = None;
         self.loaded = self.view.source();
         let at = self
             .lists

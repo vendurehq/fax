@@ -75,6 +75,12 @@ const THREAD_UNTRASH: u32 = 10;
 const MESSAGE_MODIFY: u32 = 5;
 const SEND: u32 = 100;
 const PROFILE_GET: u32 = 1;
+const HISTORY_LIST: u32 = 2;
+/// Records in a page of `history.list`: the maximum of `maxResults`.
+const HISTORY_PAGE: &str = "500";
+/// A history sync reads at most this many pages. More changes than that cost less with
+/// a full sync.
+const HISTORY_PAGES: usize = 4;
 /// The largest message that `messages.send` takes: `maxSize` of its media
 /// upload in the Gmail discovery document, 35 MiB. Base64 makes a file
 /// about 37% larger, so 25 MiB of files fill most of it.
@@ -581,6 +587,71 @@ fn parse_refs(list: &Value) -> Vec<ThreadRef> {
             })
         })
         .collect()
+}
+
+/// What a record of `users.history.list` changed in a message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Added,
+    Deleted,
+    Labels { add: Vec<String>, remove: Vec<String> },
+}
+
+/// One change of a message, from a record of `users.history.list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// The id of the history record.
+    pub id: String,
+    pub thread: String,
+    pub message: String,
+    pub kind: Kind,
+}
+
+/// The changes of the mailbox since a history id, oldest first.
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub changes: Vec<Change>,
+    /// The history id of the mailbox after these changes.
+    pub history_id: String,
+}
+
+/// Add the changes of a page of `users.history.list` to `out`. Gmail gives the records
+/// in the order of their ids. The messages of a record have the id and the thread id.
+fn parse_history(page: &Value, out: &mut Vec<Change>) {
+    let ids = |list: &Value| -> Vec<String> {
+        let ids = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+        ids.map(str::to_string).collect()
+    };
+    for record in page["history"].as_array().into_iter().flatten() {
+        let id = record["id"].as_str().unwrap_or_default();
+        let kinds = [
+            ("messagesAdded", None),
+            ("messagesDeleted", None),
+            ("labelsAdded", Some(true)),
+            ("labelsRemoved", Some(false)),
+        ];
+        for (field, labels) in kinds {
+            for entry in record[field].as_array().into_iter().flatten() {
+                let message = &entry["message"];
+                let (Some(thread), Some(message)) = (message["threadId"].as_str(), message["id"].as_str())
+                else {
+                    continue;
+                };
+                let kind = match labels {
+                    None if field == "messagesAdded" => Kind::Added,
+                    None => Kind::Deleted,
+                    Some(true) => Kind::Labels { add: ids(&entry["labelIds"]), remove: Vec::new() },
+                    Some(false) => Kind::Labels { add: Vec::new(), remove: ids(&entry["labelIds"]) },
+                };
+                out.push(Change {
+                    id: id.to_string(),
+                    thread: thread.to_string(),
+                    message: message.to_string(),
+                    kind,
+                });
+            }
+        }
+    }
 }
 
 /// The threads that a list shows.
@@ -1267,6 +1338,30 @@ impl Gmail {
         Ok(profile["historyId"].as_str().unwrap_or_default().to_string())
     }
 
+    /// `users.history.list`: the changes of the mailbox since the history id `start`, as
+    /// a request of a view load. `None` when Gmail has no history from `start` on (HTTP
+    /// 404), or when there are more than `HISTORY_PAGES` pages. Then a full sync is
+    /// cheaper and correct.
+    pub fn history(&self, start: &str, tally: &Tally) -> Result<Option<Changes>> {
+        let mut out = Changes::default();
+        let mut token: Option<String> = None;
+        for _ in 0..HISTORY_PAGES {
+            let mut query = vec![("startHistoryId", start), ("maxResults", HISTORY_PAGE)];
+            query.extend(token.as_deref().map(|token| ("pageToken", token)));
+            let page: Value = match self.get_with(Call::view(HISTORY_LIST), "/history", &query, tally) {
+                Err(error) if error.is::<net::NotFound>() => return Ok(None),
+                page => page?,
+            };
+            parse_history(&page, &mut out.changes);
+            out.history_id = page["historyId"].as_str().unwrap_or_default().to_string();
+            token = page["nextPageToken"].as_str().map(str::to_string);
+            if token.is_none() {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     /// The newest `size` threads of `source`, newest first, from the page `page` on, and
     /// the token of the page after them. Their data comes from `threads`.
     pub fn thread_refs(
@@ -1843,6 +1938,44 @@ mod tests {
                 }
             }]
         })
+    }
+
+    #[test]
+    fn parses_the_records_of_the_history() {
+        let page = json!({
+            "history": [
+                {"id": "11", "messages": [{"id": "m1", "threadId": "t1"}],
+                 "messagesAdded": [{"message": {"id": "m1", "threadId": "t1", "labelIds": ["INBOX"]}}]},
+                {"id": "12", "labelsAdded": [{"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["STARRED"]}],
+                 "labelsRemoved": [{"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["UNREAD", "INBOX"]}]},
+                {"id": "13", "messagesDeleted": [{"message": {"id": "m0", "threadId": "t0"}}]},
+                {"id": "14", "labelsAdded": [{"message": {"id": "m2"}, "labelIds": ["X"]}]}
+            ],
+            "historyId": "15"
+        });
+        let mut changes = Vec::new();
+        parse_history(&page, &mut changes);
+        let change = |id: &str, thread: &str, message: &str, kind: Kind| Change {
+            id: id.into(),
+            thread: thread.into(),
+            message: message.into(),
+            kind,
+        };
+        let labels = |add: &[&str], remove: &[&str]| Kind::Labels {
+            add: add.iter().map(|l| l.to_string()).collect(),
+            remove: remove.iter().map(|l| l.to_string()).collect(),
+        };
+        // The list of all changed messages is left out. A message without a thread id
+        // is left out.
+        assert_eq!(
+            changes,
+            [
+                change("11", "t1", "m1", Kind::Added),
+                change("12", "t1", "m1", labels(&["STARRED"], &[])),
+                change("12", "t1", "m1", labels(&[], &["UNREAD", "INBOX"])),
+                change("13", "t0", "m0", Kind::Deleted),
+            ]
+        );
     }
 
     #[test]

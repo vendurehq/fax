@@ -1,6 +1,7 @@
 # Limits
 
 - A sync lists the first 500 threads of a view. Changes to threads after them show when you open the view again.
+- A history sync puts a thread at the top of a list only when its place is certain. Else it lists the threads, as a full sync does. All Mail and a search always use the full sync, because the history of Gmail does not tell which threads match them.
 - The open view keeps the data of at most 300 threads. Far rows load again when you scroll to them.
 - Jev sorts the 50 newest threads of the inbox only.
 - Fax keeps no list of recent searches.

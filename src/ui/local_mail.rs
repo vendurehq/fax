@@ -122,9 +122,8 @@ impl Fax {
     /// session or the store has and that are still in the view. Each of them loads its
     /// bodies on demand.
     pub(super) fn show_from_disk(&mut self, account: &str, cx: &mut Context<Self>) {
-        let listed = view_key(&self.loaded)
+        let (listed, base) = view_key(&self.loaded)
             .and_then(|view| self.local.store.list(account, &view))
-            .map(|(listed, _)| listed)
             .unwrap_or_default();
         let mut heads: HashMap<String, (Thread, String)> = self
             .local
@@ -134,6 +133,7 @@ impl Fax {
             .map(|(thread, history_id)| (thread.id.clone(), (thread, history_id)))
             .collect();
         let mut threads = Vec::new();
+        let mut out = std::collections::HashSet::new();
         for r in &listed {
             let (thread, meta) = match self.store.remove(&r.id) {
                 Some(stored) => (stored.thread, stored.meta),
@@ -146,11 +146,14 @@ impl Fax {
                 self.meta.insert(r.id.clone(), meta);
                 threads.push(thread);
             } else {
+                out.insert(r.id.clone());
                 self.stow(thread, Some(meta));
             }
         }
-        let shown: std::collections::HashSet<&str> = threads.iter().map(|t: &Thread| t.id.as_str()).collect();
-        self.listed = listed.into_iter().filter(|r| shown.contains(r.id.as_str())).collect();
+        // A row without data loads when it comes near. The list stays complete, so that a
+        // history sync can start at its base.
+        self.listed = listed.into_iter().filter(|r| !out.contains(&r.id)).collect();
+        self.history.base = (!base.is_empty()).then_some(base);
         self.epoch += 1;
         self.set_threads(threads, cx);
     }
@@ -169,6 +172,7 @@ impl Fax {
             self.lists.clear();
             self.selected = None;
             self.next_page = None;
+            self.history.base = None;
             self.reset_list();
             self.epoch += 1;
             self.set_threads(Vec::new(), cx);
@@ -195,7 +199,8 @@ impl Fax {
             return;
         };
         let listed = &self.listed[..self.listed.len().min(gmail::MAX_RESULTS)];
-        self.local.store.put_list(&self.me, &view, listed, "");
+        let base = self.history.base.as_deref().unwrap_or_default();
+        self.local.store.put_list(&self.me, &view, listed, base);
     }
 
     /// Evict on a background thread, at the start and then at most once a day.
@@ -799,7 +804,7 @@ mod tests {
         fax.local.store.put_heads(account, &[(&with_body("x", "Body"), "7"), (&thread("y"), "6")]);
         // "z" has no headers in the store, so it does not show.
         let list = vec![listed("x", "7"), listed("y", "6"), listed("z", "5")];
-        fax.local.store.put_list(account, "INBOX", &list, "");
+        fax.local.store.put_list(account, "INBOX", &list, "40");
     }
 
     #[gpui_kit::test]
@@ -810,8 +815,12 @@ mod tests {
                 start_with_stored_inbox(fax, ME);
                 fax.show_stored(cx);
                 assert_eq!(fax.local.shown.as_deref(), Some(ME));
+                // The first sync is a history sync from the base of the stored list.
+                assert_eq!(fax.history.base.as_deref(), Some("40"));
+                // "z" shows as a row that loads.
                 let ids: Vec<&str> = fax.listed.iter().map(|r| r.id.as_str()).collect();
-                assert_eq!(ids, ["x", "y"]);
+                assert_eq!(ids, ["x", "y", "z"]);
+                assert_eq!(fax.threads.len(), 2);
                 // Headers only: the bodies load on demand.
                 assert!(fax.partial("x"));
                 assert!(fax.threads[0].messages[0].body.is_empty());
@@ -822,8 +831,9 @@ mod tests {
                 fax.me = ME.into();
                 fax.account_known(cx);
                 assert!(fax.local.shown.is_none());
-                assert_eq!(fax.listed.len(), 2);
+                assert_eq!(fax.listed.len(), 3);
                 // A sync keeps the new list.
+                fax.listed.pop();
                 fax.save_list(fax.ticket());
                 assert_eq!(fax.local.store.list(ME, "INBOX").unwrap().0.len(), 2);
             })
@@ -838,10 +848,11 @@ mod tests {
             fax.update(cx, |fax, cx| {
                 start_with_stored_inbox(fax, ME);
                 fax.show_stored(cx);
-                assert_eq!(fax.listed.len(), 2);
+                assert_eq!(fax.threads.len(), 2);
                 fax.me = "other@example.com".into();
                 fax.account_known(cx);
                 assert!(fax.listed.is_empty() && fax.threads.is_empty() && fax.meta.is_empty());
+                assert!(fax.history.base.is_none());
                 assert!(fax.run.is_some(), "the normal start syncs");
                 // The store of the other account is not changed, and nothing of it shows.
                 assert!(fax.local.store.list("other@example.com", "INBOX").is_none());
