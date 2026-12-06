@@ -37,6 +37,7 @@ mod search;
 mod select;
 mod setup;
 mod smart;
+mod templates;
 mod thread;
 mod undo_send;
 mod update;
@@ -61,6 +62,7 @@ const FEATURES: &[&[Scene]] = &[
     select::SCENES,
     setup::SCENES,
     smart::SCENES,
+    templates::SCENES,
     thread::SCENES,
     undo_send::SCENES,
     update::SCENES,

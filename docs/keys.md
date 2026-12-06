@@ -46,6 +46,8 @@
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
+| `⌘⇧T` | Templates of the message or the reply: `↵` inserts the highlighted template. The last row saves the text as a new template |
+| `⌘R` / `⌘D` | In the template list: rename or delete the highlighted template |
 | `⌘R` | Sync |
 | `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
@@ -64,4 +66,4 @@ In a new message:
 | `⌘⇧C` / `⌘⇧B` | Show Cc or Bcc |
 | `⌘B` / `⌘I` / `⌘E` | Bold, italic or inline code |
 | `⌘K` | Add, change or remove a link. Enter applies it. With no selection, the URL becomes the link text |
-| `Esc` | Close the suggestions or the link field, then close the message |
+| `Esc` | Close the template list (first back from its name prompt or its delete question), the suggestions or the link field, then close the message |
