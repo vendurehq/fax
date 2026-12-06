@@ -251,8 +251,7 @@ impl Gmail {
     /// deleted.
     pub fn delete_draft(&self, id: &str) -> Result<()> {
         let tally = Tally::default();
-        let token = self.start(Call::now(DRAFT_DELETE), &tally)?;
-        let done = net::call(true, net::Wait::Short, &tally, || {
+        let done = self.send_request(Call::now(DRAFT_DELETE), true, &tally, |token| {
             let request = net::agent()
                 .delete(format!("{}/drafts/{id}", super::API))
                 .header("Authorization", format!("Bearer {token}"));
