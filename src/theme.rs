@@ -318,6 +318,10 @@ impl Palette {
         }
     }
 
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
     /// `shadow-overlay`, for menus, popups, dialogs and notices: a 1 px
     /// edge and a soft drop. The edge is the border of the popup.
     pub fn overlay_shadow(&self) -> Vec<BoxShadow> {
@@ -372,6 +376,41 @@ pub fn css(color: Hsla) -> String {
     } else {
         format!("rgba({}, {}, {}, {a})", byte(r), byte(g), byte(b))
     }
+}
+
+/// The CSS filter that shows HTML of a light design on a dark page: the
+/// signature in the editor and HTML mail. Each sRGB channel `c` becomes
+/// `P + K (c - 2Y)`, with `Y = 0.213 r + 0.715 g + 0.072 b`, `P = 0.92` and
+/// `K = 2P - 1`. Thus the luma inverts, white becomes almost the dark
+/// `panel` and black almost the dark `text`, and the differences between
+/// the channels, which give the hue, stay with 84% of their size.
+/// `editor.css` and `mail_html.rs` have this value. A test keeps them equal.
+#[cfg(test)]
+pub const DARK_FILTER: &str = "invert(0.92) hue-rotate(180deg)";
+const DARK_P: f32 = 0.92;
+const DARK_K: f32 = 2. * DARK_P - 1.;
+
+fn luma(r: f32, g: f32, b: f32) -> f32 {
+    0.213 * r + 0.715 * g + 0.072 * b
+}
+
+/// `color` after `DARK_FILTER`.
+#[cfg(test)]
+pub fn dark_filter(color: Hsla) -> Hsla {
+    let Rgba { r, g, b, a } = color.to_rgb();
+    let y = luma(r, g, b);
+    let channel = |c: f32| (DARK_P + DARK_K * (c - 2. * y)).clamp(0., 1.);
+    Rgba { r: channel(r), g: channel(g), b: channel(b), a }.into()
+}
+
+/// The color that `DARK_FILTER` makes `color`. It is near white for a dark
+/// color. A color that the filter cannot make gives the nearest color.
+pub fn dark_source(color: Hsla) -> Hsla {
+    let Rgba { r, g, b, a } = color.to_rgb();
+    let [r, g, b] = [r, g, b].map(|c| (c - DARK_P) / DARK_K);
+    let y = luma(r, g, b);
+    let channel = |d: f32| (d - 2. * y).clamp(0., 1.);
+    Rgba { r: channel(r), g: channel(g), b: channel(b), a }.into()
 }
 
 pub fn palette(cx: &App) -> Palette {
@@ -453,8 +492,32 @@ mod tests {
 
     use super::{
         BLACK, BRAND_500, BRAND_600, NEUTRAL_900, Oklch, Palette, SURFACE_972, WHITE, alpha, css,
-        mix, solid,
+        dark_filter, dark_source, mix, solid,
     };
+
+    #[test]
+    fn the_dark_filter_inverts_the_luma_and_keeps_the_hue() {
+        let rgb = |hex: u32| -> Hsla { gpui_kit::rgb(hex).into() };
+        // White becomes almost the dark panel, black almost the dark text.
+        assert_eq!(css(dark_filter(rgb(0xffffff))), "#141414");
+        assert_eq!(css(dark_filter(rgb(0x000000))), "#ebebeb");
+        // A dark green becomes a light green: green stays the largest channel.
+        let Rgba { r, g, b, .. } = dark_filter(rgb(0x14532d)).to_rgb();
+        assert!(g > r && g > b && g > 0.7, "{r} {g} {b}");
+        // The filter makes the source of each color of the editor and of the
+        // mail view that color again.
+        let p = Palette::dark();
+        for color in [p.panel, p.elevated, p.text_secondary] {
+            let back = dark_filter(dark_source(color)).to_rgb();
+            let want = color.to_rgb();
+            for (a, b) in [(back.r, want.r), (back.g, want.g), (back.b, want.b)] {
+                assert!((a - b).abs() < 1.5 / 255., "{} gives {}", css(color), css(back.into()));
+            }
+        }
+        // The link color is too saturated for the filter. It gives the
+        // nearest color, a light blue.
+        assert_eq!(css(dark_filter(dark_source(p.brand_text))), "#3ca5e2");
+    }
 
     fn hex(color: Oklch) -> String {
         css(solid(color))

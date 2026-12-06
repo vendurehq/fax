@@ -343,6 +343,9 @@ pub struct Fax {
     images: bool,
     /// The setting "Show images in mails".
     show_images: bool,
+    /// The thread that shows the original colors of its HTML mail on a dark
+    /// page. See `images.rs`.
+    original_colors: Option<String>,
     /// Threads that the user archived, deleted or marked as spam. Jev does not
     /// label them again.
     removed: Arc<Mutex<HashSet<String>>>,
@@ -462,6 +465,7 @@ impl Fax {
             page: Rc::default(),
             images: true,
             show_images: true,
+            original_colors: None,
             removed: Arc::default(),
             actions: HashMap::new(),
             next_action: 0,
@@ -2034,6 +2038,7 @@ impl Fax {
             expanded: &expanded,
             quotes: &quotes,
             recipients: &recipients,
+            original_colors: thread.is_some_and(|t| self.original_colors(t)),
         };
         if let (Some(web), Some(thread)) = (&self.web, thread) {
             let images = self.remote_images(thread);
@@ -3728,6 +3733,7 @@ impl Fax {
                         "",
                     ))
                 })
+                .children(self.colors_button(thread, p, cx))
                 .child(with_tip(
                     icon_button("reply", "reply", p).on_click(cx.listener(
                         |this, _, window, cx| {
