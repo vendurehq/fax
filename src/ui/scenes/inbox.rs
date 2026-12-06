@@ -13,6 +13,15 @@ impl Act for Hover {
     }
 }
 
+/// Open an inbox view of one group, as a click in the sidebar does.
+struct Section(crate::ui::View);
+
+impl Act for Section {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.set_view(self.0.clone(), cx);
+    }
+}
+
 /// Show the open view as a sync shows it while the threads load: the first
 /// rows of its list have data, and the other rows load. It sends no
 /// requests, so the other rows stay as loading rows.
@@ -93,6 +102,21 @@ pub const SCENES: &[Scene] = &[
         name: "row-hover",
         about: "The hover actions of one row, with another thread open",
         steps: &[Open("roadmap"), Do(&Hover("standup"))],
+    },
+    Scene {
+        name: "view-action",
+        about: "The Action required view: the count is in the header of the list, and no section row repeats the title",
+        steps: &[Do(&Section(crate::ui::View::Action))],
+    },
+    Scene {
+        name: "view-rest",
+        about: "The Everything else view: the count is in the header of the list, and no section row repeats the title",
+        steps: &[Do(&Section(crate::ui::View::Rest))],
+    },
+    Scene {
+        name: "view-category",
+        about: "The Notification category view: the count is in the header of the list, and no section row repeats the title",
+        steps: &[Do(&Section(crate::ui::View::Category(crate::jev::Category::Notification)))],
     },
     Scene {
         name: "row-hover-attachment",

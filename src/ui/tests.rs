@@ -105,7 +105,19 @@ fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(order(fax.read(cx)), ["Everything else 1", "news"]);
+        // A view with one group shows no header row. The header of the list has the count.
+        assert_eq!(order(fax.read(cx)), ["news"]);
+        assert_eq!(fax.read(cx).list_count(), Some(1));
+        for (view, rows) in [
+            (View::Action, ["todo"]),
+            (View::Category(Category::Newsletter), ["news"]),
+        ] {
+            fax.update(cx, |fax, _| fax.view = view);
+            assert_eq!(order(fax.read(cx)), rows);
+            assert_eq!(fax.read(cx).list_count(), Some(1));
+        }
+        fax.update(cx, |fax, _| fax.view = View::Category(Category::Update));
+        assert!(order(fax.read(cx)).is_empty(), "todo needs action");
         assert_eq!(fax.read(cx).list_count(), None);
 
         // A Gmail label of the user shows its threads as one group,
@@ -886,6 +898,7 @@ fn all_mail_and_a_search_show_their_count_in_the_header_of_the_list(cx: &mut Tes
         fax.set_view(View::Inbox, cx);
         fax.take_page(run(fax), &session, Ok((refs_of(&names(0..2)), None)), cx);
         fetch_all(fax, &session, cx);
+        // One section only: its row stays, because the title of the list is "Inbox".
         assert_eq!(order(fax)[0], "Unsorted 2");
         assert_eq!(fax.list_count(), None);
     });
