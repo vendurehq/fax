@@ -17,7 +17,7 @@ use crate::gmail::Alias;
 use crate::mime;
 use crate::reply::Quote;
 use crate::ui::attach::{self as attach_ui, FileList};
-use crate::ui::{from, later};
+use crate::ui::{from, later, templates};
 use crate::signature::Signature;
 use crate::theme::{self, Palette, palette};
 
@@ -186,6 +186,8 @@ pub struct Composer {
     from_picker: Option<from::Picker>,
     /// The open picker of "Send later".
     later: Option<later::Picker>,
+    /// The open template picker.
+    templates: Option<templates::Picker>,
     /// The time of the send that the editor gives the parts for. `None` sends now.
     later_at: Option<i64>,
     _subscriptions: Vec<Subscription>,
@@ -257,6 +259,12 @@ impl Composer {
                 EditorEvent::Edited => cx.emit(ComposerEvent::Changed),
                 EditorEvent::Attach => this.attach(window, cx),
                 EditorEvent::Drop(paths) => this.attach_paths(paths.clone(), window, cx),
+                EditorEvent::Templates => this.toggle_templates(window, cx),
+                EditorEvent::Body(body) => {
+                    if let Some(picker) = &mut this.templates {
+                        picker.set_body(body.clone());
+                    }
+                }
             },
         ));
         subscriptions.push(cx.observe(&editor, |_, _, cx| cx.notify()));
@@ -284,6 +292,7 @@ impl Composer {
             from: None,
             from_picker: None,
             later: None,
+            templates: None,
             later_at: None,
             _subscriptions: subscriptions,
         }
@@ -857,6 +866,33 @@ impl Composer {
         cx.notify();
     }
 
+    /// `⌘⇧T` or the button: open or close the template picker.
+    fn toggle_templates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.templates.take().is_some() {
+            self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else if self.later.is_none() && self.confirm.is_none() {
+            if let Some(picker) = self.from_picker.take() {
+                picker.close(window, cx);
+            }
+            self.templates = Some(templates::Picker::open(window, cx, |this| this.templates.as_mut(), Self::template_done));
+        }
+        cx.notify();
+    }
+
+    fn template_done(&mut self, done: templates::Done, window: &mut Window, cx: &mut Context<Self>) {
+        match done {
+            templates::Done::Insert(body) => {
+                self.templates = None;
+                self.editor.update(cx, |editor, cx| {
+                    editor.focus(window, cx);
+                    editor.insert(&body, window, cx);
+                });
+            }
+            templates::Done::Body => self.editor.update(cx, |editor, cx| editor.body(cx)),
+        }
+        cx.notify();
+    }
+
     fn pick_later(&mut self, at: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(picker) = self.later.take() {
             picker.close(window, cx);
@@ -866,7 +902,12 @@ impl Composer {
 
     /// Escape closes the innermost open thing, then the dialog.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(picker) = self.later.take() {
+        if let Some(picker) = &mut self.templates {
+            if !picker.escape(window, cx) {
+                self.templates = None;
+                self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+        } else if let Some(picker) = self.later.take() {
             picker.close(window, cx);
         } else if let Some(picker) = self.from_picker.take() {
             picker.close(window, cx);
@@ -958,6 +999,7 @@ impl Composer {
             "a" if shortcut => self.attach(window, cx),
             "d" if shortcut => self.discard(window, cx),
             "f" if shortcut => self.toggle_from(window, cx),
+            "t" if shortcut => self.toggle_templates(window, cx),
             "enter" if shortcut => cx.emit(ComposerEvent::Later),
             "enter"
                 if self
@@ -1427,6 +1469,11 @@ impl Composer {
                     .test_support(),
             )
             .child(
+                templates::button("compose-templates", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_templates(window, cx)))
+                    .test_support(),
+            )
+            .child(
                 crate::ui::discard_button("compose-discard-draft", p)
                     .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)))
                     .test_support(),
@@ -1554,6 +1601,14 @@ impl Render for Composer {
             )
         });
 
+        // In the layout, below the body. The web view of the body covers a popup.
+        let picker = self.templates.as_ref().map(|picker| {
+            div().flex().flex_none().px(PADDING_X).pb(px(8.)).child(
+                templates::render("compose-templates-picker", picker, p, cx, |this| this.templates.as_mut(), Self::template_done)
+                    .test_support(),
+            )
+        });
+
         // The files, in the layout below the body.
         let files = (!self.files.is_empty()).then(|| {
             div()
@@ -1608,6 +1663,7 @@ impl Render for Composer {
                     .child(body)
                     .children(files)
                     .children(link)
+                    .children(picker)
                     .children(later)
                     .child(self.render_footer(p, cx)),
             )
@@ -1974,6 +2030,39 @@ mod tests {
         // A signature that arrives again does not come back.
         cx.update(|cx| composer.update(cx, |c, cx| c.set_signature(signature(), cx)));
         assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+    }
+
+    #[gpui_kit::test]
+    fn a_template_goes_into_the_body(cx: &mut TestAppContext) {
+        let (window, _, events) = open(cx, Some("<p>Ann Lee</p>"));
+        cx.update(|cx| {
+            cx.set_global(crate::templates::Templates::with(vec![crate::templates::Template {
+                name: "Thanks".into(),
+                body: "Thanks, **Ann**.".into(),
+            }]))
+        });
+        input(cx, window, "zed@example.com");
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        input(cx, window, "Hi. ");
+        press(cx, window, "cmd-shift-t");
+        assert!(shown(cx, window, "compose-templates-picker"));
+        // Escape closes the picker, not the message.
+        press(cx, window, "escape");
+        assert!(!shown(cx, window, "compose-templates-picker"));
+        assert!(events.borrow().is_empty());
+        // The button opens it too.
+        click(cx, window, "compose-templates");
+        input(cx, window, "th");
+        press(cx, window, "enter");
+        assert!(!shown(cx, window, "compose-templates-picker"));
+        press(cx, window, "cmd-enter");
+        let sent = match events.borrow().last() {
+            Some(ComposerEvent::Send(message)) => message.clone(),
+            other => panic!("no send: {other:?}"),
+        };
+        assert_eq!(sent.text, "Hi. Thanks, Ann.\n\n-- \nAnn Lee");
+        assert!(sent.html.starts_with("<p style=\"margin:0 0 12px\">Hi. Thanks, <strong>Ann</strong>.</p>"), "{}", sent.html);
     }
 
     #[gpui_kit::test]

@@ -60,6 +60,7 @@ mod setup_file;
 mod smart;
 mod smart_log;
 mod smart_sync;
+pub(crate) mod templates;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -335,6 +336,8 @@ pub struct Fax {
     reply_from: Option<String>,
     /// The open list of the From addresses of the reply box.
     reply_picker: Option<from::Picker>,
+    /// The template picker of the reply box.
+    templates: Option<templates::Picker>,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -413,6 +416,8 @@ impl Fax {
                     EditorEvent::Edited => this.reply_changed(cx),
                     EditorEvent::Attach => this.attach_to_reply(window, cx),
                     EditorEvent::Drop(paths) => this.reply_paths(paths.clone(), cx),
+                    EditorEvent::Templates => this.open_reply_templates(window, cx),
+                    EditorEvent::Body(body) => this.reply_template_body(body.clone()),
                     EditorEvent::Tab(_) | EditorEvent::Link(_) => {}
                 }
             }),
@@ -463,6 +468,7 @@ impl Fax {
             aliases: Vec::new(),
             reply_from: None,
             reply_picker: None,
+            templates: None,
             web: None,
             page: Rc::default(),
             images: true,
@@ -555,6 +561,7 @@ impl Fax {
         self.drafts.undo_send = crate::config::undo_send_seconds();
         self.show_images = crate::config::shows_images();
         self.drafts.held = crate::hold::Records::load();
+        cx.set_global(crate::templates::Templates::load());
         self.unsent_at_start(cx);
         self.load_schedule(cx);
     }
@@ -2502,7 +2509,7 @@ impl Fax {
         if self.feedback.is_open() {
             return self.close_feedback(window, cx);
         }
-        if self.close_later(window, cx) {
+        if self.close_later(window, cx) || self.escape_templates(window, cx) {
             return;
         }
         if self.discard_asked() {
@@ -2563,6 +2570,7 @@ impl Fax {
             || self.setup.jev_is_open()
             || self.setup_file_is_open()
             || self.scheduled.covers()
+            || self.templates.is_some()
     }
 }
 
@@ -3879,6 +3887,9 @@ impl Fax {
                                             }),
                                         ),
                                     )
+                                    .child(templates::button("reply-templates-button", p).on_click(
+                                        cx.listener(|this, _, window, cx| this.open_reply_templates(window, cx)),
+                                    ))
                                     .children(
                                         self.reply_from_alias()
                                             .filter(|_| self.aliases.len() > 1)
@@ -4025,6 +4036,7 @@ impl Render for Fax {
             .children(self.render_filters(p, cx))
             .children(self.render_late(p, cx))
             .children(self.render_later(p, cx))
+            .children(self.render_templates(p, cx))
             .children(self.render_feedback(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }

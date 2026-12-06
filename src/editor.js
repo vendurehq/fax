@@ -235,18 +235,78 @@
     return out;
   }
 
+  // ---- Markdown, for a template ----
+
+  // Characters that can start a format. A backslash keeps each as text.
+  const mdEsc = (s) => s.replace(/[\\`*_[\]<>~#|&]/g, '\\$&');
+  // A marker at the start of a line that would make a list or a heading.
+  const mdLines = (s) => s.split('\n').map((l) => l.trimStart()
+    .replace(/^([-+=])/, '\\$1').replace(/^(\d+)([.)])/, '$1\\$2')).join('\n');
+  // A URL in angle brackets, so that spaces and parentheses stay in it.
+  const mdUrl = (url) => '<' + url.replace(/[<>\s]/g, encodeURIComponent) + '>';
+  const longest = (s) => Math.max(0, ...(s.match(/`+/g) || []).map((t) => t.length));
+
+  // A mark around text. Spaces at the ends stay outside of the mark.
+  function mark(m, s) {
+    const [, lead, core, trail] = s.match(/^(\s*)([\s\S]*?)(\s*)$/);
+    return core ? lead + m + core + m + trail : s;
+  }
+
+  // The inline nodes of the editor form as Markdown.
+  function mdInline(nodes) {
+    let out = '';
+    for (const n of nodes) {
+      if (n.nodeType === 3) {
+        out += mdEsc(text(n.data));
+        continue;
+      }
+      if (n.nodeType !== 1) continue;
+      const inner = () => mdInline(n.childNodes);
+      switch (n.tagName) {
+        case 'STRONG': out += mark('**', inner()); break;
+        case 'EM': out += mark('*', inner()); break;
+        case 'DEL': out += mark('~~', inner()); break;
+        case 'CODE': {
+          const code = text(n.textContent);
+          const ticks = '`'.repeat(longest(code) + 1);
+          const pad = /^`|`$/.test(code) ? ' ' : '';
+          out += ticks + pad + code + pad + ticks;
+          break;
+        }
+        case 'A': {
+          const url = n.getAttribute('href') || '';
+          out += url ? `[${inner()}](${mdUrl(url)})` : inner();
+          break;
+        }
+        case 'BR': out += '\\\n'; break;
+        case 'IMG': {
+          const src = n.getAttribute('src') || '';
+          if (src) out += `![${mdEsc(n.getAttribute('alt') || '')}](${mdUrl(src)})`;
+          break;
+        }
+        default: out += inner();
+      }
+    }
+    return out;
+  }
+
   // The text of the blocks of the editor form. It reads that HTML again,
-  // so that the two parts always have the same content.
-  function textBlocks(nodes) {
+  // so that the two parts always have the same content. With `md`, it
+  // gives Markdown, which `markdown.rs` reads as the same blocks.
+  function textBlocks(nodes, md) {
+    const para = (n) => (md ? mdLines(mdInline(n)) : inlineText(n));
     const out = [];
     for (const n of nodes) {
       if (n.nodeType !== 1) {
-        if (text(n.textContent || '').trim()) out.push(text(n.textContent));
+        if (text(n.textContent || '').trim()) out.push(para([n]));
         continue;
       }
       switch (n.tagName) {
+        case 'H1': case 'H2': case 'H3':
+          out.push((md ? '#'.repeat(Number(n.tagName[1])) + ' ' : '') + para(n.childNodes));
+          break;
         case 'BLOCKQUOTE':
-          out.push(textBlocks(n.childNodes).join('\n\n').split('\n')
+          out.push(textBlocks(n.childNodes, md).join('\n\n').split('\n')
             .map((l) => (l ? '> ' + l : '>')).join('\n'));
           break;
         case 'UL': case 'OL': {
@@ -257,21 +317,26 @@
             let run = [];
             for (const c of li.childNodes) {
               if (c.nodeType === 1 && (c.tagName === 'UL' || c.tagName === 'OL' || c.tagName === 'P')) {
-                if (run.length) parts.push(inlineText(run));
+                if (run.length) parts.push(para(run));
                 run = [];
-                parts.push(...textBlocks([c]));
+                parts.push(...textBlocks([c], md));
               } else run.push(c);
             }
-            if (run.length) parts.push(inlineText(run));
+            if (run.length) parts.push(para(run));
             const indent = ' '.repeat(marker.length);
             const lines = parts.join('\n').split('\n');
             return marker + lines[0] + lines.slice(1).map((l) => '\n' + (l ? indent + l : '')).join('');
           }).join('\n'));
           break;
         }
-        case 'PRE': out.push(text(n.textContent)); break;
+        case 'PRE': {
+          const code = text(n.textContent);
+          const fence = '`'.repeat(Math.max(3, longest(code) + 1));
+          out.push(md ? `${fence}\n${code.replace(/\n$/, '')}\n${fence}` : code);
+          break;
+        }
         case 'HR': out.push('---'); break;
-        default: out.push(inlineText(n.childNodes));
+        default: out.push(para(n.childNodes));
       }
     }
     return out;
@@ -307,6 +372,7 @@
       empty: !html,
       signature: state,
       quote: quoted,
+      markdown: textBlocks(parsed.childNodes, true).join('\n\n'),
     };
   }
 
@@ -863,6 +929,25 @@
     },
     setLink,
     paste,
+    // A template, as a paste of its HTML at the caret. When the caret is not
+    // in the body, such as in the signature or the quote, the template goes
+    // into a new paragraph at the end of the body.
+    insert(html) {
+      doc.focus();
+      const sel = getSelection();
+      const node = sel.rangeCount ? sel.anchorNode : null;
+      if (!node || !bodyNodes().some((n) => n === node || n.contains(node))) {
+        ensureParagraph();
+        const last = bodyNodes().pop();
+        if (blank(last)) {
+          caretTo(last, 0);
+        } else {
+          caretTo(last, last.nodeType === 3 ? last.length : last.childNodes.length);
+          document.execCommand('insertParagraph');
+        }
+      }
+      paste(html, '');
+    },
     output,
     send() { post(output()); },
     // The scenes use the functions below.

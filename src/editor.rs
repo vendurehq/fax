@@ -108,6 +108,10 @@ pub enum EditorEvent {
     Attach,
     /// Files that the user dropped on the page. The page never gets them.
     Drop(Vec<std::path::PathBuf>),
+    /// `⌘⇧T`: open the templates.
+    Templates,
+    /// The body as Markdown after `body`, without the signature and the quote.
+    Body(String),
 }
 
 /// The signature in the document at send.
@@ -154,6 +158,9 @@ pub enum Message {
         /// `None` when the document has no quote.
         #[serde(default)]
         quote: Option<QuoteState>,
+        /// The body as Markdown.
+        #[serde(default)]
+        markdown: String,
     },
 }
 
@@ -280,6 +287,8 @@ pub struct Editor {
 enum Ask {
     Send,
     Save,
+    /// The body for a template.
+    Body,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -472,10 +481,14 @@ impl Editor {
                 empty,
                 signature,
                 quote,
+                markdown,
             } => {
                 let Some(ask) = self.asked.pop_front() else {
                     return;
                 };
+                if ask == Ask::Body {
+                    return cx.emit(EditorEvent::Body(markdown));
+                }
                 let open = quote.as_ref().is_some_and(|state| state.open);
                 let quote = quote
                     .zip(self.quote.as_ref())
@@ -497,8 +510,8 @@ impl Editor {
                     _ => {}
                 }
                 cx.emit(match ask {
-                    Ask::Send => EditorEvent::Output(parts),
                     Ask::Save => EditorEvent::Snapshot(parts),
+                    _ => EditorEvent::Output(parts),
                 });
             }
         }
@@ -563,10 +576,32 @@ impl Editor {
         self.ask(Ask::Save, cx);
     }
 
+    /// Ask for the body as Markdown. It comes as `EditorEvent::Body`.
+    pub fn body(&mut self, cx: &mut Context<Self>) {
+        self.ask(Ask::Body, cx);
+    }
+
+    /// Insert `markdown` at the caret, as a paste of its HTML. The page puts it
+    /// into the body, also when the caret is in the signature or the quote.
+    pub fn insert(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.body {
+            Body::Web(_) => {
+                let html = js_string(&markdown::to_html(markdown));
+                self.eval(format!("fax.insert({html})"), cx);
+            }
+            Body::Text(text) => text.update(cx, |text, cx| text.insert(markdown.to_string(), window, cx)),
+        }
+    }
+
     fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
         self.asked.push_back(ask);
         match &self.body {
             Body::Web(_) => self.eval("fax.send()".into(), cx),
+            Body::Text(text) if ask == Ask::Body => {
+                let markdown = text.read(cx).value().to_string();
+                self.asked.pop_back();
+                cx.emit(EditorEvent::Body(markdown));
+            }
             Body::Text(text) => {
                 // A line break in the text is a line break in the HTML.
                 let source = text.read(cx).value().replace('\n', "  \n");
@@ -583,8 +618,8 @@ impl Editor {
                 }
                 self.asked.pop_back();
                 cx.emit(match ask {
-                    Ask::Send => EditorEvent::Output(parts),
                     Ask::Save => EditorEvent::Snapshot(parts),
+                    _ => EditorEvent::Output(parts),
                 });
             }
         }
@@ -827,6 +862,7 @@ impl Editor {
             "s" if modifiers.shift => self.remove_signature(cx),
             "o" if modifiers.shift => self.toggle_quote(cx),
             "a" if modifiers.shift => cx.emit(EditorEvent::Attach),
+            "t" if modifiers.shift => cx.emit(EditorEvent::Templates),
             _ => return,
         }
         cx.stop_propagation();
@@ -961,6 +997,7 @@ mod tests {
                 empty: false,
                 signature: Some(SignatureState::Edited("<b>A</b>".into())),
                 quote: None,
+                markdown: String::new(),
             })
         );
         assert_eq!(
@@ -971,6 +1008,7 @@ mod tests {
                 empty: true,
                 signature: Some(SignatureState::Original),
                 quote: None,
+                markdown: String::new(),
             })
         );
         for other in [
@@ -1007,11 +1045,67 @@ mod tests {
             empty: false,
             signature: None,
             quote: None,
+            markdown: "x".into(),
         };
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |editor, cx| editor.message(output(), window, cx))
         })
         .unwrap();
         assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn reads_the_body_as_markdown() {
+        assert_eq!(
+            parse(r#"{"t":"output","html":"<p>a</p>","text":"a","empty":false,"signature":null,"markdown":"**a**"}"#),
+            Some(Message::Output {
+                html: "<p>a</p>".into(),
+                text: "a".into(),
+                empty: false,
+                signature: None,
+                quote: None,
+                markdown: "**a**".into(),
+            })
+        );
+    }
+
+    #[gpui_kit::test]
+    fn inserts_markdown_at_the_caret_and_gives_the_body_without_the_signature(cx: &mut TestAppContext) {
+        let (window, editor) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let signature = Some(crate::signature::Signature::new("<p>Ann Lee</p>".into()));
+                cx.new(|cx| Editor::new(Kind::Compose, signature, window, cx))
+            })
+            .unwrap()
+        });
+        let events: Rc<RefCell<Vec<EditorEvent>>> = Rc::default();
+        let _events = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+        });
+        cx.update_window(window, |_, window, cx| editor.update(cx, |editor, cx| editor.focus(window, cx)))
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.input("Hello ", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.insert("**Ann**", window, cx);
+                editor.body(cx);
+            })
+        })
+        .unwrap();
+        let body = events.borrow().iter().find_map(|event| match event {
+            EditorEvent::Body(body) => Some(body.clone()),
+            _ => None,
+        });
+        assert_eq!(body.as_deref(), Some("Hello **Ann**"));
+        assert!(!events.borrow().iter().any(|event| matches!(event, EditorEvent::Output(_))));
     }
 }

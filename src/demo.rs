@@ -1114,3 +1114,39 @@ pub fn filters() -> Vec<Filter> {
         },
     ]
 }
+
+/// The body of the template "Invoice reminder".
+pub const REMINDER: &str = "This is a reminder that **invoice 2318** is due on Friday. \
+You can pay it in the [billing portal](https://example.com/billing).\n\n\
+- Amount: 1,240 EUR\n\
+- Reference: `2318`\n\n\
+Thanks, and have a good week.";
+
+/// The templates of demo mode. They are in memory only.
+pub fn templates() -> Vec<crate::templates::Template> {
+    [
+        ("Invoice reminder", REMINDER),
+        (
+            "Meeting follow-up",
+            "Thanks for the call today. Here are the next steps:\n\n1. Send the draft contract\n2. Book the workshop room",
+        ),
+        (
+            "Out of office",
+            "I am away until **Monday, 12 January**. For urgent questions, write to help@example.com.",
+        ),
+        ("Received, thanks", "Thanks, I got it. I will answer in detail by Friday."),
+        ("Referral to support", "Our support team can help with this. Please write to help@example.com."),
+    ]
+    .map(|(name, body)| crate::templates::Template {
+        name: name.into(),
+        body: body.into(),
+    })
+    .to_vec()
+}
+
+/// A template with script, event attributes and unsafe links in its body.
+pub const HOSTILE_TEMPLATE: &str = "Hostile <script>window.faxHostile = 1</script> text\n\n\
+<img src=\"x\" onerror=\"window.faxHostile = 2\">\n\n\
+[a link](javascript:window.faxHostile=3) and <a href=\"javascript:window.faxHostile=4\">raw</a>\n\n\
+<iframe srcdoc=\"<script>parent.faxHostile = 5</script>\"></iframe>\n\n\
+![image](javascript:window.faxHostile=6) <style>body { display: none }</style>";
