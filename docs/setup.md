@@ -64,7 +64,7 @@ Fax reads the Google client from the first source that has a client ID:
 
 The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. The sign-out button removes it.
 
-In the settings (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json` and `scheduled.json`. They keep the Jev key, `check_for_updates`, `undo_send_seconds` and `show_images`. A client of the environment variables or of the build cannot be removed there.
+In the settings (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json`, `scheduled.json` and the [local mail](privacy.md#local-mail). They keep the Jev key, `check_for_updates`, `undo_send_seconds` and `show_images`. A client of the environment variables or of the build cannot be removed there.
 
 ### Setup file
 

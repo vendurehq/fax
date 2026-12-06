@@ -47,7 +47,7 @@
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘R` | Sync |
-| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
 | `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |

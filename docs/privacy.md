@@ -11,7 +11,19 @@ Fax sends data to these services only:
 
 A remote image tells its sender that you opened the mail, and when. The request also gives the image host your IP address, which shows your approximate location, and the user agent of macOS WebKit. Fax sends no referrer and no cookie from an earlier session. Many newsletters use a tracking pixel for this. Turn off **Show images in mails** in the settings (`⌘,`) to stop it. Then the image button of a thread shows the images of that thread only.
 
+Fax keeps a copy of your mail on your Mac. See [Local mail](#local-mail).
+
 Fax keeps these files on your Mac: `config.json` with the client ID and the settings, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. The refresh token, the client secret and the Jev key are in the keychain. Fax writes a setup file only when you export one, to the place that you choose. An import reads only the file that you choose or drop, and does not keep its path. Fax writes no mail content to its log on stderr. When Fax stops because of an internal error, it writes the place in its source code (file, line and column), the version, the time and the thread name to `~/Library/Application Support/fax/panic.log` (mode 0600, the 5 newest entries). When an error of macOS (an Objective-C exception) stops Fax, the entry also has the name of the exception, such as `NSRangeException`, but not its text. The file has no mail content, no account data and no error text. Sign-out keeps it. Send it with a crash report, or delete it.
+
+## Local mail
+
+Fax keeps the threads of your views with their bodies in `~/Library/Application Support/fax/mail.sqlite`, so that a thread opens without a request to Gmail. The file contains the headers, the text and the HTML of each message, and the labels. It does not contain the bytes of attachments or of inline images. They load from Gmail when you open them, as before.
+
+- The file is not encrypted. It and its `-wal` and `-shm` files have mode 0600, so only your macOS user can read them. FileVault encrypts the disk. Without FileVault, a person with the disk can read the mail.
+- Sign-out deletes the file. **Clear local mail** in the settings (`⌘,`) deletes it at once and shows its size. It also works on the welcome screen, for example after Google ended the session and Fax kept the file. When macOS does not let Fax delete the file, the status line says `Local mail not cleared` and the file stays. After a clear, the next sync of a view stores its threads again. An answer of Gmail for a request that began before the clear does not go into the new file.
+- When Gmail confirms that you moved a thread to Trash or marked it as spam, the thread leaves the file. A thread whose messages are all in Trash or Spam does not go in. A thread that Gmail no longer has (HTTP 404) leaves the file when Fax asks for it. A thread that only left a view stays until eviction.
+- Above 2 GB of mail data, Fax removes the threads that you opened or that it stored longest ago. It checks at the start and once a day. See [Sync and Gmail quota](sync-and-quota.md).
+- Demo mode, a capture and a test build write no such file. Their store is in memory.
 
 ## Feedback
 
