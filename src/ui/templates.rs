@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{Fax, icon};
-use crate::templates::Templates;
+use crate::templates::{Template, Templates};
 use crate::theme::{self, Palette};
 
 const ROW_HEIGHT: Pixels = px(32.);
@@ -34,8 +34,8 @@ pub enum Mode {
 
 /// What the host does after a key or a click.
 pub enum Done {
-    /// Close the picker and insert this Markdown at the caret.
-    Insert(String),
+    /// Close the picker and insert the body of this template at the caret.
+    Insert(Template),
     /// Ask the editor for its body. It comes back with `Picker::set_body`.
     Body,
 }
@@ -50,6 +50,9 @@ pub struct Picker {
     mode: Mode,
     /// The body of the editor for a save. `None` until the editor gives it.
     body: Option<String>,
+    /// The subject of the message for a save. The composer gives it with the body,
+    /// and the reply box gives none.
+    subject: String,
     /// Why the last change failed.
     note: Option<String>,
     _events: Subscription,
@@ -97,6 +100,7 @@ impl Picker {
             filter: String::new(),
             mode: Mode::Pick,
             body: None,
+            subject: String::new(),
             note: None,
             _events: events,
         }
@@ -111,6 +115,13 @@ impl Picker {
     pub fn set_body(&mut self, body: String) {
         if self.mode == Mode::Save {
             self.body = Some(body);
+        }
+    }
+
+    /// The subject of the message for the save.
+    pub fn set_subject(&mut self, subject: String) {
+        if self.mode == Mode::Save {
+            self.subject = subject;
         }
     }
 
@@ -130,12 +141,12 @@ impl Picker {
             Mode::Pick => {
                 let rows = self.rows(cx);
                 return match rows.get(self.highlight) {
-                    Some(&index) => templates(cx).get(index).map(|t| Done::Insert(t.body.clone())),
+                    Some(&index) => templates(cx).get(index).cloned().map(Done::Insert),
                     None => self.save(window, cx),
                 };
             }
             // The body comes in a moment. Without it, Enter waits.
-            Mode::Save => templates(cx).add(&name, &self.body.clone()?),
+            Mode::Save => templates(cx).add(&name, &self.subject, &self.body.clone()?),
             Mode::Rename(index) => templates(cx).rename(index, &name),
             Mode::Delete(index) => templates(cx).remove(index),
         };
@@ -161,6 +172,7 @@ impl Picker {
     fn save(&mut self, window: &mut Window, cx: &mut App) -> Option<Done> {
         self.mode = Mode::Save;
         self.body = None;
+        self.subject.clear();
         self.note = None;
         self.prompt("Template name", None, window, cx);
         Some(Done::Body)
@@ -201,6 +213,7 @@ impl Picker {
     fn back(&mut self, window: &mut Window, cx: &mut App) {
         self.mode = Mode::Pick;
         self.body = None;
+        self.subject.clear();
         self.highlight = 0;
         self.filter.clear();
         self.input.update(cx, |input, cx| {
@@ -335,10 +348,25 @@ pub fn render<T: 'static>(
                     let name = templates(cx).get(index).map(|t| t.name.clone()).unwrap_or_default();
                     format!("Rename the template “{name}”.")
                 }
+                _ if !picker.subject.is_empty() => {
+                    "Save the subject and the text of the message as a template. The signature and the quote stay out."
+                        .into()
+                }
                 _ => "Save the text of the message as a template. The signature and the quote stay out.".into(),
             };
+            let subject = (picker.mode == Mode::Save && !picker.subject.is_empty()).then(|| {
+                div()
+                    .id("templates-subject")
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .truncate()
+                    .text_color(p.text_tertiary)
+                    .child(format!("Subject: {}", picker.subject))
+                    .test_support()
+            });
             card.child(header(field))
                 .child(line(about, p.text_secondary))
+                .children(subject)
                 .children(note)
                 .child(hints(&["↵ Save", "Esc Back"], p))
         }
@@ -446,8 +474,13 @@ fn list<T: 'static>(
             continue;
         };
         let highlighted = row == picker.highlight;
-        let text = crate::markdown::to_text(&template.body);
-        let first_line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").to_string();
+        // The subject names the template better than the first line of its body.
+        let preview = if template.subject.is_empty() {
+            let text = crate::markdown::to_text(&template.body);
+            text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").to_string()
+        } else {
+            format!("Subject: {}", template.subject)
+        };
         let action = |name: &'static str, tip_id: &'static str, act: fn(&mut Picker, usize, &mut Window, &mut App)| {
             div()
                 .id((tip_id, index))
@@ -489,11 +522,12 @@ fn list<T: 'static>(
                         cx.notify();
                     }
                 }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    then(this, Done::Insert(template.body.clone()), window, cx)
+                .on_click(cx.listener({
+                    let template = template.clone();
+                    move |this, _, window, cx| then(this, Done::Insert(template.clone()), window, cx)
                 }))
                 .child(div().flex_none().max_w(px(180.)).truncate().child(template.name.clone()))
-                .child(div().flex_1().min_w_0().truncate().text_color(p.text_tertiary).child(first_line))
+                .child(div().flex_1().min_w_0().truncate().text_color(p.text_tertiary).child(preview))
                 .when(highlighted, |item| {
                     item.child(action("pencil", "template-rename", Picker::rename))
                         .child(action("trash", "template-delete", Picker::delete))
@@ -568,11 +602,13 @@ impl Fax {
 
     fn reply_template_done(&mut self, done: Done, window: &mut Window, cx: &mut Context<Self>) {
         match done {
-            Done::Insert(body) => {
+            // The thread gives the subject of a reply, so the subject of the template
+            // does not go in.
+            Done::Insert(template) => {
                 self.templates = None;
                 self.reply.update(cx, |reply, cx| {
                     reply.focus(window, cx);
-                    reply.insert(&body, window, cx);
+                    reply.insert(&template.body, window, cx);
                 });
             }
             Done::Body => self.reply.update(cx, |reply, cx| reply.body(cx)),
@@ -645,6 +681,8 @@ mod tests {
     fn template(name: &str, body: &str) -> Template {
         Template {
             name: name.into(),
+            // The reply box does not use the subject of a template.
+            subject: format!("Subject of {name}"),
             body: body.into(),
         }
     }
@@ -742,8 +780,10 @@ mod tests {
         press(cx, window, "enter");
         assert_eq!(mode(cx, &fax), Some(Mode::Pick));
         assert_eq!(names(cx), ["Away", "Bye", "Thanks"]);
-        let saved = cx.read(|cx| cx.global::<Templates>().get(1).unwrap().body.clone());
-        assert_eq!(saved, "See you **soon**");
+        let saved = cx.read(|cx| cx.global::<Templates>().get(1).cloned().unwrap());
+        assert_eq!(saved.body, "See you **soon**");
+        // The subject of the thread is not a subject of the user.
+        assert_eq!(saved.subject, "");
 
         // The saved template is highlighted. `⌘R` renames it.
         press(cx, window, "cmd-r");

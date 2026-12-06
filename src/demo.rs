@@ -1176,6 +1176,7 @@ pub fn templates() -> Vec<crate::templates::Template> {
     ]
     .map(|(name, body)| crate::templates::Template {
         name: name.into(),
+        subject: String::new(),
         body: body.into(),
     })
     .to_vec()
