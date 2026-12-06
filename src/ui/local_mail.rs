@@ -21,7 +21,7 @@ use std::time::Instant;
 use gpui_kit::*;
 
 use super::{Fax, ThreadMeta, actions, icon};
-use crate::gmail::{self, Fetched, Gmail, Op, SPAM, Source, Thread, TRASH};
+use crate::gmail::{self, BATCH_THREADS, Fetched, Gmail, Op, SPAM, Source, Thread, TRASH};
 use crate::mail_store::{self, MailStore, thrown_away};
 use crate::net::Tally;
 use crate::theme::{self, Palette};
@@ -406,8 +406,9 @@ impl Fax {
         }
     }
 
-    /// Start a caching run for the open view after its sync. One thread loads after the
-    /// other, with the background budget. A run that runs stops.
+    /// Start a caching run for the open view after its sync. The threads load in batch
+    /// requests of `BATCH_THREADS`, one batch after the other, with the background budget.
+    /// A run that runs stops.
     pub(super) fn start_caching(&mut self, cx: &mut Context<Self>) {
         let run = self.local.run.fetch_add(1, Ordering::Relaxed) + 1;
         let Some(gmail) = self.gmail.clone() else {
@@ -428,39 +429,48 @@ impl Fax {
         cx.spawn(async move |this, cx| {
             let (started, tally) = (Instant::now(), Arc::new(Tally::default()));
             let (mut stored, mut bytes, mut outcome) = (0, 0, "done");
-            for id in ids {
+            let mut ids = ids.into_iter();
+            'run: loop {
                 let next = this.update(cx, |fax, _| {
-                    fax.caching(run, &gmail).then(|| (fax.wants_bodies(&id), fax.ticket()))
+                    fax.caching(run, &gmail).then(|| {
+                        let batch: Vec<String> =
+                            ids.by_ref().filter(|id| fax.wants_bodies(id)).take(BATCH_THREADS).collect();
+                        (batch, fax.ticket())
+                    })
                 });
-                let ticket = match next {
-                    Ok(Some((true, ticket))) => ticket,
-                    Ok(Some((false, _))) => continue,
+                let (batch, ticket) = match next {
+                    Ok(Some((batch, _))) if batch.is_empty() => break,
+                    Ok(Some(next)) => next,
                     _ => {
                         outcome = "stopped";
                         break;
                     }
                 };
-                let (job, session, counts, runs) = (id.clone(), gmail.clone(), tally.clone(), runs.clone());
-                let result = cx
+                let (job, session, counts, runs) = (batch.clone(), gmail.clone(), tally.clone(), runs.clone());
+                let results = cx
                     .background_executor()
                     .spawn(async move {
                         let current = || runs.load(Ordering::Relaxed) == run;
-                        session.thread_later(&job, &current, &counts)
+                        session.threads_later(&job, &current, &counts)
                     })
                     .await;
-                let taken = this.update(cx, |fax, _| fax.take_cached(run, &gmail, ticket, &id, result));
-                match taken {
-                    Ok(Ok(written)) => {
-                        stored += usize::from(written > 0);
-                        bytes += written;
-                    }
-                    Ok(Err(end)) => {
-                        outcome = end;
-                        break;
-                    }
-                    Err(_) => {
-                        outcome = "stopped";
-                        break;
+                // A batch that failed as a whole ends the run as its first thread would.
+                let results = results.unwrap_or_else(|error| vec![(batch[0].clone(), Err(error))]);
+                for (id, result) in results {
+                    let taken = this.update(cx, |fax, _| fax.take_cached(run, &gmail, ticket, &id, result));
+                    match taken {
+                        Ok(Ok(written)) => {
+                            stored += usize::from(written > 0);
+                            bytes += written;
+                        }
+                        Ok(Err(end)) => {
+                            outcome = end;
+                            break 'run;
+                        }
+                        Err(_) => {
+                            outcome = "stopped";
+                            break 'run;
+                        }
                     }
                 }
             }
