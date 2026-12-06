@@ -4,12 +4,22 @@
 use super::*;
 use crate::templates::{Template, Templates};
 
-/// Give demo mode the templates of `demo.rs`. Demo mode starts without templates.
+/// The subject of the template "Invoice reminder" in the scenes.
+const SUBJECT: &str = "Invoice 2318 is due on Friday";
+
+/// Give demo mode the templates of `demo.rs`, and the subject `SUBJECT` to
+/// "Invoice reminder". Demo mode starts without templates.
 struct Fixture;
 
 impl Act for Fixture {
     fn play(&self, _: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
-        cx.set_global(Templates::with(demo::templates()));
+        let mut items = demo::templates();
+        for item in &mut items {
+            if item.name == "Invoice reminder" {
+                item.subject = SUBJECT.into();
+            }
+        }
+        cx.set_global(Templates::with(items));
     }
 }
 
@@ -20,6 +30,7 @@ impl Act for Hostile {
     fn play(&self, _: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
         cx.set_global(Templates::with(vec![Template {
             name: "Hostile".into(),
+            subject: String::new(),
             body: demo::HOSTILE_TEMPLATE.into(),
         }]));
     }
@@ -34,7 +45,7 @@ const BETWEEN: &str = "(() => { const m = fax.output().markdown; \
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "templates",
-        about: "The template picker (`⌘⇧T`) of a new message, with \"re\" typed in its filter",
+        about: "The template picker (`⌘⇧T`) of a new message, with \"re\" typed in its filter. \"Invoice reminder\" shows its subject",
         steps: &[
             Do(&Fixture),
             Press("c"),
@@ -62,7 +73,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "templates-save",
-        about: "The prompt that saves the body of a new message as a template, with a name typed",
+        about: "The prompt that saves the subject and the body of a new message as a template, with a name typed",
         steps: &[
             Do(&Fixture),
             Press("c"),
@@ -75,6 +86,22 @@ pub const SCENES: &[Scene] = &[
             Press("up"),
             Press("enter"),
             Type("Agenda"),
+        ],
+    },
+    Scene {
+        name: "templates-subject",
+        about: "A new message after the insert of \"Invoice reminder\" with an empty subject: the subject of the template is in the subject",
+        steps: &[
+            Do(&Fixture),
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Press("tab"),
+            Type("Hi Lena,"),
+            Press("enter"),
+            Press("cmd-shift-t"),
+            Type("rem"),
+            Press("enter"),
         ],
     },
     Scene {
@@ -138,6 +165,25 @@ pub const SCENES: &[Scene] = &[
             Type("rem"),
             Press("enter"),
             Sends(demo::REMINDER, Sig::Default),
+            // The typed subject stays.
+            Mail(&["Subject: Invoice 2318\r\n"]),
+            Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-template-subject",
+        about: "A template with a subject fills the empty subject of a new message, and the mail has it",
+        steps: &[
+            Do(&Fixture),
+            Press("c"),
+            Type("lena.fischer@example.com,"),
+            Press("tab"),
+            Press("tab"),
+            Press("cmd-shift-t"),
+            Type("rem"),
+            Press("enter"),
+            Sends(demo::REMINDER, Sig::Default),
+            Mail(&["Subject: Invoice 2318 is due on Friday\r\n"]),
             Press("cmd-enter"),
         ],
     },
