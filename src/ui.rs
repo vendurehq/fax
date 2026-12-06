@@ -2204,6 +2204,9 @@ impl Fax {
     }
 
     fn modify(&mut self, id: &str, add: Vec<String>, remove: Vec<String>, cx: &mut Context<Self>) {
+        if self.queue_change(id, &Change { add: add.clone(), remove: remove.clone() }, cx) {
+            return;
+        }
         // Demo mode has no configuration. It keeps the change in the
         // fixture data and shows no network error.
         if self.config.is_err() {
@@ -2219,11 +2222,8 @@ impl Fax {
                 .background_executor()
                 .spawn(async move { gmail.modify_thread(&job.0, &job.1, &job.2) })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => this.changed(&id, &Change { add, remove }),
-                Err(error) => this.set_status(error.to_string(), cx),
-            })
-            .ok();
+            this.update(cx, |this, cx| this.modified(&id, &Change { add, remove }, result, cx))
+                .ok();
         })
         .detach();
     }

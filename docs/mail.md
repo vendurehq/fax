@@ -99,7 +99,7 @@ Each change shows at once. If Gmail refuses it, the thread goes back as it was a
 
 ### Offline changes
 
-When a request of an action does not get to Gmail (no network, no DNS, a timeout), the change stays in Fax and waits. The sidebar says `Offline. 3 changes wait`. Archive, move to inbox, delete, restore from Trash, spam, not spam, the read mark, the star and labels wait in this way, also as bulk actions. When Gmail answers with an error, the thread goes back as before.
+When a request of an action does not get to Gmail (no network, no DNS, a timeout), the change stays in Fax and waits. The sidebar says `Offline. 3 changes wait`. Archive, move to inbox, delete, restore from Trash, spam, not spam, the read mark, the star and labels wait in this way, also as bulk actions. The read mark of a thread that you open waits too. When Gmail answers with an error, the thread goes back as before.
 
 - **Queue.** Fax keeps the waiting changes in `mail.sqlite` (see [Privacy](privacy.md#local-mail)). After a quit and a start, the changes show again, and a sync does not show the old state of their threads.
 - **Send.** After the next good check, a sync, a good action or a wake from sleep, Fax sends the changes one after the other, in their order. The sidebar says `Sending N changes to Gmail…`. A change goes from the queue when Gmail accepts it. When the connection breaks again, the rest waits.

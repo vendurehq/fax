@@ -186,6 +186,40 @@ impl Fax {
         Some(action)
     }
 
+    /// A label change that is not an action of the notice, for example the read mark of
+    /// a thread that opens. When the thread waits in the queue, the change goes to the end
+    /// of the queue and shows at once. True when it did.
+    pub(super) fn queue_change(&mut self, id: &str, change: &super::Change, cx: &mut Context<Self>) -> bool {
+        if !self.offline.waits(id) {
+            return false;
+        }
+        let ops = [Op::Labels { add: change.add.clone(), remove: change.remove.clone() }];
+        if self.enqueue(id, &ops, None).is_none() {
+            return false;
+        }
+        self.changed(id, change);
+        self.replay(cx);
+        true
+    }
+
+    /// The result of the request of `modify`. A change that did not reach Gmail waits in
+    /// the queue and shows at once.
+    pub(super) fn modified(&mut self, id: &str, change: &super::Change, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+        let error = match result {
+            Ok(()) => {
+                self.changed(id, change);
+                return self.replay(cx);
+            }
+            Err(error) => error,
+        };
+        let ops = [Op::Labels { add: change.add.clone(), remove: change.remove.clone() }];
+        if self.queue_failed(&error, id, &ops, None).is_some() {
+            self.changed(id, change);
+            return cx.notify();
+        }
+        self.set_status(error.to_string(), cx);
+    }
+
     /// Take an action out of the queue for an undo. True when its requests did not
     /// go: nothing must go to Gmail then. An action whose requests go now sends its
     /// inverse when Gmail accepted them.
@@ -473,7 +507,7 @@ mod tests {
 
     use super::super::test_support::{fetched, ids, inbox, open, press, refs};
     use super::super::{Fax, Kind};
-    use crate::gmail::{Gmail, INBOX, Op};
+    use crate::gmail::{Gmail, INBOX, Op, UNREAD};
     use crate::net;
 
     const ME: &str = "me@example.com";
@@ -610,6 +644,21 @@ mod tests {
             assert_eq!(queued(fax).len(), 1);
             fax.act("a", Kind::Star, window, cx);
             assert!(queued(fax).is_empty(), "{:?}", queued(fax));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_read_mark_of_an_opened_thread_waits_without_a_connection(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, _, cx| {
+            let read = super::super::Change { add: Vec::new(), remove: vec![UNREAD.into()] };
+            fax.modified("b", &read, Err(lost()), cx);
+            assert_eq!(queued(fax), [("b".to_string(), vec![Op::labels(&[], &[UNREAD])])]);
+            assert!(fax.status.is_empty(), "{}", fax.status);
+            // The next change of a thread that waits goes to the end of the queue.
+            fax.modify("b", vec!["L1".into()], Vec::new(), cx);
+            assert_eq!(queued(fax).len(), 2);
+            assert!(fax.threads[1].has_label("L1"));
         });
     }
 
