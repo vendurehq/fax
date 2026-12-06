@@ -31,6 +31,7 @@
 - Save a reply that you write often as a template, and insert it with `⌘⇧T`.
 - Describe a smart filter in plain words. Preview its matches before you turn on its label and other actions.
 - Select conversations with `x`, extend the range with `⇧J` or `⇧K`, then archive, star or label them together.
+- Get a macOS notification for new inbox mail, and the count of unread inbox threads on the Dock icon. See [Notifications](docs/notifications.md).
 - Open a thread without a wait. Fax keeps the mail of your views on this Mac and loads the bodies in the background. See [Privacy](docs/privacy.md#local-mail).
 
 ## Quick start
@@ -77,6 +78,7 @@ The [docs](docs/README.md) folder has the full documentation:
 - [Triage and smart filters](docs/triage.md): Jev triage, smart filters and their sync across Macs.
 - [Mail](docs/mail.md): labels, filters, search, older threads, mail rendering, the conversation view, attachments, thread actions, selection.
 - [Writing](docs/writing.md): the editor, new messages, the From address, reply all and forward, drafts, Undo Send, Send later.
+- [Notifications and the Dock badge](docs/notifications.md): new mail and the count of unread inbox threads.
 - [Keys](docs/keys.md): the key tables.
 - [Sync and Gmail quota](docs/sync-and-quota.md): the cost of each request and the pace of the sync.
 - [Limits](docs/limits.md): what Fax does not do.

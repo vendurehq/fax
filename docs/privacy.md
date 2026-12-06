@@ -13,6 +13,8 @@ A remote image tells its sender that you opened the mail, and when. The request 
 
 Fax keeps a copy of your mail on your Mac. See [Local mail](#local-mail).
 
+Fax gives the sender and the subject of new mail to the notification system of macOS. See [Notifications](#notifications).
+
 Fax keeps these files on your Mac: `config.json` with the client ID and the settings, the Jev answers in `~/Library/Application Support/fax/triage.json` and the contacts in `~/Library/Caches/fax/contacts.json`. Sign-out deletes the last two. Your [templates](writing.md#templates) are in `~/Library/Application Support/fax/templates.json`, with mode 0600. They contain the text that you saved, not mail of the account, so sign-out keeps the file. Demo mode, a capture and a test build do not read or write it. The refresh token, the client secret and the Jev key are in the keychain. Fax writes a setup file only when you export one, to the place that you choose. An import reads only the file that you choose or drop, and does not keep its path. Fax writes no mail content to its log on stderr. When Fax stops because of an internal error, it writes the place in its source code (file, line and column), the version, the time and the thread name to `~/Library/Application Support/fax/panic.log` (mode 0600, the 5 newest entries). When an error of macOS (an Objective-C exception) stops Fax, the entry also has the name of the exception, such as `NSRangeException`, but not its text. The file has no mail content, no account data and no error text. Sign-out keeps it. Send it with a crash report, or delete it.
 
 ## Local mail
@@ -24,6 +26,10 @@ Fax keeps the threads of your views with their bodies in `~/Library/Application 
 - When Gmail confirms that you moved a thread to Trash or marked it as spam, the thread leaves the file. A thread whose messages are all in Trash or Spam does not go in. A thread that Gmail no longer has (HTTP 404) leaves the file when Fax asks for it. A thread that only left a view stays until eviction.
 - Above 2 GB of mail data, Fax removes the threads that you opened or that it stored longest ago. It checks at the start and once a day. See [Sync and Gmail quota](sync-and-quota.md).
 - Demo mode, a capture and a test build write no such file. Their store is in memory.
+
+## Notifications
+
+When **New mail** is on in the settings (`⌘,`) and you allowed notifications for Fax, Fax gives the sender name (or the address) and the subject of new inbox mail to the notification system of macOS (`UNUserNotificationCenter`). That is the purpose of a notification. macOS can show it on the lock screen and keeps it in the Notification Center until you remove it. **System Settings › Notifications › Fax** sets where and how it shows, for example **Show previews: Never** or no lock screen. The badge on the Dock icon shows a count only. Fax sends no notification data to a service, and writes no sender or subject to its log. See [Notifications and the Dock badge](notifications.md).
 
 ## Feedback
 

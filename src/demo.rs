@@ -296,6 +296,43 @@ const HOSTILE: &str = r##"<p id="lead">This mail tries to leave the mail view.</
 <script>document.title = 'HIJACK'</script>
 <div class="gmail_quote">On Mon, 3 Nov 2026 at 09:00, Alex Morgan &lt;alex.morgan@example.com&gt; wrote:<br><blockquote class="gmail_quote">Earlier text of the thread.</blockquote></div>"##;
 
+/// A mail with a full colored design: a dark header, a photo with saturated
+/// colors, a light callout, a colored button, a block with a background image
+/// and white text, an emoji and a grey footer. The images are `data:` URLs, so
+/// a capture needs no network. The scenes `mail-colors-*` use it.
+const FESTIVAL: &str = r#"<table width="100%" cellpadding="0" cellspacing="0" style="font-family:Helvetica,Arial,sans-serif;background:#ffffff;max-width:600px">
+<tr><td style="background:#1e1b4b;color:#ffffff;padding:18px 24px;font-size:20px;font-weight:bold">Harbor Lights Festival <span style="color:#fbbf24">&#9733;</span></td></tr>
+<tr><td><img id="photo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc2MDAnIGhlaWdodD0nMTYwJyB2aWV3Qm94PScwIDAgNjAwIDE2MCc+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSdzJyB4MT0nMCcgeTE9JzAnIHgyPScwJyB5Mj0nMSc+PHN0b3Agb2Zmc2V0PScwJyBzdG9wLWNvbG9yPScjZmY3YTU5Jy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjZmZkMTY2Jy8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9JzYwMCcgaGVpZ2h0PScxNjAnIGZpbGw9J3VybCgjcyknLz48Y2lyY2xlIGN4PSc0NzAnIGN5PSc3MCcgcj0nMzQnIGZpbGw9JyNmZmY0YzInLz48cmVjdCB5PScxMTInIHdpZHRoPSc2MDAnIGhlaWdodD0nNDgnIGZpbGw9JyMxZDRlZDgnLz48cmVjdCB4PSc0MCcgeT0nNjAnIHdpZHRoPSc0MCcgaGVpZ2h0PSc1MicgZmlsbD0nI2ZmMDAwMCcvPjxyZWN0IHg9JzkwJyB5PSc3MCcgd2lkdGg9JzQwJyBoZWlnaHQ9JzQyJyBmaWxsPScjMDBjMDAwJy8+PHJlY3QgeD0nMTQwJyB5PSc1MCcgd2lkdGg9JzQwJyBoZWlnaHQ9JzYyJyBmaWxsPScjMDAwMGZmJy8+PHJlY3QgeD0nMTkwJyB5PSc4MCcgd2lkdGg9JzQwJyBoZWlnaHQ9JzMyJyBmaWxsPScjZmZkMDAwJy8+PC9zdmc+" width="600" height="160" alt="The harbor at sunset" style="display:block;width:100%;height:auto"></td></tr>
+<tr><td style="padding:24px;color:#374151;font-size:15px;line-height:1.5">
+<h1 style="margin:0 0 8px;font-size:24px;color:#111827">Three nights of music by the water &#127926;</h1>
+<p style="margin:0 0 12px">Tickets for the summer festival are on sale now. Forty bands play on two stages at the old harbor.</p>
+<div style="background:#fef3c7;border-left:4px solid #f59e0b;padding:12px 16px;color:#92400e;margin:16px 0">The early bird price ends on Friday.</div>
+<a href="https://example.com/tickets" style="display:inline-block;background:#e11d48;color:#ffffff;padding:12px 28px;border-radius:6px;text-decoration:none;font-weight:bold">Get tickets</a>
+<p style="margin:16px 0 0">See the <a href="https://example.com/lineup" style="color:#2563eb">full line-up</a> and the <span style="color:#059669;font-weight:bold">green travel</span> options.</p>
+</td></tr>
+<tr><td id="night" style="background-image:url(data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHdpZHRoPSc2MDAnIGhlaWdodD0nMTIwJyB2aWV3Qm94PScwIDAgNjAwIDEyMCc+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSduJyB4MT0nMCcgeTE9JzAnIHgyPScxJyB5Mj0nMSc+PHN0b3Agb2Zmc2V0PScwJyBzdG9wLWNvbG9yPScjMGYxNzJhJy8+PHN0b3Agb2Zmc2V0PScxJyBzdG9wLWNvbG9yPScjNmQyOGQ5Jy8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9JzYwMCcgaGVpZ2h0PScxMjAnIGZpbGw9J3VybCgjbiknLz48Y2lyY2xlIGN4PSc1MjAnIGN5PSczMCcgcj0nMycgZmlsbD0nI2ZmZicvPjxjaXJjbGUgY3g9JzQ3MCcgY3k9JzYwJyByPScyJyBmaWxsPScjZmZmJy8+PGNpcmNsZSBjeD0nNTYwJyBjeT0nODAnIHI9JzInIGZpbGw9JyNmZmYnLz48L3N2Zz4=);background-size:cover;padding:28px 24px;color:#ffffff;font-size:18px;font-weight:bold">The camp site opens at noon on day one.</td></tr>
+<tr><td style="background:#f3f4f6;padding:16px 24px;color:#6b7280;font-size:12px">You get this mail because you signed up at example.com. <a href="https://example.com/unsubscribe" style="color:#6b7280">Unsubscribe</a></td></tr>
+</table>"#;
+
+/// An archived mail with the colored design `FESTIVAL`.
+pub fn festival() -> Thread {
+    let mut thread = thread(
+        "festival",
+        &[],
+        vec![Mail {
+            html: Some(FESTIVAL),
+            ..mail(
+                ("Harbor Lights", "news@example.com"),
+                "Three nights of music by the water",
+                at(2, 10, 0),
+                "Tickets for the summer festival are on sale now.",
+            )
+        }],
+    );
+    thread.messages[0].label_ids.retain(|label| label != "INBOX");
+    thread
+}
+
 /// The thread of `HOSTILE`, archived.
 pub fn hostile() -> Thread {
     let mut hostile = thread(

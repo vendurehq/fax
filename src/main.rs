@@ -20,8 +20,10 @@ mod markdown;
 mod menu;
 mod mime;
 mod net;
+mod notifications;
 mod oauth;
 mod panic_log;
+mod quick_look;
 mod recipients;
 mod reply;
 mod schedule;
@@ -170,6 +172,19 @@ fn main() {
                 })
             })
             .expect("the window opens");
+            // A click on a notification for new mail. See `notifications`.
+            if let Some(clicks) = notifications::install() {
+                let fax = fax.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(id) = clicks.recv().await {
+                        let _ = window.update(cx, |_, window, cx| {
+                            cx.activate(true);
+                            fax.update(cx, |fax, cx| fax.open_notified(&id, window, cx))
+                        });
+                    }
+                })
+                .detach();
+            }
             cx.spawn(async move |cx| {
                 while let Ok(urls) = opened_urls.recv().await {
                     let _ = window.update(cx, |_, window, cx| {
@@ -181,6 +196,12 @@ fn main() {
         }
         if !background {
             cx.activate(true);
+            // The file of an open Quick Look panel stays until here.
+            cx.on_app_quit(|_| {
+                attachments::remove_previews();
+                async {}
+            })
+            .detach();
         }
         cx.on_window_closed(|cx, _| cx.quit()).detach();
     });

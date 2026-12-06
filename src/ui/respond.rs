@@ -416,6 +416,7 @@ mod tests {
             expanded: &Default::default(),
             quotes: &Default::default(),
             recipients: &Default::default(),
+            original_colors: false,
         };
         let page = document(&thread, false, |_| String::new(), &page);
         let urls = fax_urls(&page);
