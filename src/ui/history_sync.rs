@@ -31,7 +31,8 @@ pub(super) struct History {
     /// is correct at this id, or later.
     pub(super) known: String,
     /// The threads that got a message with the label INBOX in the last history sync,
-    /// whatever view is open.
+    /// whatever view is open. A sync of another view than the inbox notifies them with
+    /// `notify_elsewhere`. The sync of the inbox notifies with `inbox_synced`.
     pub(super) new_inbox: Vec<String>,
 }
 
@@ -370,16 +371,14 @@ impl Fax {
                     current.get(id).copied()
                 }
             };
-            let new_inbox: Vec<String> = plan
+            let new_inbox: Vec<Thread> = plan
                 .added
                 .iter()
-                .filter(|(id, messages)| {
-                    data(id).is_some_and(|thread| {
-                        let mut new = thread.messages.iter().filter(|m| messages.contains(&m.id));
-                        new.any(|m| m.label_ids.iter().any(|l| l == INBOX))
-                    })
+                .filter_map(|(id, messages)| {
+                    let thread = data(id)?;
+                    let mut new = thread.messages.iter().filter(|m| messages.contains(&m.id));
+                    new.any(|m| m.label_ids.iter().any(|l| l == INBOX)).then(|| thread.clone())
                 })
-                .map(|(id, _)| id.clone())
                 .collect();
             let listed = settle(&plan, &self.listed, data).map(|ids| {
                 let old: HashMap<&str, &str> = self
@@ -403,7 +402,8 @@ impl Fax {
             });
             (new_inbox, listed)
         };
-        self.history.new_inbox = new_inbox;
+        self.history.new_inbox = new_inbox.iter().map(|t| t.id.clone()).collect();
+        self.notify_elsewhere(&new_inbox, cx);
         let history_id = plan.history_id.clone();
         let Some(listed) = listed else {
             self.full_instead(Some(history_id), cx);
@@ -433,7 +433,7 @@ mod tests {
     use super::{keys, plan, settle};
     use crate::gmail::{Change, Changes, Fetched, Kind, Message, Thread, ThreadRef};
     use crate::ui::actions::in_view;
-    use crate::ui::test_support::{fetched, inbox, run};
+    use crate::ui::test_support::{fetched, inbox, listed, run};
 
     /// The two orders that Gmail can use for a list of a label.
     #[derive(Clone, Copy, Debug)]
@@ -694,6 +694,79 @@ mod tests {
                 fax.sync(cx);
                 fax.take_changes(run(fax), &session, Ok(None), cx);
                 assert!(fax.run.as_ref().unwrap().history.start.is_none());
+            })
+        })
+        .unwrap();
+    }
+
+    /// New unread inbox mail in the thread "n", newer than each thread of the inbox.
+    fn new_mail() -> Fetched {
+        let mut new = fetched("n", "10", false);
+        let message = &mut new.thread.messages[0];
+        message.date += 1000;
+        message.unread = true;
+        message.label_ids = vec!["INBOX".into(), "UNREAD".into()];
+        new
+    }
+
+    /// A history sync from the base "5" that finds the new mail of `new_mail`.
+    fn sync_new_mail(fax: &mut crate::ui::Fax, cx: &mut gpui_kit::Context<crate::ui::Fax>) {
+        let session = fax.gmail.clone().unwrap();
+        fax.history.base = Some("5".into());
+        fax.sync(cx);
+        let changes = Changes {
+            changes: vec![change("10", "n", "n-1", Kind::Added)],
+            history_id: "11".into(),
+        };
+        fax.take_changes(run(fax), &session, Ok(Some(changes)), cx);
+        fax.take_piece(run(fax), &session, 1, vec![new_mail()], Ok(()), cx);
+        assert!(fax.run.is_none());
+    }
+
+    fn sent(fax: &crate::ui::Fax) -> Vec<String> {
+        fax.notify.sent.iter().map(|note| note.id.clone()).collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_history_sync_of_the_inbox_notifies_once(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                // The first inbox sync of the session notifies nothing.
+                fax.inbox_synced(true, cx);
+                // The window is not active, so the open inbox notifies.
+                sync_new_mail(fax, cx);
+                assert_eq!(fax.listed[0].id, "n");
+                assert_eq!(sent(fax), ["n"]);
+                // The next sync finds no change and notifies nothing.
+                fax.sync(cx);
+                let session = fax.gmail.clone().unwrap();
+                let changes = Changes { changes: Vec::new(), history_id: "11".into() };
+                fax.take_changes(run(fax), &session, Ok(Some(changes)), cx);
+                assert_eq!(sent(fax), ["n"]);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn new_inbox_mail_in_another_view_notifies_once(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, false);
+        cx.update_window(window, |_, _, cx| {
+            fax.update(cx, |fax, cx| {
+                fax.inbox_synced(true, cx);
+                fax.set_view(crate::ui::View::Label("L1".into()), cx);
+                fax.finish(None, cx);
+                sync_new_mail(fax, cx);
+                assert_eq!(fax.history.new_inbox, ["n"]);
+                assert_eq!(sent(fax), ["n"]);
+                // The inbox opens, and its sync lists the same mail: no second note.
+                fax.set_view(crate::ui::View::Inbox, cx);
+                let refs = vec![listed("n", "10"), listed("a", "1"), listed("b", "1"), listed("c", "1")];
+                fax.set_listed(refs, vec![new_mail()], cx);
+                fax.finish(None, cx);
+                assert_eq!(fax.loaded, "INBOX");
+                assert_eq!(sent(fax), ["n"]);
             })
         })
         .unwrap();
