@@ -60,7 +60,8 @@ A WKWebView shows the mail of the open thread. Mail is untrusted, so the view ha
 - A closed message and a hidden quote are not in the page. Their images load only when you open them.
 - An image request sends no referrer (`no-referrer`). The mail view has its own web view storage that macOS does not save, so an image host gets no cookie of an earlier session.
 - A click on a link opens the default browser.
-- HTML mail shows on a white page, in light and dark mode. Plain-text mail uses the app colors.
+- HTML mail shows on a white page in light mode. In dark mode, a layer over the mail inverts the lightness of each color and keeps its hue: a white background becomes the dark page, dark text becomes light, and a colored button keeps its color family. Images, and a block with a background image together with its text, are above the layer and show their own colors. The layer is CSS of the page (`DARK_FILTER` in `theme.rs`), so it needs no script, does not change the mail, and follows a change of the macOS appearance at once. The colors button (palette icon) in the thread header shows the original colors of the open thread on a white card. A click on it again, or another thread, shows the dark colors. Plain-text mail uses the app colors.
+- Limits of dark mode: an image with a transparent background and dark lines, such as a logo, can be hard to see on the dark page. An emoji and a background image that the mail sets through a class of its style sheet are inverted. Mail with its own dark design becomes light. Use the colors button for such mail.
 - A `cid:` image shows when it is a PNG, JPEG, GIF or WebP file of at most 5 MB, and the images of one thread together are at most 20 MB. Fax checks the type from the bytes, and puts the image into the page as a `data:` URL before the page loads. An SVG part never goes into the page, because SVG can hold script and links. Fax lists it as an attachment.
 
 ## Conversation view
