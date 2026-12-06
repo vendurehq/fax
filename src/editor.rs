@@ -223,6 +223,12 @@ fn properties(kind: Kind, p: Palette, dark: bool) -> String {
         ("selection", p.brand.opacity(0.36)),
         ("code", p.code),
         ("accent", p.accent),
+        // The signature has `DARK_FILTER` on a dark page. The filter makes
+        // these colors the background, the text and the link color of the
+        // editor.
+        ("signature-bg", theme::dark_source(p.elevated)),
+        ("signature-text", theme::dark_source(p.text_secondary)),
+        ("signature-link", theme::dark_source(p.brand_text)),
     ];
     let mut css = format!(
         ":root {{ color-scheme: {}; --padding: {padding}; --placeholder: {}; \
@@ -930,6 +936,19 @@ mod tests {
         assert!(page.ends_with(
             "<body><div id=\"doc\" contenteditable=\"true\" spellcheck=\"true\"></div></body></html>"
         ));
+    }
+
+    #[test]
+    fn the_signature_has_the_dark_filter_only_on_a_dark_page() {
+        use crate::theme::{DARK_FILTER, Palette, css, dark_source};
+        assert_eq!(super::STYLE.matches(&format!("backdrop-filter: {DARK_FILTER};")).count(), 2);
+        assert!(super::STYLE.contains(".dark [data-fax-signature]::after {"));
+        let p = Palette::dark();
+        let properties = super::properties(Kind::Compose, p, true);
+        for (name, color) in [("bg", p.elevated), ("text", p.text_secondary), ("link", p.brand_text)] {
+            let value = format!(" --signature-{name}: {};", css(dark_source(color)));
+            assert!(properties.contains(&value), "{properties} has no `{value}`");
+        }
     }
 
     #[test]

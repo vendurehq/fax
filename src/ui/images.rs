@@ -2,11 +2,15 @@
 //! decides if an open thread loads its remote images. The image button of
 //! the thread header changes this for the open thread only. A thread in Spam,
 //! a test build and a capture load no remote image.
+//!
+//! On a dark page, HTML mail shows with dark colors (`mail_html.rs`). The
+//! colors button of the thread header shows the original colors of the open
+//! thread, and a second click shows the dark colors again.
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{Fax, icon};
+use super::{Fax, icon, icon_button, with_tip};
 use crate::config;
 use crate::gmail::{SPAM, Thread};
 use crate::theme::{self, Palette};
@@ -34,6 +38,41 @@ impl Fax {
         }
         self.show_images = on;
         self.images = on;
+        self.load_mail(cx);
+        cx.notify();
+    }
+
+    /// The thread shows the original colors of its HTML mail.
+    pub(super) fn original_colors(&self, thread: &Thread) -> bool {
+        self.original_colors.as_deref() == Some(thread.id.as_str())
+    }
+
+    /// The colors button of the thread header. Only a dark page with HTML
+    /// mail has it: the light page shows the original colors.
+    pub(super) fn colors_button(&self, thread: &Thread, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !p.is_dark() || thread.messages.iter().all(|m| m.html.is_none()) {
+            return None;
+        }
+        let original = self.original_colors(thread);
+        let (icon_name, tip) = if original {
+            ("moon", "Show dark colors")
+        } else {
+            ("palette", "Show original colors")
+        };
+        Some(with_tip(
+            icon_button("colors", icon_name, p)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_colors(cx))),
+            tip,
+            "",
+        ))
+    }
+
+    /// Show the original colors of the open thread, or the dark colors again.
+    pub(super) fn toggle_colors(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.original_colors = if self.original_colors.as_ref() == Some(&id) { None } else { Some(id) };
         self.load_mail(cx);
         cx.notify();
     }
@@ -122,6 +161,27 @@ mod tests {
         cx.read_entity(&fax, |fax, _| {
             assert!(fax.show_images && fax.images);
             assert!(!fax.remote_images(&demo::hostile()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_original_colors_are_for_the_open_thread_only(cx: &mut TestAppContext) {
+        let fax = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply(gpui_kit::WindowAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Fax::new(Err("No client".into()), None, window, cx))
+            })
+            .unwrap()
+            .1
+        });
+        let (festival, hostile) = (demo::festival(), demo::hostile());
+        cx.update_entity(&fax, |fax, cx| {
+            fax.selected = Some(festival.id.clone());
+            fax.toggle_colors(cx);
+            assert!(fax.original_colors(&festival) && !fax.original_colors(&hostile));
+            fax.toggle_colors(cx);
+            assert!(!fax.original_colors(&festival));
         });
     }
 }
