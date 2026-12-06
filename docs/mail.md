@@ -105,7 +105,7 @@ When a request of an action does not get to Gmail (no network, no DNS, a timeout
 - **Send.** After the next good check, a sync, a good action or a wake from sleep, Fax sends the changes one after the other, in their order. The sidebar says `Sending N changes to Gmail…`. A change goes from the queue when Gmail accepts it. When the connection breaks again, the rest waits.
 - **Pairs.** A change that cancels a waiting change of the same thread, for example star and then unstar, takes both out of the queue and sends nothing, also after a quit and a start. Fax compares the labels of each message before the first change and after the second.
 - **Undo.** Undo of a waiting change takes it out of the queue and sends nothing. When Fax sends the change at that time, it sends the inverse after it.
-- **Errors.** When Gmail no longer has the thread (HTTP 404), the change goes without a message. When Gmail refuses a change, the thread goes back as it was and the status line says `Gmail refused 2 changes:` and the first error.
+- **Errors.** When Gmail no longer has the thread (HTTP 404), the change goes without a message. When Gmail refuses a change, the thread goes back as it was and the status line says `2 changes refused by Gmail:` and the first error.
 - **Order.** An action on a thread that has a waiting change also waits, so that Gmail gets the changes in the order that you made them.
 
 ## Selection and bulk actions

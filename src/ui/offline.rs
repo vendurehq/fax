@@ -295,8 +295,8 @@ impl Fax {
             return true;
         }
         self.offline.warned = Some(count);
-        let verb = if count == 1 { "is" } else { "are" };
-        let text = format!("{} {verb} not in Gmail yet. Click again to drop them", changes(count));
+        // The count comes first: the status line cuts a long text.
+        let text = format!("{} not in Gmail yet. Click again to drop them", changes(count));
         self.set_status(text.clone(), cx);
         self.offline.warning = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WARNING_TIME).await;
@@ -481,7 +481,7 @@ impl Fax {
         );
         if let Some(error) = report.error {
             let changes = changes(report.failed);
-            self.set_status(format!("Gmail refused {changes}: {error}"), cx);
+            self.set_status(format!("{changes} refused by Gmail: {error}"), cx);
         }
         cx.notify();
     }
@@ -762,7 +762,7 @@ mod tests {
             fax.offline.sending = true;
             fax.replay_end(&session, cx);
             assert!(!fax.offline.sending);
-            assert_eq!(fax.status, "Gmail refused 1 change: HTTP 503");
+            assert_eq!(fax.status, "1 change refused by Gmail: HTTP 503");
             assert!(fax.render_offline(crate::theme::palette(cx)).is_none());
         });
     }
@@ -800,7 +800,7 @@ mod tests {
         with(cx, window, &fax, |fax, _, _| {
             assert!(!fax.offline.sending);
             assert!(queued(fax).is_empty());
-            assert!(fax.status.contains("Gmail refused 1 change"), "{}", fax.status);
+            assert!(fax.status.contains("1 change refused by Gmail"), "{}", fax.status);
         });
     }
 
@@ -812,7 +812,7 @@ mod tests {
             fax.clear_local_mail(cx);
             assert_eq!(queued(fax).len(), 1, "the queue has no mail content and stays");
             assert!(!fax.confirm_drop(cx));
-            assert_eq!(fax.status, "1 change is not in Gmail yet. Click again to drop them");
+            assert_eq!(fax.status, "1 change not in Gmail yet. Click again to drop them");
             assert!(fax.render_offline(crate::theme::palette(cx)).is_some());
             assert_eq!(fax.offline.warned, Some(1));
             assert!(fax.confirm_drop(cx));

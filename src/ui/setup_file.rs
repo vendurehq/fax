@@ -320,7 +320,7 @@ impl Fax {
 
     // ---- the Google client ----
 
-    fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.confirm_drop(cx) {
             return;
         }

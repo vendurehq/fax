@@ -47,6 +47,24 @@ impl Act for SignOut {
     }
 }
 
+/// Click Sign out on the settings page once.
+struct SettingsSignOut;
+
+impl Act for SettingsSignOut {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        fax.settings_sign_out(window, cx);
+    }
+}
+
+/// Click Clear local mail on the settings page while signed in.
+struct Clear;
+
+impl Act for Clear {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.clear_local_mail(cx);
+    }
+}
+
 /// A replay: Gmail refuses the first queued action, and the connection breaks before
 /// the second one.
 struct Refused;
@@ -82,6 +100,27 @@ pub const SCENES: &[Scene] = &[
         name: "offline-sign-out",
         about: "Sign-out with queued changes: the first click only says that the changes are not in Gmail yet",
         steps: &[Open("contract"), Do(&ArchiveOffline(&["roadmap", "standup"])), Do(&SignOut)],
+    },
+    Scene {
+        name: "offline-settings-sign-out",
+        about: "Sign out on the settings page (`⌘,`) with queued changes: the first click only warns, in the sidebar and in the status line",
+        steps: &[
+            Open("contract"),
+            Do(&ArchiveOffline(&["roadmap", "standup"])),
+            Press("cmd-,"),
+            Do(&SettingsSignOut),
+        ],
+    },
+    Scene {
+        name: "offline-clear",
+        about: "Clear local mail on the settings page while signed in: the queued changes stay and still wait",
+        steps: &[
+            Open("contract"),
+            Do(&ArchiveOffline(&["roadmap", "standup"])),
+            Press("cmd-,"),
+            Do(&super::settings::End),
+            Do(&Clear),
+        ],
     },
     Scene {
         name: "offline-refused",
