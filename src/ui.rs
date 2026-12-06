@@ -43,6 +43,7 @@ mod fold;
 mod history_sync;
 pub(crate) mod from;
 mod images;
+mod instant;
 mod label_edit;
 mod labels;
 mod local_mail;
@@ -401,6 +402,8 @@ pub struct Fax {
     notify: notify::Notify,
     /// The changes that wait for a connection. See `offline`.
     offline: offline::Offline,
+    /// The IMAP signal for new mail. See `instant`.
+    instant: instant::Instant,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -515,6 +518,7 @@ impl Fax {
             history: history_sync::History::default(),
             notify: notify::Notify::default(),
             offline: offline::Offline::default(),
+            instant: instant::Instant::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -734,6 +738,7 @@ impl Fax {
         self.smart = smart::Smart::default();
         self.gmail = None;
         self.poll.stop();
+        self.stop_instant();
         self.notify.forget();
         self.clear_drafts();
         self.clear_schedule();
@@ -962,6 +967,7 @@ impl Fax {
                     self.me = me;
                     self.account_known(cx);
                     self.load_queue(cx);
+                    self.start_instant(cx);
                     if self.loaded == INBOX {
                         self.triage_unsorted(cx);
                     }

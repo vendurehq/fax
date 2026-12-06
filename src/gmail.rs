@@ -1269,7 +1269,7 @@ impl Gmail {
         }
     }
 
-    fn auth(&self) -> Result<&Auth> {
+    pub(crate) fn auth(&self) -> Result<&Auth> {
         self.auth.as_ref().context("Demo mode has no network")
     }
 

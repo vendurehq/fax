@@ -2,7 +2,7 @@
 
 Fax sends data to these services only:
 
-- **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there.
+- **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there. While Fax runs, it also keeps one IMAP connection to `imap.gmail.com` as the signal for new mail. See [Instant new mail](#instant-new-mail).
 - **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](triage.md#triage).
 - **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
@@ -30,6 +30,15 @@ The file also contains the list of each view after its last sync (the thread ids
 - The file also has the [offline queue](mail.md#offline-changes): the changes that Gmail did not get yet. A row has the account address, the thread id, the message id for a star, the method (`modify`, `trash` or `untrash`), the label ids to add and to remove, the time, and the message ids and label ids of the thread before the change. It has no subject, no sender and no text. When Gmail accepts or refuses a change, its row goes.
 - When changes wait, sign-out, **Sign out** in the settings and **Remove client** do not act at the first click. The status line says how many changes are not in Gmail yet, and the sidebar says `Click again to drop N changes`. A second click in the next 10 seconds signs out and drops them. Signed in, **Clear local mail** keeps the queue, because the queue has no mail content: it writes the queue into the new file. Signed out, it warns first in the same way. When Google asks for a new sign-in because a permission is missing, the file and the queue stay for the next sign-in. When Google revoked the access, Fax deletes the file and the queue, as at a sign-out.
 - Demo mode, a capture and a test build write no such file. Their store is in memory.
+
+## Instant new mail
+
+While Fax runs and you are signed in, Fax keeps one connection to the IMAP server of Gmail (`imap.gmail.com`, port 993, TLS). It signs in with your address and the access token of the session (`AUTHENTICATE XOAUTH2`), opens the inbox read-only and waits for Gmail to say that the inbox changed. Then Fax asks the Gmail API for the change, as it does each minute without the connection. Fax reads no mail through IMAP: it sends no command that reads a message, a header or a flag, and it changes nothing. The connection ends when you quit Fax or sign out. Fax has no helper that runs after you quit it, and no login item.
+
+- **What Google sees.** Google sees an IMAP client that signs in with the OAuth client of Fax, from your IP address, with a connection that stays open while Fax runs. The security page of your Google account can list it as access by Fax. Google sees no more mail data than without the connection, because Fax reads no mail through it.
+- **The scope.** IMAP needs the scope `https://mail.google.com/`. On the consent screen, Google describes it as "Read, compose, send, and permanently delete all your email from Gmail". Fax uses it only for the IMAP sign-in. It never deletes mail permanently: all Gmail API requests stay the same as before. A sign-in from before this scope keeps working without the connection.
+- **The log.** Fax writes one line to stderr for each connect, each disconnect and each signal, with counts, states and times only. The access token, your address and the text of the server never go to the log.
+- Demo mode, a capture and a test build open no connection.
 
 ## Notifications
 
