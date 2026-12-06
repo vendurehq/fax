@@ -7,19 +7,24 @@
 //!
 //! The file is not encrypted. It and its `-wal` and `-shm` files have mode 0600.
 //! Sign-out and "Clear local mail" in the settings delete it.
+//!
+//! The file also keeps the offline queue: the changes that the user made while Gmail
+//! was not reachable, in their order (see `ui::offline`). A row has ids, label ids and
+//! a time only. It has no subject, no address and no body.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::gmail::{AttachmentBody, SPAM, TRASH, Thread, ThreadRef};
+use crate::gmail::{AttachmentBody, Op, SPAM, TRASH, Thread, ThreadRef};
 
 /// Above this many bytes of thread data, eviction removes the threads that were
 /// opened or stored longest ago.
 pub const LIMIT: u64 = 2_000_000_000;
-/// The version of the schema. A file with another version is deleted and built again.
-const VERSION: i32 = 2;
+/// The version of the schema. A file with another version is deleted and built again,
+/// except a file of version 2: version 3 only adds the table `queue`.
+const VERSION: i32 = 3;
 /// Eviction runs at most once in this many seconds, and at the start.
 const EVICT_EVERY: i64 = 24 * 60 * 60;
 const FILE: &str = "mail.sqlite";
@@ -38,6 +43,12 @@ const BUSY: std::time::Duration = std::time::Duration::from_secs(2);
 /// `heads` has the threads of the lists without bodies. `lists` has, for each view, the
 /// history id of the mailbox at which its list is correct, and the time of the save.
 /// `listed` has the thread ids of each list in the order of Gmail.
+///
+/// `queue` has one row for each request of the offline queue, in the order of `id`.
+/// `action` groups the requests of one action on one thread. `method` is `modify`,
+/// `trash` or `untrash`. `message` is set for a `modify` of one message. The labels are
+/// JSON arrays of label ids. `queued` is the time of the action. `before` is the JSON of
+/// `Queued::before`: message ids and label ids.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         account TEXT NOT NULL,
@@ -74,7 +85,55 @@ const SCHEMA: &str = "
         PRIMARY KEY (account, view, position)
     );
     CREATE INDEX IF NOT EXISTS listed_id ON listed (account, id);
+    CREATE TABLE IF NOT EXISTS queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account TEXT NOT NULL,
+        action INTEGER NOT NULL,
+        thread TEXT NOT NULL,
+        message TEXT,
+        method TEXT NOT NULL,
+        add_labels TEXT NOT NULL,
+        remove_labels TEXT NOT NULL,
+        queued INTEGER NOT NULL,
+        before TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS queue_account ON queue (account, id);
 ";
+
+/// The requests of one action on one thread that wait for Gmail. `at` is Unix seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Queued {
+    pub action: i64,
+    pub thread: String,
+    pub ops: Vec<Op>,
+    pub at: i64,
+    /// The label ids of each message of the thread before the action, sorted. Empty
+    /// when the app does not know them. Two actions that cancel each other give it back.
+    pub before: Vec<(String, Vec<String>)>,
+}
+
+/// The columns `message`, `method`, `add_labels` and `remove_labels` of `op`.
+fn op_columns(op: &Op) -> (Option<&str>, &'static str, String, String) {
+    let json = |labels: &[String]| serde_json::to_string(labels).unwrap_or_else(|_| "[]".into());
+    match op {
+        Op::Labels { add, remove } => (None, "modify", json(add), json(remove)),
+        Op::Message { id, add, remove } => (Some(id), "modify", json(add), json(remove)),
+        Op::Trash => (None, "trash", "[]".into(), "[]".into()),
+        Op::Untrash => (None, "untrash", "[]".into(), "[]".into()),
+    }
+}
+
+/// The request of a row. `None` for a row that this version cannot read.
+fn row_op(message: Option<String>, method: &str, add: &str, remove: &str) -> Option<Op> {
+    let labels = |json: &str| serde_json::from_str::<Vec<String>>(json).ok();
+    Some(match (method, message) {
+        ("modify", None) => Op::Labels { add: labels(add)?, remove: labels(remove)? },
+        ("modify", Some(id)) => Op::Message { id, add: labels(add)?, remove: labels(remove)? },
+        ("trash", _) => Op::Trash,
+        ("untrash", _) => Op::Untrash,
+        _ => return None,
+    })
+}
 
 /// A thread of the store.
 pub struct Stored {
@@ -174,6 +233,17 @@ fn user_path() -> Option<PathBuf> {
     (!guarded).then(|| crate::config::dir().join(FILE))
 }
 
+/// The actions in the offline queue of the store file of the user, while no store has
+/// it open. It opens the file read-only and does not make a file.
+pub fn queued_in_file() -> usize {
+    let Some(path) = user_path().filter(|path| path.exists()) else {
+        return 0;
+    };
+    Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| conn.query_row("SELECT COUNT(DISTINCT action) FROM queue", [], |row| row.get::<_, i64>(0)))
+        .map_or(0, |count| count as usize)
+}
+
 /// Delete the store file of the user while no store has it open: after a sign-out
 /// that kept it, the settings can still clear it.
 pub fn delete_file() -> std::io::Result<()> {
@@ -267,7 +337,7 @@ fn connect(path: &Path) -> Result<Connection> {
         .open(path)?;
     let conn = Connection::open(path)?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 0 && version != VERSION {
+    if version != 0 && version != VERSION && version != 2 {
         return Err(OtherVersion(version).into());
     }
     setup(&conn)?;
@@ -682,6 +752,67 @@ impl MailStore {
         }
     }
 
+    /// Add the requests of an action to the end of the offline queue of `account`, in
+    /// one transaction. False when the store did not write them.
+    pub fn enqueue(&mut self, account: &str, queued: &Queued) -> bool {
+        let before = serde_json::to_string(&queued.before).unwrap_or_else(|_| "[]".into());
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for op in &queued.ops {
+                let (message, method, add, remove) = op_columns(op);
+                tx.execute(
+                    "INSERT INTO queue (account, action, thread, message, method, add_labels, remove_labels, queued, before)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![account, queued.action, queued.thread, message, method, add, remove, queued.at, before],
+                )?;
+            }
+            tx.commit()
+        })();
+        result
+            .map_err(|error| eprintln!("fax: offline queue not written: {error}"))
+            .is_ok()
+    }
+
+    /// The offline queue of `account`: its actions in their order.
+    pub fn queue(&self, account: &str) -> Vec<Queued> {
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT action, thread, message, method, add_labels, remove_labels, queued, before
+                 FROM queue WHERE account = ?1 ORDER BY id",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([account], |row| {
+                        let (method, add, remove): (String, String, String) = (row.get(3)?, row.get(4)?, row.get(5)?);
+                        let op = row_op(row.get(2)?, &method, &add, &remove);
+                        let before = serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default();
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, op, row.get::<_, i64>(6)?, before))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        let mut queue: Vec<Queued> = Vec::new();
+        for (action, thread, op, at, before) in rows {
+            match queue.iter_mut().find(|queued| queued.action == action) {
+                Some(queued) => queued.ops.extend(op),
+                None => queue.push(Queued { action, thread, ops: op.into_iter().collect(), at, before }),
+            }
+        }
+        queue.retain(|queued| !queued.ops.is_empty());
+        queue
+    }
+
+    /// Remove the requests of `action` from the offline queue of `account`.
+    pub fn dequeue(&mut self, account: &str, action: i64) {
+        if let Err(error) = self
+            .conn
+            .execute("DELETE FROM queue WHERE account = ?1 AND action = ?2", params![account, action])
+        {
+            eprintln!("fax: offline queue not written: {error}");
+        }
+    }
+
     /// Close the store and delete its files.
     pub fn delete(self) -> std::io::Result<()> {
         let Self { conn, path, .. } = self;
@@ -1004,6 +1135,69 @@ mod tests {
         assert!(store.get(ME, "a").is_none());
         store.put_list(ME, "INBOX", &refs(&[("a", "1")]), "5");
         assert!(store.list(ME, "INBOX").is_some());
+    }
+
+    fn queued(action: i64, thread: &str, ops: Vec<Op>) -> Queued {
+        Queued { action, thread: thread.into(), ops, at: 1_700_000_000, before: Vec::new() }
+    }
+
+    #[test]
+    fn the_offline_queue_keeps_its_order_and_stays_after_a_restart() {
+        let dir = directory("queue");
+        let path = dir.join(FILE);
+        let mut store = MailStore::at(path.clone());
+        let restore = Queued {
+            before: vec![("a-1".into(), vec!["IMPORTANT".into(), "TRASH".into()])],
+            ..queued(1, "a", vec![Op::Untrash, Op::labels(&["INBOX"], &[])])
+        };
+        let star = queued(2, "b", vec![Op::Message { id: "b-1".into(), add: vec!["STARRED".into()], remove: Vec::new() }]);
+        let trash = queued(3, "a", vec![Op::Trash]);
+        for action in [&restore, &star, &trash] {
+            assert!(store.enqueue(ME, action));
+        }
+        assert!(store.queue("other@example.com").is_empty());
+        drop(store);
+        let mut store = MailStore::at(path.clone());
+        assert_eq!(store.queue(ME), [restore.clone(), star, trash.clone()]);
+        store.dequeue(ME, 2);
+        assert_eq!(store.queue(ME), [restore, trash]);
+        // A row has ids, label ids, the method and the time only.
+        let columns: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('queue')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            ["id", "account", "action", "thread", "message", "method", "add_labels", "remove_labels", "queued", "before"]
+        );
+        for file in files(&path) {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
+        // A test build reads no file of the user.
+        assert_eq!(queued_in_file(), 0);
+    }
+
+    #[test]
+    fn a_file_of_version_2_gets_the_queue_and_keeps_its_mail() {
+        let dir = directory("version-2");
+        let path = dir.join(FILE);
+        MailStore::at(path.clone()).put(ME, &[(&thread("a", "Hello"), "1")]);
+        // The file as version 2 made it: without the queue.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE queue; PRAGMA user_version = 2;")
+            .unwrap();
+        let mut store = MailStore::at(path.clone());
+        assert!(store.get(ME, "a").is_some(), "the mail stays");
+        assert!(store.enqueue(ME, &queued(1, "a", vec![Op::Trash])));
+        assert_eq!(store.queue(ME).len(), 1);
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, VERSION);
     }
 
     #[test]

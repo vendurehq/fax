@@ -16,7 +16,7 @@ use crate::net::{self, Tally};
 use crate::theme::{self, Palette};
 
 /// The wait after a rate limit when Gmail sends no `Retry-After`.
-const LIMIT_WAIT: Duration = Duration::from_secs(5);
+pub(super) const LIMIT_WAIT: Duration = Duration::from_secs(5);
 
 /// A bulk action whose requests run, or the last one, which the notice can undo.
 pub(super) struct Bulk {
@@ -319,6 +319,10 @@ impl Fax {
                 if !go.unwrap_or(false) {
                     break;
                 }
+                let queued = this.update(cx, |this, cx| this.bulk_queued(action, undo, index, &id, &ops, cx));
+                if queued.unwrap_or(false) {
+                    continue;
+                }
                 let result = loop {
                     let wait = gmail.bulk_wait(Op::cost(&ops));
                     let wait = match wait {
@@ -372,6 +376,31 @@ impl Fax {
             let name = if undo { "Undo" } else { bulk.name };
             self.set_status(format!("{name}: {index} of {total} done"), cx);
         }
+        true
+    }
+
+    /// A thread that waits in the offline queue gets the requests at the end of the
+    /// queue, so that Gmail gets the changes in their order. True when it did.
+    fn bulk_queued(
+        &mut self,
+        action: u64,
+        undo: bool,
+        index: usize,
+        id: &str,
+        ops: &[Op],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.offline.waits(id) {
+            return false;
+        }
+        let item = self.bulks.get(&action).and_then(|bulk| bulk.items.get(index));
+        let before = item.filter(|_| !undo).map(|item| item.done.before.clone());
+        let queued = self.enqueue(id, ops, before.as_ref());
+        if !undo && let Some(item) = self.bulks.get_mut(&action).and_then(|bulk| bulk.items.get_mut(index)) {
+            item.state = State::Done;
+            item.done.queued = queued;
+        }
+        self.replay(cx);
         true
     }
 
@@ -435,6 +464,20 @@ impl Fax {
             bulk.items[index].state = State::Done;
             return;
         };
+        // Without a connection, the change stays and waits in the offline queue.
+        if !bulk.undone {
+            let before = bulk.items[index].done.before.clone();
+            if let Some(queued) = self.queue_failed(&error, id, ops, Some(&before)) {
+                if let Some(item) = self.bulks.get_mut(&action).and_then(|bulk| bulk.items.get_mut(index)) {
+                    item.state = State::Done;
+                    item.done.queued = Some(queued);
+                }
+                return cx.notify();
+            }
+        }
+        let Some(bulk) = self.bulks.get_mut(&action) else {
+            return;
+        };
         bulk.items[index].state = State::Failed;
         bulk.error.get_or_insert(error.to_string());
         if bulk.undone {
@@ -482,12 +525,22 @@ impl Fax {
         }
         bulk.running = false;
         if bulk.undone {
+            // A thread whose change waits in the offline queue leaves it, and nothing goes.
+            let queued: Vec<i64> = bulk
+                .items
+                .iter()
+                .filter(|item| item.state == State::Done)
+                .filter_map(|item| item.done.queued)
+                .collect();
+            let unqueued: Vec<i64> = queued.into_iter().filter(|queued| self.unqueue(*queued)).collect();
+            let bulk = self.bulks.get_mut(&action).expect("the action exists");
             // The undo runs for the threads that Gmail changed. The state of each one
             // after the undo is its state before the action.
             let jobs: Vec<(String, Vec<Op>)> = bulk
                 .items
                 .iter_mut()
                 .filter(|item| item.state == State::Done)
+                .filter(|item| !item.done.queued.is_some_and(|queued| unqueued.contains(&queued)))
                 .map(|item| {
                     item.state = State::Waiting;
                     (item.done.thread.clone(), item.done.undo.clone())
@@ -667,7 +720,7 @@ impl Fax {
 
 /// Send the requests of one thread. When Gmail may have done them and the answer does
 /// not say so, a fresh read of the thread tells it. Nothing goes again blindly.
-fn send_checked(gmail: &Gmail, id: &str, ops: &[Op]) -> anyhow::Result<()> {
+pub(super) fn send_checked(gmail: &Gmail, id: &str, ops: &[Op]) -> anyhow::Result<()> {
     let error = match gmail.change_bulk(id, ops) {
         Err(error) if error.is::<net::Unsure>() => error,
         result => return result,

@@ -147,6 +147,18 @@ impl std::fmt::Display for Unsure {
 
 impl std::error::Error for Unsure {}
 
+/// The request failed without an HTTP answer: the name of the host did not resolve,
+/// the connection did not open, or it broke or timed out. This is how a Mac without a
+/// network fails. Gmail may have done a post that failed so (see `Unsure`).
+pub fn not_reached(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)
+        ) || cause.is::<std::io::Error>()
+    })
+}
+
 /// Gmail refused the access token (HTTP 401), so it did nothing. The text is the
 /// error of the answer.
 #[derive(Debug)]
@@ -261,7 +273,11 @@ fn retry(
         tally.requests.fetch_add(1, Ordering::Relaxed);
         let reply = match attempt() {
             Ok(reply) => reply,
-            Err(error) if !repeatable => return Err(Unsure(error.to_string()).into()),
+            // The cause stays in the chain, so that `not_reached` can read it.
+            Err(error) if !repeatable => {
+                let text = error.to_string();
+                return Err(error.context(Unsure(text)));
+            }
             Err(error) => return Err(error),
         };
         if (200..300).contains(&reply.status) {
@@ -549,6 +565,25 @@ mod tests {
             || 0.0,
         );
         assert_eq!(unsure(result).unwrap().0, "connection reset");
+        // A post without a network is unsure, and its cause stays readable.
+        let result = retry(
+            false,
+            Wait::Short,
+            &Tally::default(),
+            || Err(ureq::Error::HostNotFound.into()),
+            |_| {},
+            || 0.0,
+        );
+        let error = result.err().unwrap();
+        assert!(not_reached(&error));
+        assert_eq!(error.to_string(), "host not found");
+        assert_eq!(error.downcast::<Unsure>().unwrap().0, "host not found");
+        // An answer of Gmail is not a lost connection.
+        let (result, _, _) = run(vec![reply_with(400, "")], false);
+        assert!(!not_reached(&result.err().unwrap()));
+        let (result, _, _) = run(vec![reply_with(503, "")], false);
+        assert!(!not_reached(&result.err().unwrap()));
+        assert!(!not_reached(&anyhow::anyhow!("Demo mode has no network")));
         // A request that is safe to repeat shows the plain error.
         let result = retry(
             true,

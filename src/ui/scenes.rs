@@ -30,6 +30,7 @@ mod instant;
 mod labels;
 mod local_mail;
 mod notify;
+mod offline;
 mod palette;
 mod profile;
 mod reply;
@@ -57,6 +58,7 @@ const FEATURES: &[&[Scene]] = &[
     labels::SCENES,
     local_mail::SCENES,
     notify::SCENES,
+    offline::SCENES,
     palette::SCENES,
     profile::SCENES,
     reply::SCENES,
