@@ -2,6 +2,7 @@
 //! no server. So Fax asks Gmail at each tick for the history id of the mailbox
 //! (`users.getProfile`, 1 quota unit). A new id starts the sync of the open view, the
 //! same sync as the refresh button: a history sync when it can (see `history_sync`).
+//! While the IMAP signal of `instant` runs, the check runs less often.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -17,6 +18,9 @@ use crate::gmail::Gmail;
 pub(super) const TICK: Duration = Duration::from_secs(60);
 /// While the window is not active, a check runs at each 5th tick.
 const IDLE_TICKS: u32 = 5;
+/// While the IMAP signal runs, a check runs at each 10th tick. It finds the changes
+/// that the signal of the inbox does not see, such as mail that skips the inbox.
+const INSTANT_TICKS: u32 = 10;
 /// After failed checks, the ticks between two checks double, up to this many.
 const MAX_TICKS: u32 = 16;
 
@@ -33,10 +37,12 @@ pub(super) struct Poll {
     /// A check waits for Gmail.
     checking: bool,
     /// Failed checks in a row.
-    failures: u32,
+    pub(super) failures: u32,
     /// The wall clock time of the last tick. The monotonic clock stops while the Mac
     /// sleeps, the wall clock does not.
     last_tick: Option<SystemTime>,
+    /// The IMAP signal runs. See `instant`.
+    pub(super) instant: bool,
 }
 
 impl Poll {
@@ -60,7 +66,13 @@ impl Poll {
 
     /// The ticks from one check to the next.
     fn every(&self) -> u32 {
-        let pace = if self.active { 1 } else { IDLE_TICKS };
+        let pace = if self.instant {
+            INSTANT_TICKS
+        } else if self.active {
+            1
+        } else {
+            IDLE_TICKS
+        };
         pace.max((1 << self.failures.min(4)).min(MAX_TICKS))
     }
 
@@ -129,6 +141,15 @@ impl Fax {
         if self.poll.activated(active) {
             self.check(cx);
         }
+    }
+
+    /// Start a check now, unless one runs. True when one starts.
+    pub(super) fn check_now(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.poll.checking {
+            return false;
+        }
+        self.check(cx);
+        true
     }
 
     /// Ask Gmail for the history id of the mailbox.
@@ -432,6 +453,11 @@ mod tests {
             })
             .collect();
         assert_eq!(backoff, [2, 4, 8, 16, 16, 16]);
+        poll.failures = 0;
+        poll.instant = true;
+        assert_eq!(poll.every(), 10, "the IMAP signal runs");
+        poll.active = false;
+        assert_eq!(poll.every(), 10);
     }
 
     #[test]
