@@ -146,12 +146,8 @@ enum Group {
     /// Jev has not answered yet, or no API key is set.
     Unsorted,
     Category(Category),
-    /// All threads of a view that is not an inbox view: a label, All Mail or a search.
-    Label,
     /// Inbox threads after the first page. Jev does not sort them.
     Older,
-    /// The matches of a smart filter. `Fax::group_title` gives its name.
-    Smart(u32),
 }
 
 impl Group {
@@ -161,9 +157,7 @@ impl Group {
             Group::Rest => "Everything else",
             Group::Unsorted => "Unsorted",
             Group::Category(category) => category.name(),
-            Group::Label => "Label",
             Group::Older => "Older",
-            Group::Smart(_) => "Smart filter",
         }
     }
 }
@@ -1607,14 +1601,13 @@ impl Fax {
         }
     }
 
-    fn group_title(&self, group: Group) -> SharedString {
-        match group {
-            // The header of the list shows the query.
-            Group::Label if matches!(self.view, View::Search(_)) => "Results".into(),
-            Group::Label => self.view_title(&self.view),
-            Group::Smart(id) => self.filter_name(id),
-            group => group.title().into(),
+    /// The count after the title of the list. Only a view whose list has one group
+    /// has it, because that view shows no header row.
+    fn list_count(&self) -> Option<usize> {
+        if !matches!(self.view, View::Label(_) | View::All | View::Search(_) | View::Smart(_)) {
+            return None;
         }
+        Some(self.rows().len()).filter(|count| *count > 0)
     }
 
     fn set_threads(&mut self, threads: Vec<Thread>, cx: &mut Context<Self>) {
@@ -1828,14 +1821,10 @@ impl Fax {
             .iter()
             .enumerate()
             .map(|(at, r)| (at, data.get(r.id.as_str()).copied()));
+        // A view that is not an inbox view has one group. The header of the list
+        // shows its title and its count, so it has no header row.
         if let View::Label(_) | View::All | View::Search(_) = self.view {
-            if self.listed.is_empty() {
-                return Vec::new();
-            }
-            let threads = listed.map(|(at, index)| Row::Thread(at, index));
-            return std::iter::once(Row::Header(Group::Label, self.listed.len()))
-                .chain(threads)
-                .collect();
+            return listed.map(|(at, index)| Row::Thread(at, index)).collect();
         }
         let (mut action, mut rest, mut unsorted) = (Vec::new(), Vec::new(), Vec::new());
         let mut older = Vec::new();
@@ -1877,7 +1866,7 @@ impl Fax {
                     Row::Thread(at, _) => *at,
                     Row::Header(..) => 0,
                 });
-                vec![(Group::Smart(id), matches)]
+                return matches;
             }
             View::Label(_) | View::All | View::Search(_) | View::Scheduled => unreachable!("handled above"),
         };
@@ -2999,9 +2988,7 @@ fn group_icon(group: Group, p: Palette) -> AnyElement {
         Group::Rest => icon("circle-check", p.brand).into_any_element(),
         Group::Unsorted => icon("circle-dashed", p.text_tertiary).into_any_element(),
         Group::Category(category) => dot(category_color(category, p)).into_any_element(),
-        Group::Label => icon("tag", p.text_tertiary).into_any_element(),
         Group::Older => icon("clock-arrow-down", p.text_tertiary).into_any_element(),
-        Group::Smart(_) => icon("sparkles", p.violet).into_any_element(),
     }
 }
 
@@ -3399,19 +3386,8 @@ impl Fax {
                     .rounded(theme::RADIUS_6)
                     .bg(p.hover)
                     .font_weight(theme::WEIGHT_MEDIUM)
-                    .child(match (&self.view, group) {
-                        (View::Label(id), Group::Label) => SYSTEM_VIEWS
-                            .iter()
-                            .find(|(system, ..)| system == id)
-                            .map(|(_, _, name)| icon(name, p.text_tertiary).into_any_element())
-                            .unwrap_or_else(|| group_icon(*group, p)),
-                        (View::All, Group::Label) => icon("mails", p.text_tertiary).into_any_element(),
-                        (View::Search(_), Group::Label) => {
-                            icon("search", p.text_tertiary).into_any_element()
-                        }
-                        _ => group_icon(*group, p),
-                    })
-                    .child(self.group_title(*group))
+                    .child(group_icon(*group, p))
+                    .child(group.title())
                     .child(
                         div()
                             .font_weight(theme::WEIGHT_NORMAL)

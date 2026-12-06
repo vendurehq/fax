@@ -106,6 +106,7 @@ fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
         });
         window.render_frame(cx);
         assert_eq!(order(fax.read(cx)), ["Everything else 1", "news"]);
+        assert_eq!(fax.read(cx).list_count(), None);
 
         // A Gmail label of the user shows its threads as one group,
         // and its pill shows on a thread that carries the label.
@@ -130,7 +131,9 @@ fn groups_the_inbox_and_follows_the_keyboard(cx: &mut TestAppContext) {
             fax.labels.get("Fax/Newsletter").map(String::as_str),
             Some("L0")
         );
-        assert_eq!(order(fax), ["To Do 3", "news", "todo", "new"]);
+        // The list has one group: no header row, and the header of the list has the count.
+        assert_eq!(order(fax), ["news", "todo", "new"]);
+        assert_eq!(fax.list_count(), Some(3));
         assert_eq!(fax.count(&View::Inbox), 0);
     })
     .unwrap();
@@ -859,6 +862,32 @@ fn the_inbox_pages_to_its_end_and_keeps_its_data_bounded(cx: &mut TestAppContext
         assert!(matches!(rows[top_row], Row::Thread(at, _) if fax.listed[at].id == "t400"));
         assert!(fax.threads.len() <= super::LOADED_THREADS);
         assert!(fax.store.len() <= super::STORED_THREADS);
+    });
+}
+
+#[gpui_kit::test]
+fn all_mail_and_a_search_show_their_count_in_the_header_of_the_list(cx: &mut TestAppContext) {
+    with_fax(cx, |fax, cx| {
+        let session = Arc::new(Gmail::offline());
+        fax.gmail = Some(session.clone());
+        for view in [View::All, View::Search("subject".into())] {
+            fax.set_view(view, cx);
+            fax.take_page(run(fax), &session, Ok((refs_of(&names(0..3)), None)), cx);
+            fetch_all(fax, &session, cx);
+            assert_eq!(order(fax), names(0..3), "no header row");
+            assert_eq!(fax.list_count(), Some(3));
+        }
+        // An empty list has no count.
+        fax.set_view(View::Search("nothing".into()), cx);
+        fax.take_page(run(fax), &session, Ok((Vec::new(), None)), cx);
+        assert!(order(fax).is_empty());
+        assert_eq!(fax.list_count(), None);
+        // The inbox keeps its sections and has no count in its header.
+        fax.set_view(View::Inbox, cx);
+        fax.take_page(run(fax), &session, Ok((refs_of(&names(0..2)), None)), cx);
+        fetch_all(fax, &session, cx);
+        assert_eq!(order(fax)[0], "Unsorted 2");
+        assert_eq!(fax.list_count(), None);
     });
 }
 
