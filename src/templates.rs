@@ -5,6 +5,9 @@
 //!
 //! The body is Markdown, as the editor reads it. It goes into the editor through
 //! the clean step of a paste, so a template runs no script.
+//!
+//! A template can also keep the subject of a new message. A template without a
+//! subject has no "subject" key in the file, as before the subject was added.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -19,6 +22,9 @@ const MAX_NAME: usize = 100;
 #[serde(deny_unknown_fields)]
 pub struct Template {
     pub name: String,
+    /// The subject for a new message. It is empty when the template has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subject: String,
     /// Markdown.
     pub body: String,
 }
@@ -88,13 +94,14 @@ impl Templates {
     }
 
     /// Add a template. It gives the reason when it cannot.
-    pub fn add(&mut self, name: &str, body: &str) -> Result<(), String> {
+    pub fn add(&mut self, name: &str, subject: &str, body: &str) -> Result<(), String> {
         let name = self.check_name(name, None)?;
         if body.trim().is_empty() {
             return Err("The message has no text to save".into());
         }
         self.items.push(Template {
             name,
+            subject: subject.trim().to_string(),
             body: body.to_string(),
         });
         self.changed()
@@ -204,8 +211,8 @@ mod tests {
         let file = directory("save").join("data/templates.json");
         let mut store = Templates::load_from(file.clone());
         assert!(store.items.is_empty());
-        store.add("Thanks", "Thanks, **Ann**.").unwrap();
-        store.add("  away  ", "I am away until Monday.").unwrap();
+        store.add("Thanks", "", "Thanks, **Ann**.").unwrap();
+        store.add("  away  ", "", "I am away until Monday.").unwrap();
         assert_eq!(names(&store), ["away", "Thanks"]);
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -220,15 +227,40 @@ mod tests {
     }
 
     #[test]
+    fn loads_a_file_without_subjects_and_keeps_its_format() {
+        let file = directory("subject").join("templates.json");
+        std::fs::write(&file, br#"[{ "name": "Thanks", "body": "Thanks." }]"#).unwrap();
+        let mut store = Templates::load_from(file.clone());
+        assert_eq!(
+            store.get(0),
+            Some(&Template {
+                name: "Thanks".into(),
+                subject: String::new(),
+                body: "Thanks.".into(),
+            })
+        );
+        store.add("Invoice", "  Invoice 2318 is due  ", "Due on Friday.").unwrap();
+        store.add("Away", " ", "I am away.").unwrap();
+        // A template without a subject has no "subject" key, as in the old format.
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json[0], serde_json::json!({ "name": "Away", "body": "I am away." }));
+        assert_eq!(json[2], serde_json::json!({ "name": "Thanks", "body": "Thanks." }));
+        let loaded = Templates::load_from(file);
+        assert_eq!(loaded.get(1).unwrap().subject, "Invoice 2318 is due");
+        assert_eq!(loaded.get(2).unwrap().subject, "");
+    }
+
+    #[test]
     fn refuses_empty_and_taken_names_and_an_empty_body() {
         let mut store = Templates::with(vec![Template {
             name: "Thanks".into(),
+            subject: String::new(),
             body: "Thanks.".into(),
         }]);
-        assert_eq!(store.add(" ", "x"), Err("Type a name".into()));
-        assert_eq!(store.add("thanks", "x"), Err("A template has this name".into()));
-        assert!(store.add(&"n".repeat(101), "x").is_err());
-        assert_eq!(store.add("Empty", " \n "), Err("The message has no text to save".into()));
+        assert_eq!(store.add(" ", "", "x"), Err("Type a name".into()));
+        assert_eq!(store.add("thanks", "", "x"), Err("A template has this name".into()));
+        assert!(store.add(&"n".repeat(101), "", "x").is_err());
+        assert_eq!(store.add("Empty", "Subject", " \n "), Err("The message has no text to save".into()));
         // A template can keep its own name in another case.
         store.rename(0, "THANKS").unwrap();
         assert_eq!(names(&store), ["THANKS"]);
@@ -240,7 +272,7 @@ mod tests {
         std::fs::write(&file, b"{ not json").unwrap();
         let mut store = Templates::load_from(file.clone());
         assert!(store.items.is_empty());
-        assert!(store.add("Thanks", "Thanks.").is_err());
+        assert!(store.add("Thanks", "", "Thanks.").is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"{ not json");
         // The change stays in memory.
         assert_eq!(names(&store), ["Thanks"]);
@@ -252,6 +284,7 @@ mod tests {
             ["Out of office", "Invoice reminder", "Thanks"]
                 .map(|name| Template {
                     name: name.into(),
+                    subject: String::new(),
                     body: "x".into(),
                 })
                 .to_vec(),

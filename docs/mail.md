@@ -101,6 +101,17 @@ The header of an open thread has buttons for archive, spam, delete, the read mar
 
 Each change shows at once. If Gmail refuses it, the thread goes back as it was and the error shows in the status line. After each action, a notice at the bottom of the list offers "Undo" for 6 seconds. Jev does not label a thread again after you archive it, delete it or mark it as spam.
 
+### Offline changes
+
+When a request of an action does not get to Gmail (no network, no DNS, a timeout), the change stays in Fax and waits. The sidebar says `Offline. 3 changes wait`. Archive, move to inbox, delete, restore from Trash, spam, not spam, the read mark, the star and labels wait in this way, also as bulk actions. The read mark of a thread that you open waits too. When Gmail answers with an error, the thread goes back as before.
+
+- **Queue.** Fax keeps the waiting changes in `mail.sqlite` (see [Privacy](privacy.md#local-mail)). After a quit and a start, the changes show again, and a sync does not show the old state of their threads.
+- **Send.** After the next good check, a sync, a good action or a wake from sleep, Fax sends the changes one after the other, in their order. The sidebar says `Sending N changes to Gmail…`. A change goes from the queue when Gmail accepts it. When the connection breaks again, the rest waits.
+- **Pairs.** A change that cancels a waiting change of the same thread, for example star and then unstar, takes both out of the queue and sends nothing, also after a quit and a start. Fax compares the labels of each message before the first change and after the second.
+- **Undo.** Undo of a waiting change takes it out of the queue and sends nothing. When Fax sends the change at that time, it sends the inverse after it.
+- **Errors.** When Gmail no longer has the thread (HTTP 404), the change goes without a message. When Gmail refuses a change, the thread goes back as it was and the status line says `2 changes refused by Gmail:` and the first error.
+- **Order.** An action on a thread that has a waiting change also waits, so that Gmail gets the changes in the order that you made them.
+
 ## Selection and bulk actions
 
 Select several conversations and use the keys of the thread actions on all of them.
@@ -110,4 +121,4 @@ Select several conversations and use the keys of the thread actions on all of th
 - **Panel.** While a selection exists, the detail pane shows "N conversations selected" and the actions with their keys. An action that changes none of the selected threads is off and says why, for example "Not in the Inbox". When the view has more pages, the panel says that only the loaded rows are selected.
 - **Actions.** `e` archives, `⇧E` moves to the inbox, `#` deletes, `!` reports spam, `⇧I` and `⇧U` mark as read and unread, `s` stars and `l` opens the label picker. Each action changes only the threads that it applies to: archive takes the threads of the inbox, a star and a label go on the threads that do not have them, and when each thread has them, `s` and the label remove them. When each selected thread is in the trash, `#` moves them to the inbox. When each one is spam, `!` marks them as not spam. In the label picker, a dash shows a label that only some of the threads have.
 - **Rules.** The selection belongs to the open view. A sync and a next page keep it. A thread that leaves the view leaves the selection. A view change or a new search clears it. In All Mail and in a search, the archived threads stay and stay selected.
-- **Undo and failures.** One notice and one Undo cover the whole set. Undo before the requests are done stops the requests that did not go yet. When Gmail refuses some threads, only those go back as they were, and the notice says how many failed, for example "12 conversations archived. 2 failed". The status line has the first error.
+- **Undo and failures.** One notice and one Undo cover the whole set. Undo before the requests are done stops the requests that did not go yet. When Gmail refuses some threads, only those go back as they were, and the notice says how many failed, for example "12 conversations archived. 2 failed". The status line has the first error. When the connection is down, the threads that did not go wait in the [offline queue](#offline-changes). Undo takes them out.

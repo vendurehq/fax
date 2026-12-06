@@ -881,14 +881,32 @@ impl Composer {
 
     fn template_done(&mut self, done: templates::Done, window: &mut Window, cx: &mut Context<Self>) {
         match done {
-            templates::Done::Insert(body) => {
+            templates::Done::Insert(template) => {
                 self.templates = None;
+                // The subject of the template goes only into an empty subject. A subject
+                // that the user typed, and the subject of an answer, stay.
+                if !template.subject.is_empty() && self.subject.read(cx).value().trim().is_empty() {
+                    self.subject
+                        .update(cx, |input, cx| input.set_value(template.subject, window, cx));
+                    cx.emit(ComposerEvent::Changed);
+                }
                 self.editor.update(cx, |editor, cx| {
                     editor.focus(window, cx);
-                    editor.insert(&body, window, cx);
+                    editor.insert(&template.body, window, cx);
                 });
             }
-            templates::Done::Body => self.editor.update(cx, |editor, cx| editor.body(cx)),
+            templates::Done::Body => {
+                // The subject of an answer comes from the thread, so a save does not keep it.
+                let subject = if self.answer {
+                    String::new()
+                } else {
+                    self.subject.read(cx).value().trim().to_string()
+                };
+                if let Some(picker) = &mut self.templates {
+                    picker.set_subject(subject);
+                }
+                self.editor.update(cx, |editor, cx| editor.body(cx));
+            }
         }
         cx.notify();
     }
@@ -2038,6 +2056,7 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(crate::templates::Templates::with(vec![crate::templates::Template {
                 name: "Thanks".into(),
+                subject: String::new(),
                 body: "Thanks, **Ann**.".into(),
             }]))
         });
@@ -2063,6 +2082,82 @@ mod tests {
         };
         assert_eq!(sent.text, "Hi. Thanks, Ann.\n\n-- \nAnn Lee");
         assert!(sent.html.starts_with("<p style=\"margin:0 0 12px\">Hi. Thanks, <strong>Ann</strong>.</p>"), "{}", sent.html);
+    }
+
+    /// The composer of `open` with one template that has a subject.
+    fn with_subject_template(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Composer>) {
+        let (window, composer, _) = open(cx, None);
+        cx.update(|cx| {
+            cx.set_global(crate::templates::Templates::with(vec![crate::templates::Template {
+                name: "Invoice".into(),
+                subject: "Invoice 2318 is due".into(),
+                body: "Due on Friday.".into(),
+            }]))
+        });
+        (window, composer)
+    }
+
+    fn saved_subject(cx: &mut TestAppContext, name: &str) -> String {
+        cx.read(|cx| {
+            let store = cx.global::<crate::templates::Templates>();
+            let index = store.matching(name)[0];
+            store.get(index).unwrap().subject.clone()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_template_fills_an_empty_subject_and_keeps_a_typed_one(cx: &mut TestAppContext) {
+        let (window, composer) = with_subject_template(cx);
+        let subject = cx.read(|cx| composer.read(cx).subject.clone());
+        input(cx, window, "zed@example.com");
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        press(cx, window, "cmd-shift-t");
+        press(cx, window, "enter");
+        cx.read(|cx| assert_eq!(subject.read(cx).value(), "Invoice 2318 is due"));
+
+        // A subject that the user typed stays.
+        step(cx, window, |window, cx| subject.update(cx, |subject, cx| subject.focus(window, cx)));
+        press(cx, window, "cmd-a");
+        input(cx, window, "My subject");
+        press(cx, window, "tab");
+        press(cx, window, "cmd-shift-t");
+        press(cx, window, "enter");
+        cx.read(|cx| assert_eq!(subject.read(cx).value(), "My subject"));
+
+        // A save keeps the subject of the message.
+        press(cx, window, "cmd-shift-t");
+        press(cx, window, "up");
+        press(cx, window, "enter");
+        assert!(shown(cx, window, "templates-subject"));
+        input(cx, window, "Copy");
+        press(cx, window, "enter");
+        assert_eq!(saved_subject(cx, "copy"), "My subject");
+    }
+
+    #[gpui_kit::test]
+    fn an_answer_saves_no_subject(cx: &mut TestAppContext) {
+        let (window, composer) = with_subject_template(cx);
+        step(cx, window, |window, cx| {
+            composer.update(cx, |c, cx| {
+                c.respond(vec![recipient("Ann Lee", "ann@example.com")], Vec::new(), "Re: Hello".into(), None, window, cx)
+            })
+        });
+        input(cx, window, "Thanks.");
+        press(cx, window, "cmd-shift-t");
+        press(cx, window, "up");
+        press(cx, window, "enter");
+        assert!(!shown(cx, window, "templates-subject"));
+        input(cx, window, "Reply");
+        press(cx, window, "enter");
+        // The subject of the thread is not a subject of the user.
+        assert_eq!(saved_subject(cx, "reply"), "");
+        press(cx, window, "escape");
+        // An insert keeps the subject of the thread.
+        press(cx, window, "cmd-shift-t");
+        input(cx, window, "invoice");
+        press(cx, window, "enter");
+        cx.read(|cx| assert_eq!(composer.read(cx).subject.read(cx).value(), "Re: Hello"));
     }
 
     #[gpui_kit::test]

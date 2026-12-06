@@ -320,7 +320,10 @@ impl Fax {
 
     // ---- the Google client ----
 
-    fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.confirm_drop(cx) {
+            return;
+        }
         self.close_settings(window, cx);
         self.sign_out(cx);
     }
@@ -332,6 +335,9 @@ impl Fax {
         }
         if self.fixture.is_some() {
             return self.set_status("Demo mode saves nothing", cx);
+        }
+        if !self.confirm_drop(cx) {
+            return;
         }
         if let Err(error) = config::remove_client() {
             return self.set_status(format!("Client not removed: {error}"), cx);
