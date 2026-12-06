@@ -87,7 +87,7 @@ impl Fax {
         cx.notify();
     }
 
-    /// The Undo Send row of the settings dialog.
+    /// The row "Undo send" of the settings page.
     pub(super) fn render_send_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let choices = hold::CHOICES.map(|seconds| {
             let on = self.drafts.undo_send == seconds;
@@ -117,31 +117,13 @@ impl Fax {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_undo_send(seconds, cx)))
                 .child(text)
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(super::icon("undo-2", p.text_tertiary))
-                    .child(div().font_weight(theme::WEIGHT_MEDIUM).child("Undo send")),
+        super::settings::row("undo-2", "Undo send")
+            .help(
+                "After ⌘↵, Fax waits this long before it sends, and Z takes the message \
+                 back. Fax does not send it if it quits in this time.",
             )
-            .child(div().flex().gap_2().children(choices))
-            .child(
-                div()
-                    .text_size(theme::TEXT_MINI)
-                    .text_color(p.text_tertiary)
-                    .child(
-                        "After ⌘↵, Fax waits this long before it sends, and Z takes the message \
-                         back. Fax does not send it if it quits in this time.",
-                    ),
-            )
+            .control(div().flex().gap_2().children(choices))
+            .render(p)
     }
 }
 

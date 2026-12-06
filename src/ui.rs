@@ -57,6 +57,7 @@ pub mod scenes;
 mod scheduled;
 mod search;
 mod select;
+mod settings;
 mod setup;
 mod setup_file;
 mod smart;
@@ -378,8 +379,10 @@ pub struct Fax {
     /// The search palette (`⌘K`).
     palette: palette::State,
     smart: smart::Smart,
-    /// The setup screen and the Jev dialog.
+    /// The setup screen and the Jev key.
     setup: setup::Setup,
+    /// The settings page (`⌘,`), or `None`. See `settings`.
+    settings: Option<settings::Page>,
     /// The attachments of the open thread.
     files: files::Files,
     /// The open and closed messages of each thread that opened.
@@ -501,6 +504,7 @@ impl Fax {
             palette: palette::State::default(),
             smart: smart::Smart::default(),
             setup: setup::Setup::default(),
+            settings: None,
             files: files::Files::default(),
             folds: fold::Folds::default(),
             updates: update::Updates::default(),
@@ -1574,6 +1578,7 @@ impl Fax {
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.settings = None;
         self.selection.clear();
         if self.view == View::Scheduled {
             self.load_summaries(cx);
@@ -2389,10 +2394,10 @@ impl Fax {
         if modifiers.platform && key == "r" {
             return self.sync(cx);
         }
-        if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() {
+        if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() && self.settings.is_none() {
             return self.attach_to_reply(window, cx);
         }
-        if modifiers.platform && modifiers.shift && key == "f" && self.compose.is_none() && self.selected.is_some() {
+        if modifiers.platform && modifiers.shift && key == "f" && self.compose.is_none() && self.selected.is_some() && self.settings.is_none() {
             self.toggle_reply_from(window, cx);
             return cx.stop_propagation();
         }
@@ -2417,15 +2422,16 @@ impl Fax {
         if modifiers.platform && key == "," && self.open_settings(window, cx) {
             return cx.stop_propagation();
         }
-        if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() {
+        if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() && self.settings.is_none() {
             self.select_all(cx);
             return cx.stop_propagation();
         }
         // Single letters are shortcuts only while no text field has the focus. GPUI
         // reports a shifted symbol as the symbol without shift, on each layout: `#`
-        // is shift-3 on a US keyboard and a key of its own on a German one.
+        // is shift-3 on a US keyboard and a key of its own on a German one. The
+        // settings page covers the list and the thread, so their keys do nothing.
         let other = modifiers.control || modifiers.alt || modifiers.platform || modifiers.function;
-        if !self.focus.is_focused(window) || other || self.gmail.is_none() {
+        if !self.focus.is_focused(window) || other || self.gmail.is_none() || self.settings.is_some() {
             return;
         }
         if self.discard_asked() {
@@ -2560,8 +2566,8 @@ impl Fax {
         if self.setup_file_is_open() {
             return self.close_setup_file(window, cx);
         }
-        if self.setup.jev_is_open() {
-            return self.close_jev(window, cx);
+        if self.settings.is_some() {
+            return self.close_settings(window, cx);
         }
         if self.label_edit.is_some() {
             return self.close_label_dialog(window, cx);
@@ -2609,7 +2615,6 @@ impl Fax {
             || self.label_edit.is_some()
             || self.filter_list.is_some()
             || self.smart.covers()
-            || self.setup.jev_is_open()
             || self.setup_file_is_open()
             || self.scheduled.covers()
             || self.templates.is_some()
@@ -3366,9 +3371,12 @@ impl Fax {
                             .child(status),
                     )
                     .child(with_tip(
-                        icon_button("jev-key", "key-round", p)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_jev(window, cx))),
-                        "Jev key",
+                        icon_button("settings-open", "settings", p).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.open_settings(window, cx);
+                            },
+                        )),
+                        "Settings",
                         "⌘,",
                     ))
                     .child(with_tip(
@@ -4009,6 +4017,7 @@ impl Render for Fax {
             self.selected_thread().is_some()
                 && self.compose.is_none()
                 && !self.dialog_open()
+                && self.settings.is_none()
                 && self.view != View::Scheduled
                 && self.selection.is_empty();
         if let Some(web) = &self.web {
@@ -4042,9 +4051,30 @@ impl Render for Fax {
             .text_color(p.text);
 
         if self.gmail.is_none() {
+            // Signed out, the page takes the place of the welcome screen.
+            let page = self.render_settings(p, cx).map(|page| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(div().h(px(40.)).flex_none().window_control_area(WindowControlArea::Drag))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .mx_2()
+                            .mb_2()
+                            .rounded(theme::RADIUS_12)
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.panel)
+                            .overflow_hidden()
+                            .child(page),
+                    )
+            });
             return root
-                .child(self.render_welcome(p, cx))
-                .children(self.render_jev(p, cx))
+                .child(page.unwrap_or_else(|| self.render_welcome(p, cx)))
                 .children(self.render_setup_file(p, cx))
                 .children(self.render_feedback(p, cx));
         }
@@ -4062,8 +4092,10 @@ impl Render for Fax {
                     .border_color(p.border)
                     .bg(p.panel)
                     .overflow_hidden()
-                    .child(self.render_list(p, cx))
-                    .child(self.render_detail(p, cx)),
+                    .map(|panel| match self.render_settings(p, cx) {
+                        Some(page) => panel.child(page),
+                        None => panel.child(self.render_list(p, cx)).child(self.render_detail(p, cx)),
+                    }),
             )
             .children(self.render_notice(p, cx))
             .children(self.render_discard_prompt(p, cx))
@@ -4074,7 +4106,6 @@ impl Render for Fax {
             .children(self.render_smart_editor(p, cx))
             .children(self.render_log(p, cx))
             .children(self.render_sync(p, cx))
-            .children(self.render_jev(p, cx))
             .children(self.render_setup_file(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))

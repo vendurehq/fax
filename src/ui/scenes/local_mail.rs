@@ -1,7 +1,8 @@
-//! Local mail: the row of the settings that shows the size of the local mail
+//! Local mail: the row of the settings page that shows the size of the local mail
 //! store and clears it. In a scene, the store is in memory.
 
 use super::*;
+use super::settings::End;
 
 /// Put the fixture threads into the store in memory, as caching runs do.
 struct Stored;
@@ -27,16 +28,17 @@ impl Act for Clear {
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "local-mail-settings",
-        about: "The settings dialog (`⌘,`) with the size of the local mail store and Clear local mail",
-        steps: &[Do(&Stored), Open("contract"), Press("cmd-,")],
+        about: "The settings page (`⌘,`) scrolled to its end, with the size of the local mail store and Clear local mail",
+        steps: &[Do(&Stored), Open("contract"), Press("cmd-,"), Do(&End)],
     },
     Scene {
         name: "local-mail-cleared",
-        about: "The settings dialog after Clear local mail: the store is empty",
+        about: "The settings page after Clear local mail: the store is empty",
         steps: &[
             Do(&Stored),
             Open("contract"),
             Press("cmd-,"),
+            Do(&End),
             Do(&Clear),
         ],
     },

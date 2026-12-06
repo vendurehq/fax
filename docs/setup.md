@@ -64,7 +64,7 @@ Fax reads the Google client from the first source that has a client ID:
 
 The client ID and the secret come from the same source. A source with an ID and no secret is an error. Fax keeps the refresh token in the macOS keychain. The sign-out button removes it.
 
-In the settings (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json`, `scheduled.json` and the [local mail](privacy.md#local-mail). They keep the Jev key, `check_for_updates`, `undo_send_seconds` and `show_images`. A client of the environment variables or of the build cannot be removed there.
+In the section **Account** of the settings page (`⌘,`), **Sign out** removes the refresh token, and **Remove** removes the client of `config.json` and its secret in the keychain, signs out and shows the setup screen. Sign out and Remove delete the data of the account: the Jev answers, the contacts, the smart filters, `held.json`, `scheduled.json` and the [local mail](privacy.md#local-mail). They keep the Jev key, `check_for_updates`, `undo_send_seconds` and `show_images`. A client of the environment variables or of the build cannot be removed there.
 
 ### Setup file
 
@@ -80,7 +80,7 @@ An organization gives the same Google client and Jev key to its members with a s
 
 Each of `google_client` and `jev_key` is optional, but a file has at least one. The file never holds a token, an account, a mail address or a path. Fax refuses a file with an unknown field, another `version`, a value that is too long, a client ID that is not the ID of a Google OAuth client, or more than 16 kB.
 
-- **Export.** In the settings (`⌘,`), click **Export…** (`⌘S`). Choose the parts (`C` for the client, `J` for the Jev key) and press `Enter`. Fax writes the file with mode 0600 to the place that you choose. The file contains the client secret and the Jev key as plain text. Share it in a password manager, not by mail or chat.
+- **Export.** In the section **Data** of the settings page (`⌘,`), click **Export…** (`⌘S`). Choose the parts (`C` for the client, `J` for the Jev key) and press `Enter`. Fax writes the file with mode 0600 to the place that you choose. The file contains the client secret and the Jev key as plain text. Share it in a password manager, not by mail or chat.
 - **Import.** Click **Import…** (`⌘O`) in the settings or **Import setup file…** on the setup screen, drop the file on the setup screen, or open it in Finder. Fax shows the client ID, the last 4 characters of the secret and of the key, and what the import adds or replaces on this Mac. Nothing changes before you press `Enter` or click **Import**. The import saves the secret and the key in the keychain and the client ID in `config.json`. It sends no request and does not sign in. When it replaces the client of a signed-in account with another client, Fax signs out. A client of the environment variables and a Jev key of `TYPESAFE_API_KEY` or `config.json` stay, and the confirmation says so.
 
 Finder opens a `.faxsetup` file with Fax only in a build of `scripts/build-app`, which declares the file type in `Info.plist`.
@@ -115,6 +115,6 @@ The app needs no file next to the binary. The fonts, the icons and the editor sc
 Jev is a classification model of TypeSafe (`api.typesafe.ai`). Each call costs money, so a build never contains a Jev key. Each user adds a key of their own:
 
 1. In the [TypeSafe console](https://console.typesafe.ai/), create an API key.
-2. In Fax, press `⌘,` or click the key button at the bottom of the sidebar to open the settings. Paste the key and click **Save to keychain**. Or import a setup file with a Jev key (see [Setup file](#setup-file)).
+2. In Fax, press `⌘,`, click the settings button at the bottom of the sidebar, or click **Add key** in the sidebar to open the settings page. Paste the key in the row **Jev key** and click **Save to keychain**. Or import a setup file with a Jev key (see [Setup file](#setup-file)).
 
 Fax reads the key from the first source that has one: the environment variable `TYPESAFE_API_KEY`, then `typesafe_api_key` in `config.json`, then the keychain. **Remove key** in the settings removes only a key in the keychain. Without a key, the sidebar says "Jev is off. Add key", and the inbox threads stay in an "Unsorted" section.

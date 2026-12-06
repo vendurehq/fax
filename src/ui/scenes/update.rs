@@ -2,6 +2,7 @@
 //! Install writes no file, and Restart does not quit.
 
 use super::*;
+use super::settings::End;
 
 /// Show the update notice in this state: `installing`, `installed`, or
 /// `link` for an update that Fax cannot install. Nothing is downloaded or
@@ -22,12 +23,12 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "update-settings",
-        about: "The settings dialog (`⌘,`) after that check: the version, the automatic check and Check now",
-        steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,")],
+        about: "The settings page (`⌘,`) after that check, scrolled to its end: the version, Check now and the automatic check",
+        steps: &[Open("contract"), Press("cmd-shift-u"), Press("cmd-,"), Do(&End)],
     },
     Scene {
         name: "update-settings-composer",
-        about: "A real `⌘,` key event in the body of a new message reaches Fax. The settings open below the composer, as before the app menu",
+        about: "A real `⌘,` key event in the body of a new message reaches Fax. The settings page opens below the composer, as before the app menu",
         steps: &[
             Press("c"),
             Type("maya.okafor@example.com,"),
@@ -40,7 +41,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "update-settings-reply",
-        about: "A real `⌘,` key event in the reply box opens the settings, as before the app menu",
+        about: "A real `⌘,` key event in the reply box opens the settings page, as before the app menu",
         steps: &[Open("contract"), Press("r"), Native("text:Reply"), Native("cmd-,")],
     },
     Scene {

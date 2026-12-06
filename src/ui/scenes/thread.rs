@@ -199,7 +199,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "settings-images-off",
-        about: "The settings dialog (`⌘,`) with \"Show images in mails\" off",
+        about: "The settings page (`⌘,`) with \"Show images in mails\" off",
         steps: &[Do(&ShowImages(false)), Open("weekly"), Press("cmd-,")],
     },
     // The mail view shows only the page that the app loaded. A mail cannot

@@ -21,7 +21,7 @@ The count comes from the inbox threads that Fax has loaded: the 50 newest, and m
 
 ## Settings
 
-The settings dialog (`⌘,`) has the row **Notifications** with two controls: **New mail** and **Dock badge**. Both are on by default. Fax saves them in `config.json` as `notify_new_mail` and `dock_badge`.
+The settings page (`⌘,`) has the row **Notifications** in **General** with two controls: **New mail** and **Dock badge**. Both are on by default. Fax saves them in `config.json` as `notify_new_mail` and `dock_badge`.
 
 ## Limits
 

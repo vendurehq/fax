@@ -11,7 +11,7 @@ use super::{Fax, INBOX, View, icon};
 use crate::config;
 use crate::gmail::{SPAM, TRASH, Thread};
 use crate::notifications::{self, MORE, Note};
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 
 /// The label of a message that the user sent.
 const SENT: &str = "SENT";
@@ -38,7 +38,7 @@ pub(super) struct Notify {
     pub(super) badge: bool,
     /// The count that the Dock shows. `None` before the first change.
     shown: Option<usize>,
-    /// macOS blocks the notifications of Fax. The settings dialog asks macOS.
+    /// macOS blocks the notifications of Fax. The settings page asks macOS.
     pub(super) blocked: bool,
     /// The notes that the app gave to macOS.
     #[cfg(test)]
@@ -307,7 +307,7 @@ impl Fax {
         cx.notify();
     }
 
-    /// The row "Notifications" of the settings dialog: one control for the
+    /// The row "Notifications" of the settings page: one control for the
     /// notifications and one for the Dock badge.
     pub(super) fn render_notify_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let (on, badge) = (self.notify.on, self.notify.badge);
@@ -342,48 +342,22 @@ impl Fax {
                 )
                 .child(label)
         };
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
-            .child(icon(
-                if self.notify.blocked && on { "bell-off" } else { "bell" },
-                p.text_tertiary,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_baseline()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(theme::WEIGHT_MEDIUM)
-                            .child("Notifications"),
-                    )
-                    .when(self.notify.blocked && on, |row| {
-                        row.child(
-                            div()
-                                .truncate()
-                                .text_size(theme::TEXT_MINI)
-                                .text_color(p.text_tertiary)
-                                .child("Off in macOS"),
-                        )
-                    }),
-            )
-            .child(
-                control("notify-new-mail", "New mail", on)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_notify(!on, cx))),
-            )
-            .child(
-                control("notify-badge", "Dock badge", badge)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_badge(!badge, cx))),
-            )
+        let blocked = self.notify.blocked && on;
+        let row = super::settings::row(if blocked { "bell-off" } else { "bell" }, "Notifications").control(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    control("notify-new-mail", "New mail", on)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_notify(!on, cx))),
+                )
+                .child(
+                    control("notify-badge", "Dock badge", badge)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_badge(!badge, cx))),
+                ),
+        );
+        let row = if blocked { row.help("Off in macOS") } else { row };
+        row.render(p)
     }
 }
 

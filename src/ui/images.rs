@@ -13,7 +13,7 @@ use gpui_kit::*;
 use super::{Fax, icon, icon_button, with_tip};
 use crate::config;
 use crate::gmail::{SPAM, Thread};
-use crate::theme::{self, Palette};
+use crate::theme::Palette;
 
 /// `chosen`: the state of the image button of the thread. `offline`: the
 /// app must make no request.
@@ -77,7 +77,7 @@ impl Fax {
         cx.notify();
     }
 
-    /// The image row of the settings dialog.
+    /// The row "Show images in mails" of the settings page.
     pub(super) fn render_image_settings(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let on = self.show_images;
         let checkbox = div()
@@ -98,25 +98,12 @@ impl Fax {
                     check.border_color(p.control_border).bg(p.panel)
                 }
             });
-        // One row, so that the dialog stays in the window.
-        div()
+        super::settings::row("image", "Show images in mails")
+            .control(checkbox)
+            .render(p)
             .id("show-images")
-            .flex()
-            .items_center()
-            .gap_2()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.set_show_images(!on, cx)))
-            .child(icon("image", p.text_tertiary))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(theme::WEIGHT_MEDIUM)
-                    .child("Show images in mails"),
-            )
-            .child(checkbox)
     }
 }
 

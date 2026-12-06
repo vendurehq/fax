@@ -1,6 +1,6 @@
 //! Notifications for new mail and the Dock badge. Demo mode, a capture and a
 //! test build show no notification and set no badge, so the scenes show the
-//! row "Notifications" of the settings dialog only.
+//! row "Notifications" of the settings page only.
 
 use super::*;
 
@@ -17,7 +17,7 @@ impl Act for Blocked {
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "notify-settings",
-        about: "The settings dialog (`⌘,`) with the row Notifications: New mail and Dock badge on",
+        about: "The settings page (`⌘,`) with the row Notifications in General: New mail and Dock badge on",
         steps: &[Open("contract"), Press("cmd-,")],
     },
     Scene {
