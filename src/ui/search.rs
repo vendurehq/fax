@@ -80,6 +80,14 @@ impl Fax {
         cx.notify();
     }
 
+    /// Fill the search field. Only a Return in the field runs the query.
+    pub(super) fn fill_search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+        if let Some(field) = &self.search.field {
+            field.input.update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+    }
+
     /// Show the results of the query in the field. The field stays open, so that a
     /// query that Gmail refuses can be corrected.
     fn run_search(&mut self, cx: &mut Context<Self>) {

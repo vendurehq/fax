@@ -36,6 +36,7 @@ mod actions;
 pub(crate) mod attach;
 mod bulk;
 mod drafts;
+mod external;
 mod feedback;
 mod files;
 mod filter_list;
@@ -189,6 +190,8 @@ fn row_key(id: &str) -> u64 {
 
 struct Compose {
     view: Entity<Composer>,
+    /// A link filled this message, and the user has not edited it.
+    unmodified_link: bool,
     /// A send of this message runs.
     sending: bool,
     /// The message that the composer answers or forwards.
@@ -2329,8 +2332,20 @@ impl Fax {
             ComposerEvent::Schedule(message, at) => {
                 this.send_composed(view.clone(), message.clone(), Some(*at), window, cx)
             }
-            ComposerEvent::Close => this.close_composer(cx),
-            ComposerEvent::Changed => this.composer_changed(cx),
+            ComposerEvent::Close => {
+                if this.compose.as_ref().is_some_and(|compose| compose.unmodified_link) {
+                    this.discard_composer(cx);
+                    this.focus.focus(window, cx);
+                } else {
+                    this.close_composer(cx);
+                }
+            }
+            ComposerEvent::Changed => {
+                if let Some(compose) = this.compose.as_mut() {
+                    compose.unmodified_link = false;
+                }
+                this.composer_changed(cx);
+            }
             ComposerEvent::Snapshot(message) => {
                 this.composer_snapshot(view, message.clone(), cx);
                 // A close without a change to save closes at once.
@@ -2347,6 +2362,7 @@ impl Fax {
         let job = self.composer_job(view.clone());
         self.compose = Some(Compose {
             view: view.clone(),
+            unmodified_link: false,
             sending: false,
             answer: None,
             job,
@@ -3270,7 +3286,9 @@ impl Fax {
     }
 
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let status = if !self.queued.is_empty() {
+        let status = if external::is_status(&self.status) {
+            self.status.clone().into_any_element()
+        } else if !self.queued.is_empty() {
             format!("Jev sorts {} threads…", self.queued.len()).into_any_element()
         } else if self.jev_key().is_none() {
             self.render_jev_off(p, cx).into_any_element()

@@ -807,6 +807,15 @@ impl Editor {
         }
     }
 
+    /// Initialize the body with plain text. This emits no edit event.
+    pub(crate) fn set_plain_body(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let body = body.replace("\r\n", "\n").replace('\r', "\n");
+        match &self.body {
+            Body::Web(_) => self.eval(format!("fax.setPlainBody({})", js_string(&body)), cx),
+            Body::Text(text) => text.update(cx, |text, cx| text.set_value(body, window, cx)),
+        }
+    }
+
     // The scenes use the functions below.
 
     /// Replace the body. `markdown` goes in as HTML.

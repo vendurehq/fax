@@ -22,6 +22,15 @@ Press `c` or click the pen icon to write a new message.
 
 The reply box below an open thread is the same editor, with the same signature. It grows with its text to 200 points and then scrolls. Press `⌘⇧S` to leave the signature out of this reply. The reply box takes files as the composer does, with its own paperclip, `⌘⇧A` and drop. After a send, or when you open another thread, the signature is there again. Gmail does not tell apps whether you use a signature on replies, so Fax always adds it.
 
+## Open from another app
+
+Use a `vendure-fax:` link to fill a new message or a search in Fax. In Shortcuts, pass the link to **Open URL**. In AppleScript, use `open location "vendure-fax://search?q=has%3Aattachment"`.
+
+- `vendure-fax://compose?to=anna%40example.com&subject=Test%20%2B%201&body=One%0ATwo` fills the To, Subject and body fields. You can also set `cc` and `bcc`. All five fields are optional. Use comma-separated ASCII email addresses without display names. The body is plain text.
+- `vendure-fax://search?q=has%3Aattachment` fills the search field. Press Return in Fax to run it.
+- Use percent encoding for values. Encode a space as `%20`. Both `+` and `%2B` give a plus sign. Fax accepts up to 16 KiB for the URL, 8 KiB for the decoded body and 1 KiB for each other decoded value. Fax rejects unknown or repeated fields, including file and attachment fields.
+- Open the link while signed in. If the composer, settings or a dialog is already open, close it before you try again. Closing a message filled by a link discards it if you have made no edits. After your first edit, the usual draft rules apply. Use the controls in Fax to send, schedule or discard it.
+
 ## From address
 
 If your Gmail account has more than one send-as address, the composer has a From row above To, and the reply box has the From address next to its paperclip. Click it or press `⌘⇧F` to choose another address. Up, Down and Enter move in the list, and Escape closes it.
