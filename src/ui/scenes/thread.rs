@@ -27,6 +27,41 @@ impl Act for ShowImages {
     }
 }
 
+/// Switch the colors of the open thread, as the colors button of the header
+/// does.
+struct ToggleColors;
+
+impl Act for ToggleColors {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        fax.toggle_colors(cx);
+    }
+}
+
+/// Change the appearance of the app to the other mode, as a change of the
+/// system setting does.
+pub(super) struct OtherAppearance;
+
+impl Act for OtherAppearance {
+    fn play(&self, _: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        cx.set_window_appearance(Some(if dark { WindowAppearance::Light } else { WindowAppearance::Dark }));
+    }
+}
+
+/// On a dark page, a layer over the mail applies the dark filter, and the
+/// photo and the box with the background image are above it. On a light
+/// page, no layer exists.
+const DARK_COLORS: &str = "(() => { const dark = matchMedia('(prefers-color-scheme: dark)').matches; \
+    const after = getComputedStyle(R.querySelector('.fax-mail'), '::after'); \
+    const filter = after.backdropFilter || after.webkitBackdropFilter; \
+    const z = (id) => getComputedStyle(R.getElementById(id)).zIndex; \
+    return (dark ? filter === 'invert(0.92) hue-rotate(180deg)' && z('photo') === '1' && z('night') === '1' \
+      : after.content === 'none' && z('photo') === 'auto') || [dark, filter, after.content, z('photo')].join(); })()";
+
+/// No layer is over the mail.
+const ORIGINAL_COLORS: &str = "getComputedStyle(R.querySelector('.fax-mail'), '::after').content === 'none' \
+    && getComputedStyle(R.getElementById('photo')).zIndex === 'auto'";
+
 /// The page of a capture permits no remote image, with each state of the
 /// setting, and the remote image of the mail did not load.
 const NO_REMOTE_IMAGE: &str = "document.querySelector('meta[http-equiv=Content-Security-Policy]').content \
@@ -123,6 +158,44 @@ pub const SCENES: &[Scene] = &[
         name: "thread-images-off",
         about: "An HTML mail with \"Show images in mails\" off: the image button of the header shows the images of this thread",
         steps: &[Do(&ShowImages(false)), Open("weekly")],
+    },
+    // HTML mail on a dark page. See `DARK_FILTER` in `theme.rs`.
+    Scene {
+        name: "mail-colors-light",
+        about: "An HTML mail with a light design and its own background color. On a dark page the light background goes away, dark text becomes light, and the button keeps its hue",
+        steps: &[Open("sale")],
+    },
+    Scene {
+        name: "mail-colors-design",
+        about: "A mail with a full colored design: a dark header, a photo, a light callout, a red button, a block with a background image and white text, an emoji and a grey footer. On a dark page the colors invert their lightness and keep their hue, and the photo and the block with the background image show their own colors",
+        steps: &[Do(&AllMail), Do(&Add(demo::festival)), Open("festival"), Page(DARK_COLORS)],
+    },
+    Scene {
+        name: "mail-colors-original",
+        about: "That mail after a click on the colors button of the header (dark page only): the mail shows its original colors on a white card, and the button shows the dark colors again",
+        steps: &[
+            Do(&AllMail),
+            Do(&Add(demo::festival)),
+            Open("festival"),
+            Do(&ToggleColors),
+            Page(ORIGINAL_COLORS),
+        ],
+    },
+    Scene {
+        name: "mail-colors-theme",
+        about: "The colored mail and the reply box with the signature, after the appearance of the system changed to the other mode: the styles of the open page, the signature and the header follow without a reload. A capture window is hidden, so WebKit does not paint the mail view again by itself: the scene then loads the page again for the image",
+        steps: &[
+            Do(&AllMail),
+            Do(&Add(demo::festival)),
+            Open("festival"),
+            Press("r"),
+            Page(DARK_COLORS),
+            Do(&OtherAppearance),
+            Page(DARK_COLORS),
+            // Two clicks load the page again with the same colors.
+            Do(&ToggleColors),
+            Do(&ToggleColors),
+        ],
     },
     Scene {
         name: "settings-images-off",

@@ -74,6 +74,13 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
    fixed boxes, inside this box. */
 .html { border-radius: 8px; background: #fff; color: #000; color-scheme: light;
   overflow-x: auto; contain: layout paint; position: relative; }
+/* On a dark page, `DARK` in the shadow root puts `DARK_FILTER` of
+   `theme.rs` over the mail. The filter makes this background `--bg` and
+   this text `--secondary`, so the box has no corners. With `original`, the
+   mail shows its own colors. */
+@media (prefers-color-scheme: dark) {
+  body:not(.original) .html { background: #f3f8fa; color: #171b1c; border-radius: 0; }
+}
 .files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .file { display: flex; align-items: center; height: 32px; max-width: 100%; min-width: 0;
   border: 1px solid var(--border); border-radius: 6px; color: var(--secondary); }
@@ -145,6 +152,8 @@ pub struct Page<'a> {
     pub quotes: &'a HashSet<String>,
     /// The messages that show each recipient with the address.
     pub recipients: &'a HashSet<String>,
+    /// HTML mail shows its own colors also on a dark page.
+    pub original_colors: bool,
 }
 
 /// The link of one row. Gmail ids have letters, digits and dots only, and
@@ -316,13 +325,25 @@ fn page_link(token: &str, kind: &str, id: &str) -> String {
     format!("fax:{}/{kind}/{}", escape(token), escape(id))
 }
 
+/// The style of the shadow root on a dark page. A layer over the mail
+/// applies `DARK_FILTER` to what is below it. The layer covers also content
+/// that is wider than the column. An image, and a box with a background
+/// image together with its content, are above the layer, so they show their
+/// own colors. The style is constant: no part of the mail goes into it.
+const DARK: &str = "<style>@media (prefers-color-scheme: dark) { \
+    .fax-mail { position: relative; width: fit-content; min-width: 100%; box-sizing: border-box; } \
+    .fax-mail::after { content: \"\"; position: absolute; inset: 0; pointer-events: none; \
+    -webkit-backdrop-filter: invert(0.92) hue-rotate(180deg); backdrop-filter: invert(0.92) hue-rotate(180deg); } \
+    img, [background], [style*=\"url(\" i] { position: relative; z-index: 1; } }</style>";
+
 /// The HTML mail in a shadow root. A shadow root keeps the styles of one
 /// mail away from the next mail and from this page. The parser builds it
 /// without JavaScript.
-fn card(html: &str) -> String {
+fn card(html: &str, page: &Page) -> String {
+    let dark = if page.original_colors { "" } else { DARK };
     format!(
-        "<div class=\"html\"><div><template shadowrootmode=\"open\">\
-         <div style=\"padding:16px\">{html}</div></template></div></div>"
+        "<div class=\"html\"><div><template shadowrootmode=\"open\">{dark}\
+         <div class=\"fax-mail\" style=\"padding:16px\">{html}</div></template></div></div>"
     )
 }
 
@@ -336,7 +357,7 @@ fn body(message: &Message, page: &Page) -> String {
     };
     let Some(start) = start else {
         return match &html {
-            Some(html) => card(html),
+            Some(html) => card(html, page),
             None => format!("<div class=\"text\">{}</div>", escape(&message.body)),
         };
     };
@@ -349,12 +370,12 @@ fn body(message: &Message, page: &Page) -> String {
     );
     let quote = match &html {
         // The quote keeps the styles of the mail.
-        Some(html) if open => card(&format!("{}{}", mail_quote::styles(&html[..start]), &html[start..])),
+        Some(html) if open => card(&format!("{}{}", mail_quote::styles(&html[..start]), &html[start..]), page),
         None if open => format!("<div class=\"text\">{}</div>", escape(&message.body[start..])),
         _ => String::new(),
     };
     let visible = match &html {
-        Some(html) => card(&html[..start]),
+        Some(html) => card(&html[..start], page),
         None => format!("<div class=\"text\">{}</div>", escape(message.body[..start].trim_end())),
     };
     format!("{visible}{dots}{quote}")
@@ -478,7 +499,8 @@ pub fn document(
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
          style-src 'unsafe-inline'; img-src {image_sources}\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
-         <style>{STYLE}</style></head><body><main>{messages}</main></body></html>"
+         <style>{STYLE}</style></head><body{}><main>{messages}</main></body></html>",
+        if page.original_colors { " class=\"original\"" } else { "" },
     )
 }
 
@@ -607,10 +629,10 @@ mod tests {
             |_| String::new(),
             &page(),
         );
-        assert!(page.contains(
-            "<div class=\"html\"><div><template shadowrootmode=\"open\"><div style=\"padding:16px\">\
+        assert!(page.contains(&format!(
+            "<div class=\"html\"><div><template shadowrootmode=\"open\">{DARK}<div class=\"fax-mail\" style=\"padding:16px\">\
              <p style=\"color:red\">Hi</p></div></template></div></div>"
-        ));
+        )));
         assert!(!page.contains("class=\"text\""));
     }
 
@@ -657,6 +679,40 @@ mod tests {
             ".date {{ flex: none; color: var(--tertiary); font-size: {}px;",
             size(theme::TEXT_MINI)
         )));
+    }
+
+    #[test]
+    fn html_mail_has_the_dark_filter_only_on_a_dark_page() {
+        use crate::theme::{DARK_FILTER, Palette, css, dark_source};
+        let p = Palette::dark();
+        assert!(STYLE.contains(&format!(
+            "@media (prefers-color-scheme: dark) {{\n  body:not(.original) .html {{ background: {}; color: {};",
+            css(dark_source(p.panel)),
+            css(dark_source(p.text_secondary))
+        )));
+        assert!(DARK.starts_with("<style>@media (prefers-color-scheme: dark) {"));
+        assert_eq!(DARK.matches(&format!("backdrop-filter: {DARK_FILTER};")).count(), 2);
+        let mail = "<p style=\"color:#000\">Hi</p><img src=\"cid:logo@x\">";
+        let html = document(&thread(Some(mail)), false, |_| String::new(), &page());
+        assert!(html.contains(&format!("<template shadowrootmode=\"open\">{DARK}<div class=\"fax-mail\"")));
+        assert!(html.contains("<body><main>"));
+        // The original colors: no layer, and the page has the class.
+        let original = Page { original_colors: true, ..page() };
+        let html = document(&thread(Some(mail)), false, |_| String::new(), &original);
+        assert!(!html.contains(DARK) && html.contains("<body class=\"original\"><main>"));
+    }
+
+    #[test]
+    fn the_dark_layer_does_not_change_the_mail() {
+        // The mail goes into the page as it is, after the constant style. A
+        // style value that closes the attribute, a `url(` and a style
+        // against the layer stay inside the shadow root of the mail.
+        let hostile = "<p style=\"color:#000&quot; onload=&quot;x\">a</p>\
+                       <td style=\"background:url(https://example.com/x.png)\">b</td>\
+                       <style>.fax-mail::after{display:none}</style></style><style>body{display:none}";
+        let page = document(&thread(Some(hostile)), false, |_| String::new(), &page());
+        assert!(page.contains(&format!("{DARK}<div class=\"fax-mail\" style=\"padding:16px\">{hostile}</div></template>")));
+        assert_eq!(page.matches(DARK).count(), 1);
     }
 
     #[test]
@@ -708,6 +764,7 @@ mod tests {
             expanded: Box::leak(Box::default()),
             quotes: Box::leak(Box::default()),
             recipients: Box::leak(Box::default()),
+            original_colors: false,
         }
     }
 
@@ -783,7 +840,7 @@ mod tests {
         assert!(!page.contains("data:image/png") && !page.contains("class=\"files\""));
         let page = document(&replies(), false, |_| String::new(), &with_state(&["m1", "m"], &["m1", "m"]));
         assert!(page.contains("title=\"Hide quoted text\">•••</a></div><div class=\"text\">On Mon, Ann wrote:\n&gt; Can we meet"));
-        assert!(page.contains("<div style=\"padding:16px\"><div class=\"gmail_quote\">On Tue, Alex wrote:"));
+        assert!(page.contains("<div class=\"fax-mail\" style=\"padding:16px\"><div class=\"gmail_quote\">On Tue, Alex wrote:"));
         assert!(page.contains("<img src=\"data:image/png;base64,AA\">"));
     }
 

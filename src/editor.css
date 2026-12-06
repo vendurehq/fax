@@ -32,10 +32,20 @@ html, body { margin: 0; background: var(--bg); -webkit-font-smoothing: antialias
    signature expects the font of a mail client. */
 [data-fax-signature] { margin-top: 24px; width: fit-content; max-width: 100%;
   box-sizing: border-box; font: 13px/1.4 -apple-system, Helvetica, sans-serif; }
-/* Most signatures expect a white page. On a dark page, the signature has a
-   white card, as in the mail view. */
-.dark [data-fax-signature] { background: #fff; color: #000; color-scheme: light;
-  padding: 12px 16px; border-radius: 8px; caret-color: #000; }
+/* Most signatures expect a white page. On a dark page, a layer over the
+   signature applies `DARK_FILTER` of `theme.rs` to what is below it: the
+   light background goes away, dark text becomes light, and colors keep
+   their hue. The filter makes `--signature-bg` the editor background. An
+   image is above the layer and shows its own colors. Only the display
+   changes: the document and the sent HTML stay the same. */
+.dark [data-fax-signature] { position: relative; isolation: isolate;
+  background: var(--signature-bg); color: var(--signature-text);
+  caret-color: var(--signature-text); }
+.dark [data-fax-signature]::after { content: ""; position: absolute; inset: 0;
+  pointer-events: none; -webkit-backdrop-filter: invert(0.92) hue-rotate(180deg);
+  backdrop-filter: invert(0.92) hue-rotate(180deg); }
+.dark #doc [data-fax-signature] a { color: var(--signature-link); }
+.dark [data-fax-signature] img { position: relative; z-index: 1; }
 /* The quote of a reply or a forward. Closed, it shows only the "…"
    control, as in Gmail. */
 [data-fax-quote] { margin-top: 16px; }

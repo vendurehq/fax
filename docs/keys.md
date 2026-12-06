@@ -28,7 +28,7 @@
 | `⇧R` / `⇧D` | Rename or delete the label of the open view |
 | `⇧F` | Filters |
 | `;` | Open each message of the thread, or close all but the newest |
-| `v` | Attachments of the open thread. In the list, `↵` opens a file and `⌘↵` saves it to Downloads |
+| `v` | Attachments of the open thread. In the list, `↵` shows a file in Quick Look (also `Space` while the filter is empty; `↑` / `↓` go to the next file, `↵`, `Space` or `Esc` closes it), `⌘O` opens it with the default app and `⌘↵` saves it to Downloads |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
 | `o` | While a notice about a message that was not sent shows: open the message, or Drafts. While the notice about a changed scheduled message shows: open the draft |
@@ -47,7 +47,7 @@
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘R` | Sync |
-| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
 | `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |

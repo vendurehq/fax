@@ -53,6 +53,11 @@ impl Poll {
         *self = Self::new(self.active);
     }
 
+    /// The window is the active window.
+    pub(super) fn active(&self) -> bool {
+        self.active
+    }
+
     /// The ticks from one check to the next.
     fn every(&self) -> u32 {
         let pace = if self.active { 1 } else { IDLE_TICKS };

@@ -25,6 +25,30 @@ const HOSTILE: &str = "<p>Kim Doe, Example Ltd.</p>\
     <form action=\"https://example.com/\"><input name=\"a\"><button>Go</button></form>\
     <p>\"</script><script>window.faxHostile = 5</script></p>";
 
+/// A signature that tries to change or leave the dark layer of the
+/// signature: a `style` value that closes the attribute, a `url(` in a
+/// style, a page style and a forged signature attribute.
+const HOSTILE_COLORS: &str = "<p style=\"color:#000&quot; onmouseover=&quot;window.faxHostile = 6\">Kim Doe</p>\
+    <p style=\"background:url(https://example.com/track.png);color:#111\">Example Ltd.</p>\
+    <style>[data-fax-signature]::after { display: none !important }</style>\
+    <div data-fax-signature style=\"filter:none\">Forged</div>";
+
+/// The dark layer of the signature is on a dark page and off on a light
+/// page. No style of the signature has a `url(`.
+const SIGNATURE_LAYER: &str = "(() => { const sig = document.querySelector('[data-fax-signature]'); \
+    const after = getComputedStyle(sig, '::after'); \
+    const filter = after.backdropFilter || after.webkitBackdropFilter; \
+    const dark = document.documentElement.classList.contains('dark'); \
+    return (dark ? filter === 'invert(0.92) hue-rotate(180deg)' : after.content === 'none') \
+      && document.querySelectorAll('[data-fax-signature]').length === 1 \
+      && ![...sig.querySelectorAll('[style]')].some((e) => /url\\s*\\(/i.test(e.getAttribute('style'))) \
+      || [dark, filter, after.content, sig.innerHTML].join(); })()";
+
+/// An edit in the signature copies no display color into it: WebKit writes
+/// such a color as `rgb(`, the signature of `demo.rs` has only hex colors.
+const NO_DISPLAY_COLOR: &str = "!document.querySelector('[data-fax-signature]').innerHTML.includes('rgb(') \
+    || document.querySelector('[data-fax-signature]').innerHTML";
+
 /// Pasted HTML from a web page, with styles and hostile parts.
 const PASTE: &str = "fax.paste('<meta charset=utf-8><div style=\"font-family:Comic Sans MS;color:red;font-size:30px\">\
     <b>Bold</b> from a <a href=\"javascript:window.faxHostile=1\" onclick=\"window.faxHostile=2\">web page</a> \
@@ -366,6 +390,45 @@ pub const SCENES: &[Scene] = &[
             Type("A hostile signature."),
             Expect(CLEAN),
             Expect("document.querySelector('[data-fax-signature]').textContent.includes('Kim Doe')"),
+        ],
+    },
+    Scene {
+        name: "check-signature-dark-hostile",
+        about: "A signature with a `style` value that closes the attribute, a `url(` in a style, a page style against the dark layer and a forged signature attribute: no script runs, the style with `url(` goes away, and the dark layer of the signature stays",
+        steps: &[
+            Do(&Signature(Some(HOSTILE_COLORS))),
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Type("A hostile signature."),
+            Expect(CLEAN),
+            Expect(SIGNATURE_LAYER),
+        ],
+    },
+    // The display of the dark theme never goes into the mail.
+    Scene {
+        name: "check-send-theme",
+        about: "A message with the signature, edited in the dark theme (or the light theme with `--light`), gives the same parts after the appearance changed to the other mode, and an edit copies no display color into the signature",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Theme"),
+            Press("tab"),
+            Body(BODY),
+            Script(CARET_IN_SIGNATURE),
+            Type(" Jr."),
+            Expect(NO_DISPLAY_COLOR),
+            Expect(SIGNATURE_LAYER),
+            Script("window.faxParts = JSON.stringify(fax.output()); \
+                    window.faxDark = document.documentElement.classList.contains('dark')"),
+            Do(&super::thread::OtherAppearance),
+            Expect("document.documentElement.classList.contains('dark') !== window.faxDark"),
+            Expect(SIGNATURE_LAYER),
+            Expect("JSON.stringify(fax.output()) === window.faxParts || JSON.stringify(fax.output())"),
+            Expect(NO_DISPLAY_COLOR),
+            Sends(BODY, Sig::Edited("Alex Morgan Jr.")),
+            Press("cmd-enter"),
         ],
     },
     // The CSP blocks script also where the clean step is not in the way,

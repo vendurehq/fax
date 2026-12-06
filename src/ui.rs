@@ -48,6 +48,7 @@ mod labels;
 mod local_mail;
 pub(crate) mod later;
 mod local_search;
+mod notify;
 mod palette;
 mod poll;
 mod profile;
@@ -350,6 +351,9 @@ pub struct Fax {
     images: bool,
     /// The setting "Show images in mails".
     show_images: bool,
+    /// The thread that shows the original colors of its HTML mail on a dark
+    /// page. See `images.rs`.
+    original_colors: Option<String>,
     /// Threads that the user archived, deleted or marked as spam. Jev does not
     /// label them again.
     removed: Arc<Mutex<HashSet<String>>>,
@@ -392,6 +396,8 @@ pub struct Fax {
     local: local_mail::LocalMail,
     /// The base of the history sync. See `history_sync`.
     history: history_sync::History,
+    /// Notifications for new mail and the Dock badge. See `notify`.
+    notify: notify::Notify,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -429,6 +435,7 @@ impl Fax {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activated(window.is_window_active(), cx);
             }),
+            cx.observe_self(|this, _| this.update_badge()),
         ];
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -473,6 +480,7 @@ impl Fax {
             page: Rc::default(),
             images: true,
             show_images: true,
+            original_colors: None,
             removed: Arc::default(),
             actions: HashMap::new(),
             next_action: 0,
@@ -498,6 +506,7 @@ impl Fax {
             poll: poll::Poll::new(window.is_window_active()),
             local: local_mail::LocalMail::default(),
             history: history_sync::History::default(),
+            notify: notify::Notify::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -562,6 +571,7 @@ impl Fax {
         self.load_photo(gmail, cx);
         self.drafts.undo_send = crate::config::undo_send_seconds();
         self.show_images = crate::config::shows_images();
+        self.notify = notify::Notify::load();
         self.drafts.held = crate::hold::Records::load();
         self.unsent_at_start(cx);
         self.load_schedule(cx);
@@ -714,6 +724,7 @@ impl Fax {
         self.smart = smart::Smart::default();
         self.gmail = None;
         self.poll.stop();
+        self.notify.forget();
         self.clear_drafts();
         self.clear_schedule();
         self.me.clear();
@@ -1329,6 +1340,7 @@ impl Fax {
                 self.save_list(run.ticket);
                 let now = chrono::Local::now().format("%H:%M");
                 self.set_status(format!("Synced {now}"), cx);
+                self.inbox_synced(run.page.is_none(), cx);
                 self.start_caching(cx);
             }
             self.load_near(cx);
@@ -1927,6 +1939,7 @@ impl Fax {
         }
         // The text of the reply box saves as a draft before the box resets.
         self.close_reply(cx);
+        self.end_preview(cx);
         self.selected = Some(id.to_string());
         self.open_from_disk(id);
         self.images = self.show_images;
@@ -1942,12 +1955,12 @@ impl Fax {
             let async_cx = window.to_async(cx);
             // The handler runs on the main thread, outside of GPUI updates.
             // Each handler checks the token of the page and ignores other URLs.
-            let on_link = move |url: String| {
+            let on_link = move |url: String, command: bool| {
                 let weak = weak.clone();
                 async_cx
                     .spawn(async move |cx| {
                         weak.update_in(cx, |this, window, cx| {
-                            this.file_link(&url, window, cx);
+                            this.file_link(&url, command, window, cx);
                             this.mail_link(&url, window, cx);
                             this.draft_link(&url, window, cx);
                             this.fold_link(&url, cx);
@@ -2108,6 +2121,7 @@ impl Fax {
             expanded: &expanded,
             quotes: &quotes,
             recipients: &recipients,
+            original_colors: thread.is_some_and(|t| self.original_colors(t)),
         };
         if let (Some(web), Some(thread)) = (&self.web, thread) {
             let images = self.remote_images(thread);
@@ -2563,8 +2577,8 @@ impl Fax {
         if self.picker.is_some() {
             return self.close_labels(window, cx);
         }
-        if self.files.picker.is_some() {
-            return self.close_files(window, cx);
+        if self.files.picker.is_some() || self.files.preview.is_some() {
+            return self.escape_files(window, cx);
         }
         if self.search.is_open() {
             return self.close_search(window, cx);
@@ -2751,7 +2765,7 @@ fn own_page(url: &str, loaded: &str) -> bool {
 
 fn mail_web_view(
     page: Rc<RefCell<String>>,
-    on_link: impl Fn(String) + 'static,
+    on_link: impl Fn(String, bool) + 'static,
 ) -> WebViewBuilder<'static> {
     fn open_outside(url: &str) -> bool {
         let external = ["http://", "https://", "mailto:"]
@@ -2770,7 +2784,8 @@ fn mail_web_view(
         .with_incognito(true)
         .with_navigation_handler(move |url| {
             if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
-                on_link(url);
+                // The page has no script, so the modifiers come from AppKit.
+                on_link(url, crate::quick_look::command_down());
                 return false;
             }
             // Each other URL, such as `data:`, `about:` or `file:` from a link
@@ -3805,6 +3820,7 @@ impl Fax {
                         "",
                     ))
                 })
+                .children(self.colors_button(thread, p, cx))
                 .child(with_tip(
                     icon_button("reply", "reply", p).on_click(cx.listener(
                         |this, _, window, cx| {
