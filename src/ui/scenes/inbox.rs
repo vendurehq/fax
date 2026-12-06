@@ -95,6 +95,16 @@ pub const SCENES: &[Scene] = &[
         steps: &[Open("roadmap"), Do(&Hover("standup"))],
     },
     Scene {
+        name: "row-hover-attachment",
+        about: "The hover actions of a row with a paperclip: they replace the date and the paperclip on one line",
+        steps: &[Open("roadmap"), Do(&Hover("invoice"))],
+    },
+    Scene {
+        name: "row-hover-attachment-select",
+        about: "The hover actions of a row with a paperclip while rows are selected: the checkboxes show",
+        steps: &[Open("contract"), Press("x"), Do(&Hover("invoice"))],
+    },
+    Scene {
         name: "star",
         about: "A thread starred with `s`: the star in its row and in the header, and the notice with Undo",
         steps: &[Open("contract"), Press("s")],

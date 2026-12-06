@@ -3451,7 +3451,8 @@ impl Fax {
         if draft.is_some() {
             hover_actions.clear();
         }
-        // Over the date and the pill, which hide while the pointer is on the row.
+        // Over the star, the paperclip, the date and the pill, which hide while the
+        // pointer is on the row.
         let hover_actions = div()
             .absolute()
             .top_0()
@@ -3544,10 +3545,16 @@ impl Fax {
                             .child(sender),
                     )
                     .when(thread.starred(), |line| {
-                        line.child(icon("star-fill", p.yellow).size(px(12.)))
+                        line.child(hide_on_hover(
+                            div().flex_none().child(icon("star-fill", p.yellow).size(px(12.))),
+                        ))
                     })
                     .when(thread.has_attachment(), |line| {
-                        line.child(icon("paperclip", p.text_tertiary).size(px(12.)))
+                        line.child(hide_on_hover(
+                            div()
+                                .flex_none()
+                                .child(icon("paperclip", p.text_tertiary).size(px(12.))),
+                        ))
                     })
                     .child(hide_on_hover(
                         div()
