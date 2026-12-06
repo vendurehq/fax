@@ -1,13 +1,14 @@
 //! Gmail REST API client. All calls block; run them on a background thread.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -97,7 +98,7 @@ const BULK_UNITS: u32 = 3_600;
 const HOLD_POLL: Duration = Duration::from_millis(200);
 const WINDOW: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub from_name: String,
@@ -136,7 +137,7 @@ impl Message {
 }
 
 /// One part of a message that is not its text: a file or an inline image.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub part_id: String,
     /// The decoded file name. It is not a path: `attachments::safe_name` makes
@@ -153,7 +154,7 @@ pub struct Attachment {
     pub body: AttachmentBody,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttachmentBody {
     /// The id for `messages.attachments.get`.
     Id(String),
@@ -161,7 +162,8 @@ pub enum AttachmentBody {
     Data(Vec<u8>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// The local mail store (`mail_store.rs`) keeps a thread as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
     pub messages: Vec<Message>,
@@ -1101,6 +1103,8 @@ pub struct Gmail {
     /// `None` in demo mode: each request fails and nothing goes to the network.
     auth: Option<Auth>,
     budget: Mutex<Budget>,
+    /// The session ended. Background work that waits for the quota stops.
+    stopped: AtomicBool,
 }
 
 impl Gmail {
@@ -1108,6 +1112,7 @@ impl Gmail {
         Self {
             auth: Some(auth),
             budget: Mutex::default(),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -1115,6 +1120,7 @@ impl Gmail {
         Self {
             auth: None,
             budget: Mutex::default(),
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -1128,6 +1134,9 @@ impl Gmail {
     fn start(&self, call: Call, tally: &Tally) -> Result<String> {
         let auth = self.auth()?;
         loop {
+            if call.background && self.stopped.load(Ordering::Relaxed) {
+                anyhow::bail!("The session ended");
+            }
             let wait = {
                 let (mut budget, now) = (self.budget.lock().unwrap(), Instant::now());
                 let wait = budget.reserve(now, call.units, call.background);
@@ -1162,6 +1171,11 @@ impl Gmail {
             || auth.renew(&token),
             |token| net::call(repeatable, call.wait, tally, || attempt(token)),
         )
+    }
+
+    /// End the session: background work that waits for the quota sends no request.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     /// Background work waits until the result is dropped. A view load holds it.
@@ -1271,8 +1285,69 @@ impl Gmail {
     }
 
     /// One thread. With `full`, it has the bodies and costs three times as much quota.
+    /// A thread that Gmail does not have (HTTP 404) gives `None`.
     pub fn thread(&self, id: &str, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
-        self.fetch(id, Call::now(Self::thread_cost(full)), full, tally)
+        match self.fetch(id, Call::now(Self::thread_cost(full)), full, tally) {
+            Err(error) if error.is::<net::NotFound>() => Ok(None),
+            result => result,
+        }
+    }
+
+    /// One thread with its bodies, for the local mail store. It waits for the quota as
+    /// background work does. While it waits, and before each try, it stops when
+    /// `current` is false or the session ended. A thread that Gmail does not have
+    /// (HTTP 404) gives `None`.
+    pub fn thread_later(
+        &self,
+        id: &str,
+        current: &(dyn Fn() -> bool + Sync),
+        tally: &Tally,
+    ) -> Result<Option<Fetched>> {
+        let go_on = || -> Result<()> {
+            anyhow::ensure!(!self.stopped.load(Ordering::Relaxed), "The session ended");
+            anyhow::ensure!(current(), "The run stopped");
+            Ok(())
+        };
+        loop {
+            go_on()?;
+            let wait = self
+                .budget
+                .lock()
+                .unwrap()
+                .reserve(Instant::now(), THREAD_FULL, true);
+            let Some(wait) = wait else { break };
+            // Look at `current` again at least each `HOLD_POLL`.
+            let wait = wait.min(HOLD_POLL);
+            tally.budget(wait);
+            std::thread::sleep(wait);
+        }
+        // The units are recorded, so the request does not wait for the quota again.
+        let call = Call {
+            wait: net::Wait::Long,
+            ..Call::now(0)
+        };
+        let path = format!("{API}/threads/{id}");
+        let reply = self.send_request(call, true, tally, |token| {
+            go_on()?;
+            net::reply(
+                net::agent()
+                    .get(&path)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .query("format", "full")
+                    .call(),
+            )
+        });
+        let reply = match reply {
+            Err(error) if error.is::<net::NotFound>() => return Ok(None),
+            reply => reply?,
+        };
+        let raw: RawThread = serde_json::from_str(&reply.body)?;
+        let history_id = raw.history_id.clone();
+        Ok(parse_thread(raw).map(|thread| Fetched {
+            thread,
+            history_id,
+            full: true,
+        }))
     }
 
     fn fetch(&self, id: &str, call: Call, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
@@ -2238,6 +2313,52 @@ mod tests {
         assert_eq!(budget.reserve(start, 40, false), None);
         budget.held = 0;
         assert_eq!(budget.reserve(start, 60, true), None);
+    }
+
+    /// A bodies fetch for the local mail store is background work: it waits while a
+    /// view loads, and the end of the session stops it before it sends a request.
+    #[test]
+    fn a_store_fetch_waits_for_a_view_load_and_stops_at_the_session_end() {
+        let config = crate::config::Config {
+            google_client_id: "id".into(),
+            google_client_secret: "secret".into(),
+            client_from: crate::config::KeySource::Keychain,
+            typesafe_api_key: None,
+            jev_key_from: None,
+        };
+        let gmail = Arc::new(Gmail::new(Auth::new(config.clone(), "token".into())));
+        let hold = gmail.hold();
+        let tally = Arc::new(Tally::default());
+        let fetch = {
+            let (gmail, tally) = (gmail.clone(), tally.clone());
+            std::thread::spawn(move || gmail.thread_later("t1", &|| true, &tally).map(|_| ()))
+        };
+        std::thread::sleep(3 * HOLD_POLL);
+        assert!(!fetch.is_finished(), "the fetch waits while the view loads");
+        gmail.stop();
+        let error = fetch.join().unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "The session ended");
+        assert!(tally.line().contains("requests=0"), "{}", tally.line());
+        assert!(!tally.line().contains("budget_wait=0.0s"), "{}", tally.line());
+        drop(hold);
+
+        // A run that stops while it waits sends nothing either.
+        let gmail = Arc::new(Gmail::new(Auth::new(config, "token".into())));
+        let _hold = gmail.hold();
+        let current = Arc::new(AtomicBool::new(true));
+        let fetch = {
+            let (gmail, current) = (gmail.clone(), current.clone());
+            std::thread::spawn(move || {
+                let tally = Tally::default();
+                let result = gmail.thread_later("t1", &|| current.load(Ordering::Relaxed), &tally);
+                (result.map(|_| ()), tally.line())
+            })
+        };
+        std::thread::sleep(2 * HOLD_POLL);
+        current.store(false, Ordering::Relaxed);
+        let (result, line) = fetch.join().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "The run stopped");
+        assert!(line.contains("requests=0"), "{line}");
     }
 
     #[test]

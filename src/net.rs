@@ -160,6 +160,18 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
+/// Gmail has no such object (HTTP 404). The text is the error of the answer.
+#[derive(Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 #[derive(Debug, PartialEq)]
 pub enum Retry {
     No,
@@ -257,6 +269,9 @@ fn retry(
         }
         if reply.status == 401 {
             return Err(Unauthorized(error_text(&reply)).into());
+        }
+        if reply.status == 404 {
+            return Err(NotFound(error_text(&reply)).into());
         }
         let class = classify(reply.status, &reply.body);
         if class == Retry::NotAccepted {
@@ -504,6 +519,15 @@ mod tests {
         let (result, waits, _) = run_waiting(vec![asking_to_wait(3_600)], true, Wait::Long);
         assert!(result.is_err());
         assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn a_missing_object_is_not_found_and_not_tried_again() {
+        let (result, _, tries) = run(vec![reply_with(404, "")], true);
+        let Err(error) = result else { panic!("a 404 is an error") };
+        assert_eq!(error.to_string(), "HTTP 404");
+        assert!(error.is::<NotFound>());
+        assert_eq!(tries, 1);
     }
 
     #[test]
