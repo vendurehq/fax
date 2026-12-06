@@ -357,6 +357,78 @@ pub fn hostile() -> Thread {
     hostile
 }
 
+/// The calendar part of an invite from Theo, as Google Calendar sends it.
+/// `invite_thread` sets its `METHOD`. Gmail gives the part without a file name
+/// the name `attachment.ics` (`attachments::fallback_name`).
+const INVITE: &str = "BEGIN:VCALENDAR\r\n\
+PRODID:-//Example//Calendar 1.0//EN\r\n\
+VERSION:2.0\r\n\
+METHOD:REQUEST\r\n\
+BEGIN:VTIMEZONE\r\n\
+TZID:Europe/Berlin\r\n\
+BEGIN:STANDARD\r\n\
+DTSTART:19701025T030000\r\n\
+TZOFFSETFROM:+0200\r\n\
+TZOFFSETTO:+0100\r\n\
+END:STANDARD\r\n\
+END:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\n\
+DTSTART;TZID=Europe/Berlin:20270114T100000\r\n\
+DTEND;TZID=Europe/Berlin:20270114T113000\r\n\
+UID:spring-workshop-planning@example.com\r\n\
+ORGANIZER;CN=Theo Brandt:mailto:theo.brandt@example.com\r\n\
+ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Theo Brandt:\r\n \
+ mailto:theo.brandt@example.com\r\n\
+ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE\r\n \
+ ;CN=Alex Morgan:mailto:alex.morgan@example.com\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED;CN=Maya Okafor:mailto:maya.okafor@example.com\r\n\
+ATTENDEE;PARTSTAT=TENTATIVE;CN=Lena Fischer:mailto:lena.fischer@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Priya Shah:mailto:priya.shah@example.com\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION;CN=Marco Anand:mailto:marco.anand@example.com\r\n\
+SUMMARY:Spring workshop planning\r\n\
+LOCATION:Old library\\, room 2\\, Harbor Street 12\r\n\
+DESCRIPTION:<b>Agenda</b>: venues\\, catering and the breakout groups. <a href=\"https://example.com/join\">Join</a>\r\n\
+SEQUENCE:0\r\n\
+STATUS:CONFIRMED\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+fn invite_thread(id: &str, method: &str, subject: &'static str, body: &'static str) -> Thread {
+    let part = INVITE.replace("METHOD:REQUEST", method);
+    thread(
+        id,
+        &[],
+        vec![Mail {
+            to: "Alex Morgan <alex.morgan@example.com>, Maya Okafor <maya.okafor@example.com>",
+            ..mail(("Theo Brandt", "theo.brandt@example.com"), subject, at(0, 8, 40), body)
+        }
+        .with(vec![
+            local("1", "attachment.ics", "text/calendar", part.clone().into_bytes()),
+            local("2", "invite.ics", "application/ics", part.into_bytes()),
+        ])],
+    )
+}
+
+/// An invite to an event, in the inbox. The scenes of `invite` add it.
+pub fn invite() -> Thread {
+    invite_thread(
+        "invite",
+        "METHOD:REQUEST",
+        "Invitation: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)",
+        "Theo Brandt has invited you to an event.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)\nOld library, room 2, Harbor Street 12",
+    )
+}
+
+/// The organizer cancelled the event of `invite`.
+pub fn cancelled_invite() -> Thread {
+    invite_thread(
+        "invite-cancelled",
+        "METHOD:CANCEL",
+        "Cancelled event: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)",
+        "This event has been cancelled and removed from your calendar.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)",
+    )
+}
+
 /// An archived thread with a body of about 3 MB and one inline image of
 /// about 4.9 MB. Its page is a `data:` URL of about 12.7 MB. The check scene
 /// `check-mail-large` uses it.

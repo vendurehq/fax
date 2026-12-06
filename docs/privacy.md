@@ -2,7 +2,7 @@
 
 Fax sends data to these services only:
 
-- **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there. While Fax runs, it also keeps one IMAP connection to `imap.gmail.com` as the signal for new mail. See [Instant new mail](#instant-new-mail).
+- **Google**: the OAuth sign-in (`accounts.google.com`, `oauth2.googleapis.com`) and the Gmail API (`gmail.googleapis.com`). All mail data comes from there, and all changes go there. While Fax runs, it also keeps one IMAP connection to `imap.gmail.com` as the signal for new mail. See [Instant new mail](#instant-new-mail). The Google Calendar API (`www.googleapis.com/calendar`) gets the answers to invites. See [Calendar invites](#calendar-invites).
 - **TypeSafe**, only when a Jev key is set: for each new inbox thread, Fax sends your address and the sender, the recipients, the subject and the first 6,000 characters of the body of the newest message to `api.typesafe.ai`. See [Triage](triage.md#triage).
 - **Image hosts**: an open mail loads its remote images while **Show images in mails** is on (the default). The images of your Gmail signature load in the editor.
 - **Your browser** opens the links that you click.
@@ -39,6 +39,15 @@ While Fax runs and you are signed in, Fax keeps one connection to the IMAP serve
 - **The scope.** IMAP needs the scope `https://mail.google.com/`. On the consent screen, Google describes it as "Read, compose, send, and permanently delete all your email from Gmail". Fax uses it only for the IMAP sign-in. It never deletes mail permanently: all Gmail API requests stay the same as before. A sign-in from before this scope keeps working without the connection.
 - **The log.** Fax writes one line to stderr for each connect, each disconnect and each signal, with counts, states and times only. The access token, your address and the text of the server never go to the log.
 - Demo mode, a capture and a test build open no connection.
+
+## Calendar invites
+
+When you open a mail with a calendar invite, Fax asks your primary Google Calendar for the event with the ID of the invite (`events.list` with `iCalUID`), once per invite while Fax runs. When you answer, Fax sets only your own answer on that event (`events.patch`), and Google Calendar sends the answer to the organizer (`sendUpdates=all`). Fax reads no other event, never creates or deletes an event, and sends no request before you open an invite.
+
+- **The scope.** This needs the scope `https://www.googleapis.com/auth/calendar.events`. Google describes it as "View and edit events on all your calendars". A sign-in from before this scope keeps working: the invite shows the event without the buttons, and the row **Answers to invites** in Settings says to sign in again. Sign out and sign in again to turn it on.
+- **The invite is hostile input.** Fax reads only the fields of the card and shows them as text. It opens no link, loads nothing and shows no HTML from the invite.
+- **The log.** Fax writes no title, address or ID of an event to stderr.
+- Demo mode, a capture and a test build send no calendar request.
 
 ## Notifications
 

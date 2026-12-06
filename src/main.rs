@@ -1,6 +1,7 @@
 mod attach;
 mod attachments;
 mod autosave;
+mod calendar;
 mod compose;
 mod config;
 mod contacts;
@@ -11,6 +12,7 @@ mod filters;
 mod focus_guard;
 mod gmail;
 mod hold;
+mod ics;
 mod imap_idle;
 mod jev;
 mod key_log;

@@ -27,6 +27,7 @@ mod feedback;
 mod from;
 mod inbox;
 mod instant;
+mod invite;
 mod labels;
 mod local_mail;
 mod notify;
@@ -55,6 +56,7 @@ const FEATURES: &[&[Scene]] = &[
     from::SCENES,
     inbox::SCENES,
     instant::SCENES,
+    invite::SCENES,
     labels::SCENES,
     local_mail::SCENES,
     notify::SCENES,
