@@ -40,6 +40,7 @@ impl Act for Loading {
             listed: fax.listed.len(),
             fetched: shown,
             limits: 0,
+            ticket: fax.ticket(),
             _hold: gmail.hold(),
         });
         fax.set_status("Syncing…", cx);

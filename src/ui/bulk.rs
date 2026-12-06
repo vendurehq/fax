@@ -425,6 +425,9 @@ impl Fax {
         }
         // A sync can have loaded the thread before Gmail made the change.
         self.stale(id);
+        if result.is_ok() && super::local_mail::throws_away(ops) {
+            self.thrown_on_disk(id);
+        }
         let Some(bulk) = self.bulks.get_mut(&action) else {
             return;
         };

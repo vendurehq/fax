@@ -206,6 +206,8 @@ pub(super) struct Done {
     undone: bool,
     leaves_inbox: bool,
     selected: bool,
+    /// The action moves the thread to Trash or Spam.
+    throws_away: bool,
 }
 
 pub(super) struct Notice {
@@ -278,6 +280,7 @@ impl Fax {
             undone: false,
             leaves_inbox: plan.leaves_inbox,
             selected: self.selected.as_deref() == Some(id),
+            throws_away: super::local_mail::throws_away(&plan.ops),
         };
         if plan.leaves_inbox {
             self.removed.lock().unwrap().insert(id.to_string());
@@ -404,6 +407,9 @@ impl Fax {
         match result {
             Ok(()) => {
                 let (id, undo, undone) = (done.thread.clone(), done.undo.clone(), done.undone);
+                if done.throws_away {
+                    self.thrown_on_disk(&id);
+                }
                 if undone {
                     self.actions.remove(&action);
                     self.send_ops(&id, undo, None, cx);

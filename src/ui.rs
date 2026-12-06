@@ -44,6 +44,7 @@ pub(crate) mod from;
 mod images;
 mod label_edit;
 mod labels;
+mod local_mail;
 pub(crate) mod later;
 mod local_search;
 mod palette;
@@ -235,6 +236,8 @@ struct Run {
     fetched: usize,
     /// Rate limits in a row. Each one makes the next wait longer.
     limits: u32,
+    /// The ticket of the local mail store for the piece that loads. See `local_mail`.
+    ticket: u64,
     /// Background work waits while the view loads.
     _hold: Hold,
 }
@@ -381,6 +384,8 @@ pub struct Fax {
     scheduled: scheduled::Scheduled,
     /// The check for new mail. See `poll`.
     poll: poll::Poll,
+    /// The threads with bodies on disk. See `local_mail`.
+    local: local_mail::LocalMail,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -485,6 +490,7 @@ impl Fax {
             drafts: drafts::Drafts::default(),
             scheduled: scheduled::Scheduled::default(),
             poll: poll::Poll::new(window.is_window_active()),
+            local: local_mail::LocalMail::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -537,6 +543,7 @@ impl Fax {
         self.smart.store = crate::smart::SmartStore::load();
         self.smart.log = crate::smart_log::Log::load();
         self.smart.sync.state = crate::smart_sync::SyncState::load();
+        self.open_local_mail(cx);
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -678,6 +685,14 @@ impl Fax {
         if self.config.is_ok() {
             oauth::sign_out();
         }
+        // Background work of the session sends no more requests.
+        if let Some(gmail) = &self.gmail {
+            gmail.stop();
+        }
+        // The local mail belongs to the account.
+        if let Err(error) = self.end_local_mail(self.config.is_ok() && end == SessionEnd::SignOut) {
+            eprintln!("fax: local mail not deleted: {error}");
+        }
         // A missing scope keeps the files, so the next sign-in continues with them.
         if self.config.is_ok() && end == SessionEnd::SignOut {
             Contacts::delete();
@@ -798,6 +813,7 @@ impl Fax {
             listed: 0,
             fetched: 0,
             limits: 0,
+            ticket: self.ticket(),
             _hold: gmail.hold(),
         });
         cx.notify();
@@ -1127,6 +1143,7 @@ impl Fax {
             }
         }
         let piece = self.piece();
+        let ticket = self.ticket();
         let (Some(gmail), Some(run)) = (self.gmail.clone(), &mut self.run) else {
             return;
         };
@@ -1150,6 +1167,7 @@ impl Fax {
             return self.resume(id, wait, cx);
         }
         let (tally, current) = (run.tally.clone(), self.current_run.clone());
+        run.ticket = ticket;
         let asked = piece.len();
         cx.spawn(async move |this, cx| {
             let session = gmail.clone();
@@ -1237,10 +1255,14 @@ impl Fax {
         }
         if !gone.is_empty() {
             self.listed.retain(|r| !gone.contains(&r.id));
+            self.forget_on_disk(&gone);
         }
         // A body fetch that runs can hold older data than the piece.
         if fetched.iter().any(|f| self.loading.contains(&f.thread.id)) {
             self.epoch += 1;
+        }
+        if let Some(ticket) = self.run.as_ref().map(|run| run.ticket) {
+            self.keep_on_disk(&fetched, ticket);
         }
         self.place(fetched);
         let threads = std::mem::take(&mut self.threads);
@@ -1286,6 +1308,7 @@ impl Fax {
             if !run.fill {
                 let now = chrono::Local::now().format("%H:%M");
                 self.set_status(format!("Synced {now}"), cx);
+                self.start_caching(cx);
             }
             self.load_near(cx);
         }
@@ -1439,6 +1462,7 @@ impl Fax {
     /// Open the view of `self.view`: its last list shows at once, and a sync corrects it.
     /// A thread that an action took out of the view since then does not show.
     fn open_source(&mut self, cx: &mut Context<Self>) {
+        self.stop_caching();
         self.stash();
         self.reset_list();
         self.selected = None;
@@ -1876,6 +1900,7 @@ impl Fax {
         // The text of the reply box saves as a draft before the box resets.
         self.close_reply(cx);
         self.selected = Some(id.to_string());
+        self.open_from_disk(id);
         self.images = self.show_images;
         self.reply_from = None;
         self.reply_picker = None;
@@ -1940,7 +1965,7 @@ impl Fax {
             return false;
         }
         let id = id.to_string();
-        let epoch = self.epoch;
+        let (epoch, ticket, session) = (self.epoch, self.ticket(), gmail.clone());
         cx.spawn(async move |this, cx| {
             let job = id.clone();
             let result = cx
@@ -1957,28 +1982,49 @@ impl Fax {
                     result
                 })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(Some(fetched)) => this.thread_loaded(fetched, epoch, cx),
-                Ok(None) => {
-                    this.loading.remove(&id);
-                }
-                Err(error) => {
-                    this.loading.remove(&id);
-                    this.set_status(format!("Not loaded: {error}"), cx);
-                }
-            })
-            .ok();
+            this.update(cx, |this, cx| this.take_thread(&session, ticket, id, epoch, result, cx))
+                .ok();
         })
         .detach();
         true
     }
 
+    /// Take the answer of `load_thread`. An answer for the account before a sign-out
+    /// changes nothing.
+    fn take_thread(
+        &mut self,
+        session: &Arc<Gmail>,
+        ticket: u64,
+        id: String,
+        epoch: u64,
+        result: Result<Option<Fetched>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return;
+        }
+        match result {
+            Ok(Some(fetched)) => {
+                self.keep_on_disk(std::slice::from_ref(&fetched), ticket);
+                self.thread_loaded(fetched, epoch, cx);
+            }
+            Ok(None) => {
+                self.loading.remove(&id);
+                self.forget_on_disk(&[id]);
+            }
+            Err(error) => {
+                self.loading.remove(&id);
+                self.set_status(format!("Not loaded: {error}"), cx);
+            }
+        }
+    }
+
     /// Take the bodies of a thread. `epoch` is the one in which the fetch began. A sync
     /// that finished since then can have newer messages and labels. It reloads the thread
-    /// when the thread still has no bodies.
+    /// when the thread still has no bodies, unless the answer is not older than the list.
     fn thread_loaded(&mut self, fetched: Fetched, epoch: u64, cx: &mut Context<Self>) {
         self.loading.remove(&fetched.thread.id);
-        if epoch != self.epoch {
+        if epoch != self.epoch && !self.not_older(&fetched) {
             let id = fetched.thread.id;
             if self.selected.as_deref() == Some(&id) && self.partial(&id) {
                 self.load_thread(&id, cx);
@@ -2038,9 +2084,12 @@ impl Fax {
         if let (Some(web), Some(thread)) = (&self.web, thread) {
             let images = self.remote_images(thread);
             let page = if self.partial(&thread.id) {
+                // The local mail store can give the bodies of some messages.
                 let mut loading = thread.clone();
                 for message in &mut loading.messages {
-                    message.body = "Loading…".into();
+                    if message.body.is_empty() && message.html.is_none() {
+                        message.body = "Loading…".into();
+                    }
                 }
                 mail_html::document(&loading, images, short_date, &page)
             } else {
