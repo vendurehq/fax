@@ -75,6 +75,12 @@ const THREAD_UNTRASH: u32 = 10;
 const MESSAGE_MODIFY: u32 = 5;
 const SEND: u32 = 100;
 const PROFILE_GET: u32 = 1;
+const HISTORY_LIST: u32 = 2;
+/// Records in a page of `history.list`: the maximum of `maxResults`.
+const HISTORY_PAGE: &str = "500";
+/// A history sync reads at most this many pages. More changes than that cost less with
+/// a full sync.
+const HISTORY_PAGES: usize = 4;
 /// The largest message that `messages.send` takes: `maxSize` of its media
 /// upload in the Gmail discovery document, 35 MiB. Base64 makes a file
 /// about 37% larger, so 25 MiB of files fill most of it.
@@ -83,6 +89,14 @@ pub const MAX_MESSAGE: usize = 36_700_160;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// The boundary of an upload. No line of a message starts with it.
 const UPLOAD: &str = "=_fax_upload_-";
+/// The batch endpoint of Gmail: `rootUrl` and `batchPath` of the discovery document.
+const BATCH_URL: &str = "https://gmail.googleapis.com/batch";
+/// The boundary of a batch request. A request line has no `=`.
+const BATCH: &str = "=_fax_batch_-";
+/// Threads in one batch request of the caching run. Google allows 100 calls in a batch
+/// and recommends 50 at most. Each call counts for the quota: 10 threads with bodies are
+/// 1,200 units, a third of the background budget of a minute.
+pub const BATCH_THREADS: usize = 10;
 /// Background work stays under this many units per minute, the calls of the
 /// inbox and of an open thread included. That leaves 40% for them to burst.
 const BACKGROUND_UNITS: u32 = 3_600;
@@ -579,6 +593,137 @@ fn parse_refs(list: &Value) -> Vec<ThreadRef> {
                 id: thread["id"].as_str()?.to_string(),
                 history_id: thread["historyId"].as_str().unwrap_or_default().to_string(),
             })
+        })
+        .collect()
+}
+
+/// What a record of `users.history.list` changed in a message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Added,
+    Deleted,
+    Labels { add: Vec<String>, remove: Vec<String> },
+}
+
+/// One change of a message, from a record of `users.history.list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    /// The id of the history record.
+    pub id: String,
+    pub thread: String,
+    pub message: String,
+    pub kind: Kind,
+}
+
+/// The changes of the mailbox since a history id, oldest first.
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub changes: Vec<Change>,
+    /// The history id of the mailbox after these changes.
+    pub history_id: String,
+}
+
+/// Add the changes of a page of `users.history.list` to `out`. Gmail gives the records
+/// in the order of their ids. The messages of a record have the id and the thread id.
+fn parse_history(page: &Value, out: &mut Vec<Change>) {
+    let ids = |list: &Value| -> Vec<String> {
+        let ids = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+        ids.map(str::to_string).collect()
+    };
+    for record in page["history"].as_array().into_iter().flatten() {
+        let id = record["id"].as_str().unwrap_or_default();
+        let kinds = [
+            ("messagesAdded", None),
+            ("messagesDeleted", None),
+            ("labelsAdded", Some(true)),
+            ("labelsRemoved", Some(false)),
+        ];
+        for (field, labels) in kinds {
+            for entry in record[field].as_array().into_iter().flatten() {
+                let message = &entry["message"];
+                let (Some(thread), Some(message)) = (message["threadId"].as_str(), message["id"].as_str())
+                else {
+                    continue;
+                };
+                let kind = match labels {
+                    None if field == "messagesAdded" => Kind::Added,
+                    None => Kind::Deleted,
+                    Some(true) => Kind::Labels { add: ids(&entry["labelIds"]), remove: Vec::new() },
+                    Some(false) => Kind::Labels { add: Vec::new(), remove: ids(&entry["labelIds"]) },
+                };
+                out.push(Change {
+                    id: id.to_string(),
+                    thread: thread.to_string(),
+                    message: message.to_string(),
+                    kind,
+                });
+            }
+        }
+    }
+}
+
+/// The body of a batch request that gets the threads `ids` with their bodies. The
+/// Content-ID of a call is its index.
+fn batch_body(ids: &[String]) -> String {
+    let mut body = String::new();
+    for (index, id) in ids.iter().enumerate() {
+        body.push_str(&format!(
+            "--{BATCH}\r\nContent-Type: application/http\r\nContent-ID: <{index}>\r\n\r\n\
+             GET /gmail/v1/users/me/threads/{}?format=full\r\n\r\n",
+            net::encode(id)
+        ));
+    }
+    body.push_str(&format!("--{BATCH}--\r\n"));
+    body
+}
+
+/// The head and the rest of a part: the text before and after the first empty line.
+fn split_head(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start_matches(['\r', '\n']);
+    let crlf = text.find("\r\n\r\n").map(|at| (at, 4));
+    let lf = text.find("\n\n").map(|at| (at, 2));
+    let (at, length) = [crlf, lf].into_iter().flatten().min()?;
+    Some((&text[..at], &text[at + length..]))
+}
+
+/// The answers of a batch response: the index of the call, its HTTP status and its body.
+/// The first line of the body is the boundary. Gmail can answer the calls in any order,
+/// so the index comes from the Content-ID `<response-N>`.
+fn parse_batch(body: &str) -> Vec<(usize, u16, String)> {
+    let Some(boundary) = body.lines().map(str::trim).find(|line| line.starts_with("--")) else {
+        return Vec::new();
+    };
+    body.split(boundary)
+        .filter_map(|part| {
+            let (head, rest) = split_head(part)?;
+            let index = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                let value = value.trim().trim_start_matches('<').trim_end_matches('>');
+                name.trim().eq_ignore_ascii_case("content-id").then_some(())?;
+                value.strip_prefix("response-")?.parse().ok()
+            })?;
+            let (status, body) = split_head(rest)?;
+            let status = status.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+            Some((index, status, body.trim().to_string()))
+        })
+        .collect()
+}
+
+/// The result of each call of a batch for the threads `ids`, in order. `None`: the call
+/// failed or has no answer, and goes again alone.
+fn batch_results(ids: &[String], answers: &[(usize, u16, String)]) -> Vec<Option<Result<Option<Fetched>>>> {
+    (0..ids.len())
+        .map(|index| match answers.iter().find(|(at, ..)| *at == index) {
+            Some((_, 200, body)) => Some(serde_json::from_str::<RawThread>(body).map_err(Into::into).map(|raw| {
+                let history_id = raw.history_id.clone();
+                parse_thread(raw).map(|thread| Fetched {
+                    thread,
+                    history_id,
+                    full: true,
+                })
+            })),
+            Some((_, 404, _)) => Some(Ok(None)),
+            _ => None,
         })
         .collect()
 }
@@ -1267,6 +1412,30 @@ impl Gmail {
         Ok(profile["historyId"].as_str().unwrap_or_default().to_string())
     }
 
+    /// `users.history.list`: the changes of the mailbox since the history id `start`, as
+    /// a request of a view load. `None` when Gmail has no history from `start` on (HTTP
+    /// 404), or when there are more than `HISTORY_PAGES` pages. Then a full sync is
+    /// cheaper and correct.
+    pub fn history(&self, start: &str, tally: &Tally) -> Result<Option<Changes>> {
+        let mut out = Changes::default();
+        let mut token: Option<String> = None;
+        for _ in 0..HISTORY_PAGES {
+            let mut query = vec![("startHistoryId", start), ("maxResults", HISTORY_PAGE)];
+            query.extend(token.as_deref().map(|token| ("pageToken", token)));
+            let page: Value = match self.get_with(Call::view(HISTORY_LIST), "/history", &query, tally) {
+                Err(error) if error.is::<net::NotFound>() => return Ok(None),
+                page => page?,
+            };
+            parse_history(&page, &mut out.changes);
+            out.history_id = page["historyId"].as_str().unwrap_or_default().to_string();
+            token = page["nextPageToken"].as_str().map(str::to_string);
+            if token.is_none() {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     /// The newest `size` threads of `source`, newest first, from the page `page` on, and
     /// the token of the page after them. Their data comes from `threads`.
     pub fn thread_refs(
@@ -1303,24 +1472,8 @@ impl Gmail {
         current: &(dyn Fn() -> bool + Sync),
         tally: &Tally,
     ) -> Result<Option<Fetched>> {
-        let go_on = || -> Result<()> {
-            anyhow::ensure!(!self.stopped.load(Ordering::Relaxed), "The session ended");
-            anyhow::ensure!(current(), "The run stopped");
-            Ok(())
-        };
-        loop {
-            go_on()?;
-            let wait = self
-                .budget
-                .lock()
-                .unwrap()
-                .reserve(Instant::now(), THREAD_FULL, true);
-            let Some(wait) = wait else { break };
-            // Look at `current` again at least each `HOLD_POLL`.
-            let wait = wait.min(HOLD_POLL);
-            tally.budget(wait);
-            std::thread::sleep(wait);
-        }
+        let go_on = || self.go_on(current);
+        self.reserve_later(THREAD_FULL, &go_on, tally)?;
         // The units are recorded, so the request does not wait for the quota again.
         let call = Call {
             wait: net::Wait::Long,
@@ -1348,6 +1501,66 @@ impl Gmail {
             history_id,
             full: true,
         }))
+    }
+
+    /// Background work of the local mail store goes on: the session did not end, and
+    /// `current` is true.
+    fn go_on(&self, current: &(dyn Fn() -> bool + Sync)) -> Result<()> {
+        anyhow::ensure!(!self.stopped.load(Ordering::Relaxed), "The session ended");
+        anyhow::ensure!(current(), "The run stopped");
+        Ok(())
+    }
+
+    /// Record `units` of background work. Wait first while a view loads or the budget is
+    /// spent, and look at `go_on` again at least each `HOLD_POLL`.
+    fn reserve_later(&self, units: u32, go_on: &dyn Fn() -> Result<()>, tally: &Tally) -> Result<()> {
+        loop {
+            go_on()?;
+            let wait = self.budget.lock().unwrap().reserve(Instant::now(), units, true);
+            let Some(wait) = wait else { return Ok(()) };
+            let wait = wait.min(HOLD_POLL);
+            tally.budget(wait);
+            std::thread::sleep(wait);
+        }
+    }
+
+    /// Several threads with their bodies in one batch request, for the local mail store.
+    /// The budget counts each call. A call that failed in the batch (a rate limit, a
+    /// server error, HTTP 401) goes again alone with the rules of `thread_later`. The
+    /// result has the threads in the order of `ids`, up to the first error.
+    pub fn threads_later(
+        &self,
+        ids: &[String],
+        current: &(dyn Fn() -> bool + Sync),
+        tally: &Tally,
+    ) -> Result<Vec<(String, Result<Option<Fetched>>)>> {
+        let go_on = || self.go_on(current);
+        self.reserve_later(THREAD_FULL * ids.len() as u32, &go_on, tally)?;
+        let call = Call {
+            wait: net::Wait::Long,
+            ..Call::now(0)
+        };
+        let body = batch_body(ids);
+        let reply = self.send_request(call, true, tally, |token| {
+            go_on()?;
+            net::reply(
+                net::agent()
+                    .post(BATCH_URL)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", format!("multipart/mixed; boundary={BATCH}"))
+                    .send(body.as_str()),
+            )
+        })?;
+        let mut out = Vec::new();
+        for (id, result) in ids.iter().zip(batch_results(ids, &parse_batch(&reply.body))) {
+            let result = result.unwrap_or_else(|| self.thread_later(id, current, tally));
+            let failed = result.is_err();
+            out.push((id.clone(), result));
+            if failed {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn fetch(&self, id: &str, call: Call, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
@@ -1843,6 +2056,100 @@ mod tests {
                 }
             }]
         })
+    }
+
+    #[test]
+    fn builds_and_reads_a_batch_of_threads() {
+        let ids = vec!["t1".to_string(), "t2".to_string(), "t3".to_string(), "t4".to_string()];
+        let body = batch_body(&ids[..2]);
+        assert_eq!(
+            body,
+            "--=_fax_batch_-\r\nContent-Type: application/http\r\nContent-ID: <0>\r\n\r\n\
+             GET /gmail/v1/users/me/threads/t1?format=full\r\n\r\n\
+             --=_fax_batch_-\r\nContent-Type: application/http\r\nContent-ID: <1>\r\n\r\n\
+             GET /gmail/v1/users/me/threads/t2?format=full\r\n\r\n\
+             --=_fax_batch_---\r\n"
+        );
+        // Gmail answers in another order. The third call has a rate limit, and the
+        // fourth has no answer.
+        let thread = json!({"id": "t1", "historyId": "77", "messages": [{
+            "id": "m1", "threadId": "t1", "labelIds": ["INBOX"], "internalDate": "1",
+            "payload": {"mimeType": "text/plain", "headers": [], "body": {"data": b64("Hello")}}
+        }]});
+        let response = format!(
+            "--batch_abc\r\nContent-Type: application/http\r\nContent-ID: <response-1>\r\n\r\n\
+             HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{{\"error\": {{\"code\": 404}}}}\r\n\
+             --batch_abc\r\nContent-Type: application/http\r\nContent-ID: <response-0>\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{thread}\r\n\
+             --batch_abc\r\nContent-Type: application/http\r\nContent-ID: <response-2>\r\n\r\n\
+             HTTP/1.1 429 Too Many Requests\r\n\r\n{{}}\r\n\
+             --batch_abc--\r\n"
+        );
+        let answers = parse_batch(&response);
+        let statuses: Vec<(usize, u16)> = answers.iter().map(|(at, status, _)| (*at, *status)).collect();
+        assert_eq!(statuses, [(1, 404), (0, 200), (2, 429)]);
+        let results = batch_results(&ids, &answers);
+        let first = results[0].as_ref().unwrap().as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((first.thread.id.as_str(), first.history_id.as_str(), first.full), ("t1", "77", true));
+        assert_eq!(first.thread.messages[0].body, "Hello");
+        assert!(matches!(results[1], Some(Ok(None))), "Gmail no longer has it");
+        assert!(results[2].is_none() && results[3].is_none(), "they go again alone");
+    }
+
+    #[test]
+    fn a_batch_counts_each_call_and_waits_as_background_work() {
+        let gmail = Arc::new(Gmail::offline());
+        let ids: Vec<String> = (0..BATCH_THREADS).map(|n| format!("t{n}")).collect();
+        // Demo mode has no network, so the request fails after the quota was counted.
+        assert!(gmail.threads_later(&ids, &|| true, &Tally::default()).is_err());
+        let spent: u32 = gmail.budget.lock().unwrap().spent.iter().map(|(_, units)| units).sum();
+        assert_eq!(spent, THREAD_FULL * BATCH_THREADS as u32);
+        // While a view loads, or after the end of the run, it sends nothing.
+        let hold = gmail.hold();
+        let error = gmail.threads_later(&ids, &|| false, &Tally::default()).map(|_| ()).unwrap_err();
+        assert_eq!(error.to_string(), "The run stopped");
+        drop(hold);
+        gmail.stop();
+        let error = gmail.threads_later(&ids, &|| true, &Tally::default()).map(|_| ()).unwrap_err();
+        assert_eq!(error.to_string(), "The session ended");
+    }
+
+    #[test]
+    fn parses_the_records_of_the_history() {
+        let page = json!({
+            "history": [
+                {"id": "11", "messages": [{"id": "m1", "threadId": "t1"}],
+                 "messagesAdded": [{"message": {"id": "m1", "threadId": "t1", "labelIds": ["INBOX"]}}]},
+                {"id": "12", "labelsAdded": [{"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["STARRED"]}],
+                 "labelsRemoved": [{"message": {"id": "m1", "threadId": "t1"}, "labelIds": ["UNREAD", "INBOX"]}]},
+                {"id": "13", "messagesDeleted": [{"message": {"id": "m0", "threadId": "t0"}}]},
+                {"id": "14", "labelsAdded": [{"message": {"id": "m2"}, "labelIds": ["X"]}]}
+            ],
+            "historyId": "15"
+        });
+        let mut changes = Vec::new();
+        parse_history(&page, &mut changes);
+        let change = |id: &str, thread: &str, message: &str, kind: Kind| Change {
+            id: id.into(),
+            thread: thread.into(),
+            message: message.into(),
+            kind,
+        };
+        let labels = |add: &[&str], remove: &[&str]| Kind::Labels {
+            add: add.iter().map(|l| l.to_string()).collect(),
+            remove: remove.iter().map(|l| l.to_string()).collect(),
+        };
+        // The list of all changed messages is left out. A message without a thread id
+        // is left out.
+        assert_eq!(
+            changes,
+            [
+                change("11", "t1", "m1", Kind::Added),
+                change("12", "t1", "m1", labels(&["STARRED"], &[])),
+                change("12", "t1", "m1", labels(&[], &["UNREAD", "INBOX"])),
+                change("13", "t0", "m0", Kind::Deleted),
+            ]
+        );
     }
 
     #[test]

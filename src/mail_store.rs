@@ -1,6 +1,9 @@
 //! The local mail store: full threads with their bodies, in a SQLite file next to the
 //! configuration, so that a thread opens without a request to Gmail. Attachment bytes
-//! and inline image bytes do not go into it. They load on demand.
+//! and inline image bytes do not go into it. They load on demand. The store also keeps
+//! the list of each view that the last sync showed, with the history id of the mailbox
+//! for that list, and the threads of the lists with their headers only. So the list
+//! shows at the start before Gmail answers.
 //!
 //! The file is not encrypted. It and its `-wal` and `-shm` files have mode 0600.
 //! Sign-out and "Clear local mail" in the settings delete it.
@@ -16,7 +19,7 @@ use crate::gmail::{AttachmentBody, SPAM, TRASH, Thread, ThreadRef};
 /// opened or stored longest ago.
 pub const LIMIT: u64 = 2_000_000_000;
 /// The version of the schema. A file with another version is deleted and built again.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 /// Eviction runs at most once in this many seconds, and at the start.
 const EVICT_EVERY: i64 = 24 * 60 * 60;
 const FILE: &str = "mail.sqlite";
@@ -31,6 +34,10 @@ const BUSY: std::time::Duration = std::time::Duration::from_secs(2);
 /// length. `opened` is the time of the last open, or of the first write. The two
 /// indexes cover the history ids and the eviction order, so that these queries do not
 /// read the large rows.
+///
+/// `heads` has the threads of the lists without bodies. `lists` has, for each view, the
+/// history id of the mailbox at which its list is correct, and the time of the save.
+/// `listed` has the thread ids of each list in the order of Gmail.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads (
         account TEXT NOT NULL,
@@ -44,6 +51,29 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS threads_history ON threads (account, id, history_id);
     CREATE INDEX IF NOT EXISTS threads_age ON threads (opened, stored, size, account, id);
+    CREATE TABLE IF NOT EXISTS heads (
+        account TEXT NOT NULL,
+        id TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (account, id)
+    );
+    CREATE TABLE IF NOT EXISTS lists (
+        account TEXT NOT NULL,
+        view TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        saved INTEGER NOT NULL,
+        PRIMARY KEY (account, view)
+    );
+    CREATE TABLE IF NOT EXISTS listed (
+        account TEXT NOT NULL,
+        view TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        PRIMARY KEY (account, view, position)
+    );
+    CREATE INDEX IF NOT EXISTS listed_id ON listed (account, id);
 ";
 
 /// A thread of the store.
@@ -65,6 +95,9 @@ pub struct MailStore {
     /// The rows that the store wrote.
     #[cfg(test)]
     pub(crate) writes: usize,
+    /// The rows of `heads` that the store wrote.
+    #[cfg(test)]
+    pub(crate) head_writes: usize,
 }
 
 /// Unix seconds.
@@ -264,6 +297,16 @@ fn without_bytes(thread: &Thread) -> Thread {
     thread
 }
 
+/// The thread without bodies and without attachment bytes, for the list.
+fn headers_only(thread: &Thread) -> Thread {
+    let mut thread = without_bytes(thread);
+    for message in &mut thread.messages {
+        message.body.clear();
+        message.html = None;
+    }
+    thread
+}
+
 impl MailStore {
     /// A store that writes no file.
     pub fn memory() -> Self {
@@ -279,6 +322,8 @@ impl MailStore {
             evicted: None,
             #[cfg(test)]
             writes: 0,
+            #[cfg(test)]
+            head_writes: 0,
         }
     }
 
@@ -451,12 +496,151 @@ impl MailStore {
                     "DELETE FROM threads WHERE account = ?1 AND id = ?2",
                     params![account, id],
                 )?;
+                tx.execute("DELETE FROM heads WHERE account = ?1 AND id = ?2", params![account, id])?;
             }
             tx.commit()
         })();
         if let Err(error) = result {
             eprintln!("fax: local mail store not written: {error}");
         }
+    }
+
+    /// Store the headers of threads for the lists, in one transaction. A thread that the
+    /// store has with the same or a newer history id is not written.
+    pub fn put_heads(&mut self, account: &str, threads: &[(&Thread, &str)]) {
+        let result = (|| -> rusqlite::Result<usize> {
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut rows = 0;
+            for (thread, history_id) in threads {
+                let old: Option<String> = tx
+                    .query_row(
+                        "SELECT history_id FROM heads WHERE account = ?1 AND id = ?2",
+                        params![account, thread.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let valid = history_id.parse::<u64>().is_ok();
+                if !valid || old.is_some_and(|old| !newer(history_id, &old)) {
+                    continue;
+                }
+                let Ok(data) = serde_json::to_vec(&headers_only(thread)) else {
+                    continue;
+                };
+                tx.execute(
+                    "INSERT INTO heads (account, id, history_id, data) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (account, id) DO UPDATE SET
+                         history_id = excluded.history_id, data = excluded.data",
+                    params![account, thread.id, history_id, data],
+                )?;
+                rows += 1;
+            }
+            tx.commit()?;
+            Ok(rows)
+        })();
+        match result {
+            Ok(_rows) => {
+                #[cfg(test)]
+                {
+                    self.head_writes += _rows;
+                }
+            }
+            Err(error) => eprintln!("fax: local mail store not written: {error}"),
+        }
+    }
+
+    /// The stored headers of the listed threads, with their history ids. A thread that
+    /// the store does not have is left out.
+    pub fn heads(&self, account: &str, listed: &[ThreadRef]) -> Vec<(Thread, String)> {
+        let Ok(mut query) = self
+            .conn
+            .prepare_cached("SELECT history_id, data FROM heads WHERE account = ?1 AND id = ?2")
+        else {
+            return Vec::new();
+        };
+        listed
+            .iter()
+            .filter_map(|r| {
+                let (history_id, data): (String, Vec<u8>) = query
+                    .query_row(params![account, r.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+                    .ok()??;
+                Some((serde_json::from_slice(&data).ok()?, history_id))
+            })
+            .collect()
+    }
+
+    /// Keep the list of `view` and the history id of the mailbox at which it is
+    /// correct, in one transaction. A list that did not change is not written. The
+    /// headers of threads that no list has go.
+    pub fn put_list(&mut self, account: &str, view: &str, listed: &[ThreadRef], history_id: &str) {
+        if self.list(account, view).is_some_and(|(old, id)| old == listed && id == history_id) {
+            return;
+        }
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM listed WHERE account = ?1 AND view = ?2",
+                params![account, view],
+            )?;
+            for (position, r) in listed.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO listed (account, view, position, id, history_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![account, view, position as i64, r.id, r.history_id],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO lists (account, view, history_id, saved) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (account, view) DO UPDATE SET
+                     history_id = excluded.history_id, saved = excluded.saved",
+                params![account, view, history_id, now()],
+            )?;
+            tx.execute(
+                "DELETE FROM heads WHERE account = ?1
+                 AND id NOT IN (SELECT id FROM listed WHERE account = ?1)",
+                params![account],
+            )?;
+            tx.commit()
+        })();
+        if let Err(error) = result {
+            eprintln!("fax: local mail store not written: {error}");
+        }
+    }
+
+    /// The stored list of `view`, and the history id of the mailbox at which it is
+    /// correct. The id is empty when it is not known.
+    pub fn list(&self, account: &str, view: &str) -> Option<(Vec<ThreadRef>, String)> {
+        let history_id: String = self
+            .conn
+            .query_row(
+                "SELECT history_id FROM lists WHERE account = ?1 AND view = ?2",
+                params![account, view],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()??;
+        let listed = self
+            .conn
+            .prepare_cached(
+                "SELECT id, history_id FROM listed WHERE account = ?1 AND view = ?2 ORDER BY position",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map(params![account, view], |row| {
+                        Ok(ThreadRef { id: row.get(0)?, history_id: row.get(1)? })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .ok()?;
+        Some((listed, history_id))
+    }
+
+    /// The account that saved a list last: the account that was signed in last.
+    pub fn last_account(&self) -> Option<String> {
+        self.conn
+            .query_row("SELECT account FROM lists ORDER BY saved DESC LIMIT 1", [], |row| row.get(0))
+            .optional()
+            .ok()?
     }
 
     /// The user opened the thread at `at` (Unix seconds). Eviction keeps it longer.
@@ -761,6 +945,65 @@ mod tests {
         assert!(store.path.is_none());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(MailStore::at(path).get(ME, "a").is_some());
+    }
+
+    fn refs(ids: &[(&str, &str)]) -> Vec<ThreadRef> {
+        ids.iter()
+            .map(|(id, history_id)| ThreadRef { id: id.to_string(), history_id: history_id.to_string() })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_the_list_of_a_view_with_the_headers_of_its_threads() {
+        let mut store = MailStore::memory();
+        assert!(store.last_account().is_none());
+        let (a, b) = (thread("a", "Body a"), thread("b", "Body b"));
+        store.put_heads(ME, &[(&a, "10"), (&b, "11")]);
+        assert_eq!(store.head_writes, 2);
+        // The same history id writes nothing, and data without one does not go in.
+        store.put_heads(ME, &[(&a, "10"), (&thread("c", "x"), "")]);
+        assert_eq!(store.head_writes, 2);
+        let list = refs(&[("b", "11"), ("a", "10")]);
+        store.put_list(ME, "INBOX", &list, "50");
+        assert_eq!(store.list(ME, "INBOX"), Some((list.clone(), "50".into())));
+        assert_eq!(store.last_account().as_deref(), Some(ME));
+        // The headers keep no bodies.
+        let heads = store.heads(ME, &list);
+        let ids: Vec<&str> = heads.iter().map(|(t, _)| t.id.as_str()).collect();
+        assert_eq!(ids, ["b", "a"]);
+        assert_eq!(heads[1].1, "10");
+        assert!(heads[1].0.messages[0].body.is_empty() && heads[1].0.messages[0].html.is_none());
+        assert_eq!(heads[1].0.messages[0].subject, "Subject a");
+        // Another account sees nothing.
+        assert!(store.list("other@example.com", "INBOX").is_none());
+        assert!(store.heads("other@example.com", &list).is_empty());
+        // A new list keeps the headers of its threads only.
+        store.put_list(ME, "INBOX", &refs(&[("b", "11")]), "51");
+        assert!(store.heads(ME, &list).iter().all(|(t, _)| t.id == "b"));
+        // A thread that leaves the store leaves the lists data too.
+        store.remove(ME, &["b"]);
+        assert!(store.heads(ME, &list).is_empty());
+    }
+
+    #[test]
+    fn builds_a_file_of_version_1_again() {
+        let dir = directory("version-1");
+        let path = dir.join(FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (account TEXT, id TEXT, history_id TEXT, stored INTEGER,
+                 opened INTEGER, size INTEGER, data BLOB, PRIMARY KEY (account, id));
+                 INSERT INTO threads VALUES ('me@example.com', 'a', '1', 0, 0, 2, '{}');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let mut store = MailStore::at(path.clone());
+        assert_eq!(store.path.as_deref(), Some(path.as_path()));
+        assert!(store.get(ME, "a").is_none());
+        store.put_list(ME, "INBOX", &refs(&[("a", "1")]), "5");
+        assert!(store.list(ME, "INBOX").is_some());
     }
 
     #[test]

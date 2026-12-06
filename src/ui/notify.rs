@@ -42,7 +42,7 @@ pub(super) struct Notify {
     pub(super) blocked: bool,
     /// The notes that the app gave to macOS.
     #[cfg(test)]
-    sent: Vec<Note>,
+    pub(super) sent: Vec<Note>,
 }
 
 impl Default for Notify {
@@ -157,6 +157,23 @@ impl Fax {
             cx.background_spawn(async move { notifications::post(notes) })
                 .detach();
         }
+    }
+
+    /// New inbox mail that a history sync of another view found (`History::new_inbox`).
+    /// After it, the messages of `threads` are known, so that the next inbox sync does
+    /// not notify them again. Before the first inbox sync of the session, nothing shows.
+    pub(super) fn notify_elsewhere(&mut self, threads: &[Thread], cx: &mut Context<Self>) {
+        if self.loaded == INBOX || threads.is_empty() {
+            return;
+        }
+        let Some(mut known) = self.notify.known.take() else {
+            return;
+        };
+        self.notify_new_mail(threads, &known.messages, cx);
+        for thread in threads {
+            known.messages.extend(thread.messages.iter().map(|m| m.id.clone()));
+        }
+        self.notify.known = Some(known);
     }
 
     /// A sync of the inbox ended. `top`: it listed from the top, so a message

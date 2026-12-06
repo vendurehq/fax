@@ -40,6 +40,7 @@ mod feedback;
 mod files;
 mod filter_list;
 mod fold;
+mod history_sync;
 pub(crate) mod from;
 mod images;
 mod label_edit;
@@ -62,6 +63,7 @@ mod setup_file;
 mod smart;
 mod smart_log;
 mod smart_sync;
+pub(crate) mod templates;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -240,6 +242,8 @@ struct Run {
     limits: u32,
     /// The ticket of the local mail store for the piece that loads. See `local_mail`.
     ticket: u64,
+    /// The history sync. See `history_sync`.
+    history: history_sync::Pass,
     /// Background work waits while the view loads.
     _hold: Hold,
 }
@@ -248,8 +252,9 @@ impl Run {
     /// One line on stderr. It has counts, a label id and times only, never mail content.
     fn report(&self, outcome: &str) {
         eprintln!(
-            "fax: sync view={} page={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
+            "fax: sync view={} path={} page={} listed={} fetched={} {} total={:.2}s outcome={outcome}",
             self.source,
+            if self.history.start.is_some() { "history" } else { "list" },
             match (self.fill, &self.page) {
                 (true, _) => "fill",
                 (false, Some(_)) => "next",
@@ -337,6 +342,8 @@ pub struct Fax {
     reply_from: Option<String>,
     /// The open list of the From addresses of the reply box.
     reply_picker: Option<from::Picker>,
+    /// The template picker of the reply box.
+    templates: Option<templates::Picker>,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -393,6 +400,8 @@ pub struct Fax {
     poll: poll::Poll,
     /// The threads with bodies on disk. See `local_mail`.
     local: local_mail::LocalMail,
+    /// The base of the history sync. See `history_sync`.
+    history: history_sync::History,
     /// Notifications for new mail and the Dock badge. See `notify`.
     notify: notify::Notify,
     _subscriptions: Vec<Subscription>,
@@ -422,6 +431,8 @@ impl Fax {
                     EditorEvent::Edited => this.reply_changed(cx),
                     EditorEvent::Attach => this.attach_to_reply(window, cx),
                     EditorEvent::Drop(paths) => this.reply_paths(paths.clone(), cx),
+                    EditorEvent::Templates => this.open_reply_templates(window, cx),
+                    EditorEvent::Body(body) => this.reply_template_body(body.clone()),
                     EditorEvent::Tab(_) | EditorEvent::Link(_) => {}
                 }
             }),
@@ -473,6 +484,7 @@ impl Fax {
             aliases: Vec::new(),
             reply_from: None,
             reply_picker: None,
+            templates: None,
             web: None,
             page: Rc::default(),
             images: true,
@@ -503,6 +515,7 @@ impl Fax {
             scheduled: scheduled::Scheduled::default(),
             poll: poll::Poll::new(window.is_window_active()),
             local: local_mail::LocalMail::default(),
+            history: history_sync::History::default(),
             notify: notify::Notify::default(),
             _subscriptions: subscriptions,
         };
@@ -557,6 +570,7 @@ impl Fax {
         self.smart.log = crate::smart_log::Log::load();
         self.smart.sync.state = crate::smart_sync::SyncState::load();
         self.open_local_mail(cx);
+        self.show_stored(cx);
         self.load_examples(cx);
         if let Some(saved) = Contacts::load() {
             self.contacts.set(saved).ok();
@@ -569,6 +583,7 @@ impl Fax {
         self.show_images = crate::config::shows_images();
         self.notify = notify::Notify::load();
         self.drafts.held = crate::hold::Records::load();
+        cx.set_global(crate::templates::Templates::load());
         self.unsent_at_start(cx);
         self.load_schedule(cx);
     }
@@ -757,6 +772,7 @@ impl Fax {
         self.filter_list = None;
         self.search = search::Search::default();
         self.removed = Arc::default();
+        self.history = history_sync::History::default();
         self.set_status("", cx);
     }
 
@@ -801,7 +817,7 @@ impl Fax {
         self.start_run(None, size, cx);
         self.set_status("Syncing…", cx);
         self.load_labels(gmail, cx);
-        self.list(cx);
+        self.sync_requests(cx);
     }
 
     /// Start a run of the open view that lists `size` threads from the page `page` on.
@@ -829,6 +845,7 @@ impl Fax {
             fetched: 0,
             limits: 0,
             ticket: self.ticket(),
+            history: history_sync::Pass::default(),
             _hold: gmail.hold(),
         });
         cx.notify();
@@ -943,6 +960,7 @@ impl Fax {
                 if let Some(me) = me.filter(|_| self.me.is_empty()) {
                     self.load_contacts(me.clone(), cx);
                     self.me = me;
+                    self.account_known(cx);
                     if self.loaded == INBOX {
                         self.triage_unsorted(cx);
                     }
@@ -1211,7 +1229,7 @@ impl Fax {
             cx.background_executor().timer(wait).await;
             this.update(cx, |this, cx| match &this.run {
                 Some(active) if active.id == run && active.wanted.is_some() => this.fetch_next(cx),
-                Some(active) if active.id == run => this.list(cx),
+                Some(active) if active.id == run => this.request_list(cx),
                 _ => {}
             })
             .ok();
@@ -1268,6 +1286,9 @@ impl Fax {
             }
             active.fetched += fetched.len();
         }
+        if let Some(plan) = self.run.as_mut().and_then(|run| run.history.plan.as_mut()) {
+            plan.gone.extend(gone.iter().cloned());
+        }
         if !gone.is_empty() {
             self.listed.retain(|r| !gone.contains(&r.id));
             self.forget_on_disk(&gone);
@@ -1315,12 +1336,19 @@ impl Fax {
 
     /// End the sync that runs, with the error that ended it, if any.
     fn finish(&mut self, error: Option<&str>, cx: &mut Context<Self>) {
+        if error.is_none() && self.settle_history(cx) {
+            return;
+        }
         let Some(run) = self.run.take() else {
             return;
         };
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
             if !run.fill {
+                if run.page.is_none() {
+                    self.history_done(&run.history.known);
+                }
+                self.save_list(run.ticket);
                 let now = chrono::Local::now().format("%H:%M");
                 self.set_status(format!("Synced {now}"), cx);
                 self.inbox_synced(run.page.is_none(), cx);
@@ -1483,11 +1511,18 @@ impl Fax {
         self.reset_list();
         self.selected = None;
         self.next_page = None;
+        self.history.base = None;
         self.loaded = self.view.source();
         let at = self
             .lists
             .iter()
             .position(|(source, _)| *source == self.loaded);
+        // A view that the session did not open yet shows its stored list.
+        if at.is_none() && !self.me.is_empty() {
+            let me = self.me.clone();
+            self.show_from_disk(&me, cx);
+            return self.sync(cx);
+        }
         let listed = at.map(|at| self.lists.remove(at).1).unwrap_or_default();
         let mut threads = Vec::new();
         for r in &listed {
@@ -2522,7 +2557,7 @@ impl Fax {
         if self.feedback.is_open() {
             return self.close_feedback(window, cx);
         }
-        if self.close_later(window, cx) {
+        if self.close_later(window, cx) || self.escape_templates(window, cx) {
             return;
         }
         if self.discard_asked() {
@@ -2582,6 +2617,7 @@ impl Fax {
             || self.smart.covers()
             || self.setup_file_is_open()
             || self.scheduled.covers()
+            || self.templates.is_some()
     }
 }
 
@@ -3903,6 +3939,9 @@ impl Fax {
                                             }),
                                         ),
                                     )
+                                    .child(templates::button("reply-templates-button", p).on_click(
+                                        cx.listener(|this, _, window, cx| this.open_reply_templates(window, cx)),
+                                    ))
                                     .children(
                                         self.reply_from_alias()
                                             .filter(|_| self.aliases.len() > 1)
@@ -4072,6 +4111,7 @@ impl Render for Fax {
             .children(self.render_filters(p, cx))
             .children(self.render_late(p, cx))
             .children(self.render_later(p, cx))
+            .children(self.render_templates(p, cx))
             .children(self.render_feedback(p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }

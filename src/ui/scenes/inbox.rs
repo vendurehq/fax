@@ -41,6 +41,7 @@ impl Act for Loading {
             fetched: shown,
             limits: 0,
             ticket: fax.ticket(),
+            history: Default::default(),
             _hold: gmail.hold(),
         });
         fax.set_status("Syncing…", cx);
