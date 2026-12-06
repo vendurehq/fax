@@ -43,6 +43,7 @@ mod fold;
 mod history_sync;
 pub(crate) mod from;
 mod images;
+mod inbox_zero;
 mod label_edit;
 mod labels;
 mod local_mail;
@@ -399,6 +400,8 @@ pub struct Fax {
     history: history_sync::History,
     /// Notifications for new mail and the Dock badge. See `notify`.
     notify: notify::Notify,
+    /// The last sync of the inbox listed no thread. See `inbox_zero`.
+    inbox_zero: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -512,6 +515,7 @@ impl Fax {
             local: local_mail::LocalMail::default(),
             history: history_sync::History::default(),
             notify: notify::Notify::default(),
+            inbox_zero: false,
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -803,6 +807,7 @@ impl Fax {
             self.loaded = source;
             self.epoch += 1;
             self.set_threads(threads, cx);
+            self.sync_ended(true);
             return self.set_status("Demo data", cx);
         }
         let Some(gmail) = self.gmail.clone() else {
@@ -1337,6 +1342,7 @@ impl Fax {
         let Some(run) = self.run.take() else {
             return;
         };
+        self.sync_ended(error.is_none());
         run.report(if error.is_some() { "failed" } else { "done" });
         if error.is_none() {
             if !run.fill {
@@ -3675,6 +3681,9 @@ impl Fax {
             }
             _ => 0,
         };
+        if rows.is_empty() && self.shows_inbox_zero() {
+            return column.child(inbox_zero::render(p));
+        }
         if rows.is_empty() && loading == 0 {
             let (icon_name, text) = self.empty_text();
             return column.child(empty_state(icon_name, text, p));
