@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::actions::kbd;
-use super::{Fax, icon, primary_button};
+use super::{Fax, icon, primary_button, settings};
 use crate::config::{self, KeySource};
 use crate::setup_file::{self, Client, SetupFile};
 use crate::theme::{self, Palette};
@@ -115,7 +115,6 @@ impl Fax {
     }
 
     fn show_setup_file(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
-        self.setup.close_jev();
         self.setup.file = Some(dialog);
         self.focus.focus(window, cx);
         cx.notify();
@@ -151,7 +150,7 @@ impl Fax {
             return true;
         }
         let setup_screen = self.gmail.is_none() && self.config.is_err();
-        let settings = self.setup.jev_is_open();
+        let settings = self.settings.is_some();
         if !modifiers.platform || !(setup_screen || settings) {
             return false;
         }
@@ -322,7 +321,7 @@ impl Fax {
     // ---- the Google client ----
 
     fn settings_sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_jev(window, cx);
+        self.close_settings(window, cx);
         self.sign_out(cx);
     }
 
@@ -337,7 +336,7 @@ impl Fax {
         if let Err(error) = config::remove_client() {
             return self.set_status(format!("Client not removed: {error}"), cx);
         }
-        self.close_jev(window, cx);
+        self.close_settings(window, cx);
         self.sign_out(cx);
         self.config = config::load();
         if self.config.is_err() {
@@ -348,8 +347,8 @@ impl Fax {
 
     // ---- render ----
 
-    /// The sections of the settings dialog for the Google client and the setup file.
-    pub(super) fn render_setup_file_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    /// The row "Google client" of the settings page.
+    pub(super) fn render_client_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let client = self.current_client();
         let source = match &client {
             Some((_, KeySource::Env)) => Some("It comes from FAX_GOOGLE_CLIENT_ID. Change it there."),
@@ -357,59 +356,43 @@ impl Fax {
             _ => None,
         };
         let removable = matches!(client, Some((_, KeySource::Keychain | KeySource::File)));
-        let google = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon("key-round", p.text_tertiary))
-                    .child(div().flex_none().font_weight(theme::WEIGHT_MEDIUM).child("Google client"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(p.text_tertiary)
-                            .child(client.as_ref().map(|(id, _)| id.clone()).unwrap_or_default()),
+        let row = settings::row("user-round-key", "Google client").control(
+            div()
+                .flex()
+                .gap_2()
+                .when(self.gmail.is_some(), |row| {
+                    row.child(
+                        button("settings-sign-out", "Sign out", None, p.text, p).on_click(
+                            cx.listener(|this, _, window, cx| this.settings_sign_out(window, cx)),
+                        ),
                     )
-                    .when(self.gmail.is_some(), |row| {
-                        row.child(
-                            button("settings-sign-out", "Sign out", None, p.text, p).on_click(
-                                cx.listener(|this, _, window, cx| this.settings_sign_out(window, cx)),
-                            ),
-                        )
-                    })
-                    .when(removable, |row| {
-                        row.child(
-                            button("settings-remove-client", "Remove", None, p.destructive_text, p)
-                                .on_click(cx.listener(|this, _, window, cx| this.remove_client(window, cx))),
-                        )
-                    }),
-            )
-            .when_some(source, |section, source| {
-                section.child(div().text_color(p.text_secondary).child(source))
-            });
-        let file = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p(px(16.))
-            .border_t_1()
-            .border_color(p.border)
-            .child(
+                })
+                .when(removable, |row| {
+                    row.child(
+                        button("settings-remove-client", "Remove", None, p.destructive_text, p)
+                            .on_click(cx.listener(|this, _, window, cx| this.remove_client(window, cx))),
+                    )
+                }),
+        );
+        let row = match client {
+            Some((id, _)) => row.help(id),
+            None => row,
+        };
+        let row = match source {
+            Some(source) => row.below(div().text_color(p.text_secondary).child(source)),
+            None => row,
+        };
+        row.render(p)
+    }
+
+    /// The row "Setup file" of the settings page.
+    pub(super) fn render_setup_file_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        settings::row("file-key", "Setup file")
+            .help("A setup file gives the Google client and the Jev key of this Mac to another Mac.")
+            .control(
                 div()
                     .flex()
-                    .items_center()
                     .gap_2()
-                    .child(icon("file-key", p.text_tertiary))
-                    .child(div().flex_1().font_weight(theme::WEIGHT_MEDIUM).child("Setup file"))
                     .child(
                         button("settings-import", "Import…", Some("⌘O"), p.text, p).on_click(
                             cx.listener(|this, _, window, cx| this.import_setup_file(window, cx)),
@@ -420,16 +403,7 @@ impl Fax {
                             .on_click(cx.listener(|this, _, window, cx| this.open_export(window, cx))),
                     ),
             )
-            .child(
-                div()
-                    .text_size(theme::TEXT_MINI)
-                    .text_color(p.text_tertiary)
-                    .child(
-                        "A setup file gives the Google client and the Jev key of this Mac to \
-                         another Mac.",
-                    ),
-            );
-        div().flex().flex_col().child(google).child(file)
+            .render(p)
     }
 
     /// The button and the hint of the setup screen.
@@ -865,7 +839,8 @@ mod app_tests {
         let (window, fax) = demo(cx);
         keys(cx, window, "cmd-, cmd-o");
         assert_eq!(dialog(cx, &fax).as_deref(), Some("confirm true true"));
-        cx.update(|cx| assert!(!fax.read(cx).setup.jev_is_open()));
+        // The dialog shows above the settings page.
+        cx.update(|cx| assert!(fax.read(cx).settings.is_some()));
         keys(cx, window, "enter");
         assert_eq!(dialog(cx, &fax), None);
         assert_eq!(status(cx, &fax), "Demo mode saves nothing");

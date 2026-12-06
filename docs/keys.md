@@ -49,13 +49,13 @@
 | `⌘⇧T` | Templates of the message or the reply: `↵` inserts the highlighted template. The last row saves the text as a new template |
 | `⌘R` / `⌘D` | In the template list: rename or delete the highlighted template |
 | `⌘R` | Sync |
-| `⌘,` | Settings (also **Fax › Settings…**): add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Open or close the settings page (also **Fax › Settings…**). It takes the place of the list and the thread. The keys of the list and the thread do nothing there. The page has these settings: add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
 | `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |
 | `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
-| `Esc` | Close the feedback dialog, then a dialog, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `Esc` | Close the feedback dialog, then a dialog, the settings page, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 
