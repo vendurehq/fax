@@ -961,8 +961,9 @@ impl Editor {
         self.focused && self.focus.is_focused(window)
     }
 
-    /// Undo or redo in the page. The Edit menu sends these actions when no
-    /// GPUI text field has the focus. The text area does them itself.
+    /// Redo in the page. The Edit menu sends Undo and Redo when no GPUI text
+    /// field has the focus. Undo goes to `fax.undo()`. The text area does them
+    /// itself.
     fn command(&mut self, command: &str, cx: &mut Context<Self>) {
         self.eval(format!("document.execCommand('{command}')"), cx);
     }
@@ -1003,7 +1004,8 @@ impl Render for Editor {
             .id("editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| this.command("undo", cx)))
+            // The page undoes a change of the signature first.
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.eval("fax.undo()".into(), cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.command("redo", cx)))
             .on_action(cx.listener(|this, _: &PasteAndMatchStyle, _, cx| this.paste_text(cx)))
             .size_full();

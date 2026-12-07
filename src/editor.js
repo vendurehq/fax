@@ -776,13 +776,15 @@
     if (caretIn && last) caretTo(last, last.nodeType === 3 ? last.length : last.childNodes.length);
   }
 
-  // cmd-z right after a change of the signature by the app gives back the old
-  // signature. The old signature counts as edited, so that the page sends its
-  // HTML. This listener is on the window, so it runs before `onKey`.
-  function onUndo(e) {
-    if (!sigUndo || !e.metaKey || e.shiftKey || e.key.toLowerCase() !== 'z') return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
+  // Undo right after a change of the signature by the app gives back the old
+  // signature, and else undoes the last edit. The old signature counts as
+  // edited, so that the page sends its HTML. The Undo action of the Edit menu
+  // and `onUndo` call it.
+  function undo() {
+    if (!sigUndo) {
+      document.execCommand('undo');
+      return;
+    }
     const u = sigUndo;
     sigUndo = null;
     const sig = signature();
@@ -792,6 +794,15 @@
     original = null;
     ensureParagraph();
     edited();
+  }
+
+  // cmd-z that reaches the page, as without the Edit menu. This listener is
+  // on the window, so it runs before `onKey`.
+  function onUndo(e) {
+    if (!sigUndo || !e.metaKey || e.shiftKey || e.key.toLowerCase() !== 'z') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    undo();
   }
 
   function onInput(e) {
@@ -948,6 +959,7 @@
     },
     toggleQuote,
     removeQuote,
+    undo,
     // A choice in the signature menu: the signature (or null for none)
     // replaces the signature block. A change of the From address keeps it.
     chooseSignature(html, key) {

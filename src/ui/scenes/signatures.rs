@@ -112,6 +112,19 @@ impl Act for EditFormal {
     }
 }
 
+/// The `Undo` action of the Edit menu, sent to the focused element as the menu
+/// sends it. In the app, the menu can take `⌘Z` before the page gets a key.
+/// Captures only: the tests have no web view.
+struct UndoAction;
+
+impl Act for UndoAction {
+    fn play(&self, _: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        if crate::focus_guard::in_capture() {
+            window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        }
+    }
+}
+
 /// The signature of the document contains this text.
 macro_rules! signature_has {
     ($text:literal) => {
@@ -190,6 +203,25 @@ pub const SCENES: &[Scene] = &[
             Press("enter"),
             Sends("Thanks for the notes.", Sig::Edited("Project lead")),
             Press("cmd-enter"),
+        ],
+    },
+    Scene {
+        name: "check-signature-undo-menu",
+        about: "Undo of the Edit menu right after a change in the signature menu gives the old signature back, and the text stays",
+        steps: &[
+            Do(&Fixture),
+            Press("c"),
+            Press("tab"),
+            Press("tab"),
+            Type("Thanks for the notes."),
+            Press("cmd-shift-l"),
+            Press("down"),
+            Press("enter"),
+            Expect(signature_has!("Project lead")),
+            Do(&UndoAction),
+            Expect(signature_has!("Best regards")),
+            Expect("document.getElementById('doc').firstChild.textContent === 'Thanks for the notes.'"),
+            Expect("document.querySelectorAll('[data-fax-signature]').length === 1"),
         ],
     },
     Scene {
