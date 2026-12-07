@@ -507,6 +507,10 @@ impl Fax {
         // The store and the fixture take the change too. They are not lists that a
         // sync replaces. A listed thread whose data went loads again as Gmail has it.
         self.edit(&done.thread, &done.undo);
+        if listed {
+            // A queued move to the inbox shows in the list until its undo.
+            self.leave_view(&done.thread);
+        }
         if listed || done.source != self.loaded {
             return;
         }
