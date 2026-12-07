@@ -53,28 +53,43 @@ pub fn set_capture() {
 pub enum Kind {
     Compose,
     Reply,
+    /// The body of a Fax signature in the settings.
+    Signature,
 }
 
-/// The parts of the message: the body and the signature after it.
+/// The parts of the message: the body, the signature and the quote.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Parts {
+    /// The body.
     pub text: String,
     pub html: String,
     /// The body has no text. The signature does not count.
     pub empty: bool,
-    /// The quote below the signature, as text and HTML.
+    /// The quote, as text and HTML.
     pub quote: Option<(String, String)>,
     /// The quote is open in the editor. A draft keeps it.
     pub open: bool,
+    /// The signature, as text and HTML. `signature::append` sets it.
+    pub signature: Option<(String, String)>,
+    /// The signature goes below the quote.
+    pub below: bool,
 }
 
 impl Parts {
-    /// The text and the HTML part of the mail, with the quote.
+    /// The text and the HTML part of the mail: the body, then the signature and the
+    /// quote, or the quote and the signature.
     pub fn mail(self) -> (String, String) {
-        match self.quote {
-            Some((text, html)) => (self.text + &text, self.html + &html),
-            None => (self.text, self.html),
+        // Gmail web marks the signature with this class, and a draft finds it with it.
+        let signature = self.signature.map(|(text, html)| {
+            (format!("\n\n-- \n{text}"), format!("{}{html}</div>", crate::drafts::SIGNATURE_START))
+        });
+        let order = if self.below { [self.quote, signature] } else { [signature, self.quote] };
+        let (mut text, mut html) = (self.text, self.html);
+        for (part_text, part_html) in order.into_iter().flatten() {
+            text.push_str(&part_text);
+            html.push_str(&part_html);
         }
+        (text, html)
     }
 }
 
@@ -110,6 +125,8 @@ pub enum EditorEvent {
     Drop(Vec<std::path::PathBuf>),
     /// `⌘⇧T`: open the templates.
     Templates,
+    /// `⌘⇧L`: open the signature menu.
+    Signatures,
     /// The body as Markdown after `body`, without the signature and the quote.
     Body(String),
 }
@@ -149,6 +166,10 @@ pub enum Message {
     },
     Link {
         url: Option<String>,
+    },
+    /// The key of the signature in the document, or `None` without a signature.
+    Signature {
+        key: Option<String>,
     },
     Output {
         html: String,
@@ -213,6 +234,7 @@ fn page() -> &'static str {
 fn properties(kind: Kind, p: Palette, dark: bool) -> String {
     let (padding, placeholder) = match kind {
         Kind::Compose => ("16px 24px 24px", "Write your message. Markdown works."),
+        Kind::Signature => ("12px 16px 16px", "Write the signature. Markdown works."),
         // The reply box has the edges of the mail column, as the card of an
         // HTML mail has.
         Kind::Reply => ("6px 6px 8px", "Write a reply…"),
@@ -264,11 +286,19 @@ pub struct Editor {
     focus: FocusHandle,
     /// The signature that the app gave to the document.
     signature: Option<Signature>,
+    /// The default signature of the message. A second `⌘⇧S` puts it back.
+    default: Option<Signature>,
+    /// The key of the signature in the page, or `None` without a signature.
+    key: Option<String>,
+    /// The signature is below the quote. As `below` in `editor.js`.
+    below: bool,
     /// The document got a signature, or the user removed it. As `settled`
     /// in `editor.js`.
     settled: bool,
     /// The user removed the signature. As `removed` in `editor.js`.
     removed: bool,
+    /// The user chose the signature in the menu. As `chosen` in `editor.js`.
+    chosen: bool,
     /// The quote that the app gave to the document.
     quote: Option<Quote>,
     /// The document got a quote, or the user removed it.
@@ -338,8 +368,12 @@ impl Editor {
             body,
             focus,
             signature: None,
+            default: None,
+            key: None,
+            below: false,
             settled: false,
             removed: false,
+            chosen: false,
             quote: None,
             quoted: false,
             ready: false,
@@ -353,6 +387,7 @@ impl Editor {
             _subscriptions: subscriptions,
         };
         this.style(window, cx);
+        this.set_below(below_quote(cx), cx);
         this.set_signature(signature, cx);
         this
     }
@@ -481,6 +516,7 @@ impl Editor {
             },
             Message::Tab { delta } => cx.emit(EditorEvent::Tab(delta.signum())),
             Message::Link { url } => cx.emit(EditorEvent::Link(url)),
+            Message::Signature { key } => self.key = key,
             Message::Output {
                 html,
                 text,
@@ -505,6 +541,8 @@ impl Editor {
                     empty,
                     quote,
                     open,
+                    signature: None,
+                    below: self.below,
                 };
                 match (signature, &self.signature) {
                     (Some(SignatureState::Original), Some(original)) => {
@@ -618,6 +656,8 @@ impl Editor {
                     empty: source.trim().is_empty(),
                     quote: self.quote.as_ref().map(|q| q.wrap(&q.html, &q.text)),
                     open: false,
+                    signature: None,
+                    below: self.below,
                 };
                 if let Some(signature) = &self.signature {
                     signature::append(&mut parts, &signature.text, &signature.html);
@@ -639,10 +679,36 @@ impl Editor {
         };
         self.settled = true;
         self.eval(
-            format!("fax.setSignature({})", js_string(&signature.html)),
+            format!("fax.setSignature({})", signature_args(Some(&signature))),
             cx,
         );
+        self.shown(Some(&signature));
+        self.default = Some(signature.clone());
         self.signature = Some(signature);
+    }
+
+    /// The text area has no page that tells the key of its signature.
+    fn shown(&mut self, signature: Option<&Signature>) {
+        if matches!(self.body, Body::Text(_)) {
+            self.key = signature.map(|signature| signature.key.clone());
+        }
+    }
+
+    /// The key of the signature in the document (`signatures::Choice::key`), or
+    /// `None` without a signature.
+    pub fn signature_key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// The default signature of the message, for a second `⌘⇧S`.
+    pub fn set_default(&mut self, signature: Option<Signature>) {
+        self.default = signature;
+    }
+
+    /// Put the signature below the quote, or above it.
+    fn set_below(&mut self, below: bool, cx: &mut Context<Self>) {
+        self.below = below;
+        self.eval(format!("fax.setBelow({below})"), cx);
     }
 
     /// Give the document the quote, if it had none yet. The page adds it
@@ -690,16 +756,18 @@ impl Editor {
         // A send of the old content must not go out with the new one. A save of it
         // still comes.
         self.asked.retain(|ask| *ask == Ask::Save);
+        self.set_below(below_quote(cx), cx);
         match &self.body {
             Body::Web(_) => {
-                let html = signature.as_ref().map(|s| s.html.as_str());
-                let arg = html.map_or("null".into(), js_string);
-                self.eval(format!("fax.reset({arg})"), cx);
+                self.eval(format!("fax.reset({})", signature_args(signature.as_ref())), cx);
             }
             Body::Text(text) => text.update(cx, |text, cx| text.set_value("", window, cx)),
         }
         self.settled = signature.is_some();
         self.removed = false;
+        self.chosen = false;
+        self.shown(signature.as_ref());
+        self.default = signature.clone();
         self.signature = signature;
         self.quote = None;
         self.quoted = false;
@@ -707,22 +775,24 @@ impl Editor {
     }
 
     /// Show a saved draft: the body HTML, which goes through the clean step of a
-    /// paste, the signature as the draft has it, and the quote with its state. The
-    /// signature of the account does not come after this.
+    /// paste, the signature as the draft has it, above or `below` the quote, and the
+    /// quote with its state. The signature of the account does not come after this.
     pub fn open_draft(
         &mut self,
         body: &str,
         signature: Option<Signature>,
         quote: Option<(Quote, bool)>,
+        below: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.settled = true;
         self.removed = false;
+        self.chosen = false;
         self.quoted = true;
+        self.set_below(below, cx);
         match &self.body {
             Body::Web(_) => {
-                let arg = |html: Option<&str>| html.map_or("null".into(), js_string);
                 let (head, html, forward, open) = match &quote {
                     Some((quote, open)) => (
                         js_string(&quote.head_text),
@@ -736,7 +806,7 @@ impl Editor {
                     format!(
                         "fax.openDraft({}, {}, {head}, {html}, {forward}, {open})",
                         js_string(body),
-                        arg(signature.as_ref().map(|s| s.html.as_str())),
+                        signature_args(signature.as_ref()),
                     ),
                     cx,
                 );
@@ -748,40 +818,66 @@ impl Editor {
                 text.update(cx, |text, cx| text.set_value(plain.trim().to_string(), window, cx));
             }
         }
+        self.shown(signature.as_ref());
+        self.default = signature.clone();
         self.signature = signature;
         self.quote = quote.map(|(quote, _)| quote);
         cx.notify();
     }
 
-    /// The user chose another From address with `signature`. It replaces the
-    /// signature in the document when the user did not edit it. A signature that
-    /// the user edited or removed stays as it is.
+    /// The message has another default signature, as after a change of the From
+    /// address. It replaces the signature in the document when the user did not
+    /// edit it or choose it in the menu. A signature that the user edited, chose or
+    /// removed stays as it is.
     pub fn swap_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
         match &self.body {
             Body::Web(_) => {
-                let html = signature.as_ref().map(|s| s.html.as_str());
-                let arg = html.map_or("null".into(), js_string);
-                self.eval(format!("fax.swapSignature({arg})"), cx);
+                self.eval(format!("fax.swapSignature({})", signature_args(signature.as_ref())), cx);
                 // The page tells at send whether it has this signature.
-                self.signature = signature;
+                self.signature = signature.clone();
             }
             // The text area cannot edit the signature. After a removal, it has none.
             Body::Text(_) => {
-                if !self.removed {
-                    self.signature = signature;
+                if !self.removed && !self.chosen {
+                    self.shown(signature.as_ref());
+                    self.signature = signature.clone();
                 }
             }
         }
+        self.default = signature;
         self.settled = true;
         cx.notify();
     }
 
-    pub fn remove_signature(&mut self, cx: &mut Context<Self>) {
+    /// A choice in the signature menu: `signature` replaces the signature block,
+    /// and `None` removes it. The text of the user stays. `⌘Z` undoes it.
+    pub fn choose_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
         self.settled = true;
-        self.removed = true;
+        self.removed = signature.is_none();
+        self.chosen = true;
+        self.eval(format!("fax.chooseSignature({})", signature_args(signature.as_ref())), cx);
+        self.shown(signature.as_ref());
+        self.signature = signature;
+        cx.notify();
+    }
+
+    /// `⌘⇧S`: remove the signature. Without a signature, put back the default.
+    pub fn toggle_signature(&mut self, cx: &mut Context<Self>) {
+        self.settled = true;
+        self.chosen = false;
         match &self.body {
-            Body::Web(_) => self.eval("fax.removeSignature()".into(), cx),
-            Body::Text(_) => self.signature = None,
+            Body::Web(_) => {
+                self.eval(format!("fax.toggleSignature({})", signature_args(self.default.as_ref())), cx);
+                // The page tells at send whether it has a signature. When it has
+                // one after the toggle, it is the default.
+                self.signature = self.default.clone();
+            }
+            Body::Text(_) => {
+                self.removed = self.signature.is_some();
+                self.signature = if self.removed { None } else { self.default.clone() };
+                let signature = self.signature.clone();
+                self.shown(signature.as_ref());
+            }
         }
         cx.notify();
     }
@@ -874,7 +970,8 @@ impl Editor {
             "enter" if modifiers.shift => cx.emit(EditorEvent::Later),
             // The text area sends `PressEnter` for it.
             "enter" if matches!(self.body, Body::Web(_)) => cx.emit(EditorEvent::Send),
-            "s" if modifiers.shift => self.remove_signature(cx),
+            "s" if modifiers.shift => self.toggle_signature(cx),
+            "l" if modifiers.shift => cx.emit(EditorEvent::Signatures),
             "o" if modifiers.shift => self.toggle_quote(cx),
             "a" if modifiers.shift => cx.emit(EditorEvent::Attach),
             "t" if modifiers.shift => cx.emit(EditorEvent::Templates),
@@ -900,6 +997,21 @@ impl Render for Editor {
             ),
         }
     }
+}
+
+/// The HTML and the key of a signature as arguments for the page: `null, null`
+/// without a signature.
+fn signature_args(signature: Option<&Signature>) -> String {
+    match signature {
+        Some(signature) => format!("{}, {}", js_string(&signature.html), js_string(&signature.key)),
+        None => "null, null".into(),
+    }
+}
+
+/// The setting "Put the signature below the quote in replies".
+fn below_quote(cx: &App) -> bool {
+    cx.try_global::<crate::signatures::Signatures>()
+        .is_some_and(|store| store.below_quote())
 }
 
 /// Captures only: a capture window is outside all displays, so macOS

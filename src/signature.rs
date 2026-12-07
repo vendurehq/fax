@@ -1,5 +1,5 @@
-//! The Gmail signature: its HTML for the editor, and its plain-text form
-//! for the sent mail.
+//! A signature: its HTML for the editor, and its plain-text form for the sent
+//! mail.
 
 use html2text::render::RichAnnotation;
 
@@ -10,6 +10,9 @@ pub struct Signature {
     pub html: String,
     /// The plain-text part of the sent mail.
     pub text: String,
+    /// The key of the signature in the menu (`signatures::Choice::key`). It is
+    /// empty when Fax does not know where the signature came from, as for a draft.
+    pub key: String,
 }
 
 impl Signature {
@@ -17,18 +20,20 @@ impl Signature {
         Self {
             text: to_text(&html),
             html,
+            key: String::new(),
         }
+    }
+
+    pub fn keyed(mut self, key: String) -> Self {
+        self.key = key;
+        self
     }
 }
 
-/// Add the signature after the body, with the separators of the sent mail.
+/// Give the message the signature. `Parts::mail` puts it after the body, or after
+/// the quote.
 pub fn append(parts: &mut Parts, text: &str, html: &str) {
-    parts.text.push_str("\n\n-- \n");
-    parts.text.push_str(text);
-    // Gmail web marks the signature with this class, and a draft finds it with it.
-    parts.html.push_str(crate::drafts::SIGNATURE_START);
-    parts.html.push_str(html);
-    parts.html.push_str("</div>");
+    parts.signature = Some((text.to_string(), html.to_string()));
 }
 
 /// The signature as lines of text. Table cells become lines, images go

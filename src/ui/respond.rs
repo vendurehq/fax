@@ -91,16 +91,14 @@ impl Fax {
         chosen.or_else(|| from::alias_for(&self.aliases, original))
     }
 
-    /// The signature of the reply box: that of its send-as address. Without send-as
-    /// addresses, as in most scenes, it is the default signature.
-    pub(super) fn reply_signature(&self) -> Option<Signature> {
-        let Some(original) = self.selected_thread().map(|thread| thread.last()) else {
-            return self.signature.clone();
-        };
-        match self.reply_alias(original) {
-            Some(alias) => alias.signature.clone().map(Signature::new),
-            None => self.signature.clone(),
-        }
+    /// The signature of the reply box: the reply default of its send-as address.
+    /// Without send-as addresses, as in most scenes, it is that of the account.
+    pub(super) fn reply_signature(&self, cx: &App) -> Option<Signature> {
+        let email = self
+            .selected_thread()
+            .and_then(|thread| self.reply_alias(thread.last()))
+            .map(|alias| alias.email.clone());
+        self.default_signature(email.as_deref(), crate::signatures::Use::Reply, cx)
     }
 
     /// The send-as addresses arrived. The default one gives the signature.
@@ -153,8 +151,8 @@ impl Fax {
         if self.reply_from_alias().is_some_and(|current| current.email == alias.email) {
             return cx.notify();
         }
+        let signature = self.default_signature(Some(&alias.email), crate::signatures::Use::Reply, cx);
         self.reply_from = Some(alias.email);
-        let signature = alias.signature.map(Signature::new);
         self.reply
             .update(cx, |reply, cx| reply.swap_signature(signature, cx));
         self.reply_changed(cx);
@@ -511,6 +509,28 @@ mod tests {
         let (reply, _) = take_reply(cx, window, &fax).unwrap();
         assert_eq!(reply.from.as_deref(), Some("Ann Lee <me@example.com>"));
         assert!(reply.html.contains("<p>Me</p>") && !reply.html.contains("<p>Team</p>"));
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_gets_the_reply_default(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            let mut store = crate::signatures::Signatures::with(vec![crate::signatures::FaxSignature {
+                id: "short".into(),
+                name: "Short".into(),
+                html: "<p>Ann · Example Ltd.</p>".into(),
+            }]);
+            let short = crate::signatures::Choice::Fax("short".into());
+            store.set_default("", crate::signatures::Use::Reply, short).unwrap();
+            cx.set_global(store);
+            fax.update(cx, |fax, _| {
+                fax.signature = Some(Signature::new("<p>Ann Lee</p>".into()));
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        let key = cx.read(|cx| fax.read(cx).reply.read(cx).signature_key().map(String::from));
+        assert_eq!(key.as_deref(), Some("fax:short"));
     }
 
     #[gpui_kit::test]

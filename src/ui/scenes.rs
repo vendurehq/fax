@@ -43,6 +43,7 @@ mod search;
 mod select;
 mod settings;
 mod setup;
+mod signatures;
 mod smart;
 mod templates;
 mod thread;
@@ -75,6 +76,7 @@ const FEATURES: &[&[Scene]] = &[
     select::SCENES,
     settings::SCENES,
     setup::SCENES,
+    signatures::SCENES,
     smart::SCENES,
     templates::SCENES,
     thread::SCENES,
@@ -795,8 +797,16 @@ impl Checks {
                 empty: send.body.trim().is_empty(),
                 quote: None,
                 open: false,
+                signature: None,
+                below: false,
             };
-            let (mut text, mut html) = (got.text.as_str(), got.html.as_str());
+            // The body and the signature, as the mail has them.
+            let (got_text, got_html) = Parts {
+                quote: None,
+                ..got.clone()
+            }
+            .mail();
+            let (mut text, mut html) = (got_text.as_str(), got_html.as_str());
             match send.sig {
                 Sig::Default => signature::append(
                     &mut want,
@@ -817,10 +827,11 @@ impl Checks {
                     (text, html) = (t, h);
                 }
             }
-            if text != want.text || html != want.html || got.empty != want.empty {
+            let empty = want.empty;
+            let (want_text, want_html) = want.mail();
+            if text != want_text || html != want_html || got.empty != empty {
                 self.fail(format!(
-                    "the parts differ.\n  text: {text:?}\n  want: {:?}\n  html: {html:?}\n  want: {:?}",
-                    want.text, want.html
+                    "the parts differ.\n  text: {text:?}\n  want: {want_text:?}\n  html: {html:?}\n  want: {want_html:?}"
                 ));
             }
         }

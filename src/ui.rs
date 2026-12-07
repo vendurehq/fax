@@ -68,6 +68,7 @@ mod select;
 mod settings;
 mod setup;
 mod setup_file;
+pub(crate) mod signatures;
 mod smart;
 mod smart_log;
 mod smart_sync;
@@ -353,6 +354,7 @@ pub struct Fax {
     reply_picker: Option<from::Picker>,
     /// The template picker of the reply box.
     templates: Option<templates::Picker>,
+    signatures: signatures::State,
     /// Shows the mail of the selected thread. `None` until a thread opens,
     /// and where no native web view exists, such as in tests.
     web: Option<Entity<WebView>>,
@@ -454,6 +456,7 @@ impl Fax {
                     EditorEvent::Attach => this.attach_to_reply(window, cx),
                     EditorEvent::Drop(paths) => this.reply_paths(paths.clone(), cx),
                     EditorEvent::Templates => this.open_reply_templates(window, cx),
+                    EditorEvent::Signatures => this.toggle_reply_signatures(window, cx),
                     EditorEvent::Body(body) => this.reply_template_body(body.clone()),
                     EditorEvent::Tab(_) | EditorEvent::Link(_) => {}
                 }
@@ -509,6 +512,7 @@ impl Fax {
             reply_from: None,
             reply_picker: None,
             templates: None,
+            signatures: Default::default(),
             web: None,
             page: Rc::default(),
             images: true,
@@ -614,6 +618,7 @@ impl Fax {
         self.notify = notify::Notify::load();
         self.drafts.held = crate::hold::Records::load();
         cx.set_global(crate::templates::Templates::load());
+        cx.set_global(crate::signatures::Signatures::load());
         self.unsent_at_start(cx);
         self.load_schedule(cx);
     }
@@ -729,7 +734,7 @@ impl Fax {
                 .view
                 .update(cx, |composer, cx| composer.set_signature(signature, cx));
         }
-        let signature = self.reply_signature();
+        let signature = self.reply_signature(cx);
         self.reply
             .update(cx, |reply, cx| reply.set_signature(signature, cx));
     }
@@ -1997,7 +2002,8 @@ impl Fax {
         self.reply_open = false;
         self.reply_from = None;
         self.reply_picker = None;
-        let signature = self.reply_signature();
+        self.close_reply_signatures();
+        let signature = self.reply_signature(cx);
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.reply_files = attach::FileList::default();
@@ -2649,6 +2655,9 @@ impl Fax {
         if self.setup_file_is_open() {
             return self.close_setup_file(window, cx);
         }
+        if self.close_signature_editor(window, cx) {
+            return;
+        }
         if self.settings.is_some() {
             return self.close_settings(window, cx);
         }
@@ -2705,6 +2714,7 @@ impl Fax {
             || self.filter_list.is_some()
             || self.smart.covers()
             || self.setup_file_is_open()
+            || self.signature_editor_open()
             || self.scheduled.covers()
             || self.templates.is_some()
             || self.unsent.view.is_some()
@@ -4048,6 +4058,9 @@ impl Fax {
                                     .child(templates::button("reply-templates-button", p).on_click(
                                         cx.listener(|this, _, window, cx| this.open_reply_templates(window, cx)),
                                     ))
+                                    .child(signatures::button("reply-signature-button", p).on_click(
+                                        cx.listener(|this, _, window, cx| this.toggle_reply_signatures(window, cx)),
+                                    ))
                                     .children(
                                         self.reply_from_alias()
                                             .filter(|_| self.aliases.len() > 1)
@@ -4103,7 +4116,8 @@ impl Fax {
                                         cx.listener(|this, _, _, cx| this.send_reply(cx)),
                                     )),
                             )
-                            .children(reply_from_list),
+                            .children(reply_from_list)
+                            .children(self.render_reply_signatures(p, cx)),
                     ),
                 )),
         ))
@@ -4215,6 +4229,7 @@ impl Render for Fax {
             .children(self.render_outbox(p, cx))
             .children(self.render_sync(p, cx))
             .children(self.render_setup_file(p, cx))
+            .children(self.render_signature_editor(p, cx))
             .children(self.render_label_dialog(p, cx))
             .children(self.render_filters(p, cx))
             .children(self.render_late(p, cx))

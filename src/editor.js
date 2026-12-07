@@ -20,6 +20,16 @@
   // The user removed the signature. A change of the From address does not
   // bring one back.
   let removed = false;
+  // The user chose the signature in the menu. A change of the From address
+  // keeps it.
+  let chosen = false;
+  // The signature goes below the quote.
+  let below = false;
+  // The state before the last change of the signature by the app, for undo.
+  // An edit of the user clears it.
+  let sigUndo = null;
+  // The key of the signature that the app knows, or null without one.
+  let lastSig;
   // The document got a quote, or the user removed it. As `settled`.
   let quoteSettled = false;
   let lastEmpty = null;
@@ -393,6 +403,12 @@
   }
 
   function changed() {
+    const sig = signature();
+    const key = sig ? sig.getAttribute('data-fax-signature') : null;
+    if (key !== lastSig) {
+      lastSig = key;
+      post({ t: 'signature', key });
+    }
     const empty = bodyNodes().every(blank);
     doc.classList.toggle('empty', empty);
     if (empty !== lastEmpty) {
@@ -426,14 +442,35 @@
     sel.addRange(range);
   }
 
-  function addSignature(html) {
+  // The attribute keeps the key of the signature (`Choice::key` in
+  // `signatures.rs`), so that undo also gives back the key.
+  function addSignature(html, key) {
     const sig = document.createElement('div');
-    sig.setAttribute('data-fax-signature', '');
+    sig.setAttribute('data-fax-signature', key || '');
     const parsed = clean(parse(html));
     while (parsed.firstChild) sig.appendChild(parsed.firstChild);
-    // As in Gmail, the signature is above the quote.
-    doc.insertBefore(sig, quote());
+    place(sig);
     original = sig.innerHTML;
+  }
+
+  // As in Gmail, the signature is above the quote, or below it when the
+  // user wants it there.
+  function place(sig) {
+    if (below) doc.appendChild(sig);
+    else doc.insertBefore(sig, quote());
+  }
+
+  // Replace the signature block, or remove it with a null `html`. The text
+  // of the user stays. `undo` gives back the old block.
+  function replaceSignature(html, key) {
+    const old = signature();
+    sigUndo = { node: old, removed, chosen };
+    if (old) old.remove();
+    settled = true;
+    removed = html === null;
+    if (html !== null) addSignature(html, key);
+    ensureParagraph();
+    edited();
   }
 
   // ---- quote ----
@@ -469,7 +506,7 @@
     }
     content.append(...parsed.childNodes);
     box.append(bar, make('div', 'data-fax-quote-head', head), content);
-    doc.appendChild(box);
+    doc.insertBefore(box, below ? signature() : null);
   }
 
   function toggleQuote() {
@@ -721,7 +758,26 @@
     if (caretIn && last) caretTo(last, last.nodeType === 3 ? last.length : last.childNodes.length);
   }
 
+  // cmd-z right after a change of the signature by the app gives back the old
+  // signature. The old signature counts as edited, so that the page sends its
+  // HTML. This listener is on the window, so it runs before `onKey`.
+  function onUndo(e) {
+    if (!sigUndo || !e.metaKey || e.shiftKey || e.key.toLowerCase() !== 'z') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const u = sigUndo;
+    sigUndo = null;
+    const sig = signature();
+    if (sig) sig.remove();
+    if (u.node) place(u.node);
+    ({ removed, chosen } = u);
+    original = null;
+    ensureParagraph();
+    edited();
+  }
+
   function onInput(e) {
+    sigUndo = null;
     if (e.inputType === 'insertText') {
       if (e.data === ' ') blockRule() || inlineRule();
       else inlineRule();
@@ -824,6 +880,7 @@
     doc = document.getElementById('doc');
     document.execCommand('defaultParagraphSeparator', false, 'p');
     ensureParagraph();
+    window.addEventListener('keydown', onUndo, true);
     doc.addEventListener('keydown', onKey);
     doc.addEventListener('beforeinput', onBeforeInput);
     doc.addEventListener('input', onInput);
@@ -848,11 +905,17 @@
     },
     // A signature that arrives after the editor opened. It goes at the end
     // of the document, but not after the user removed it.
-    setSignature(html) {
+    setSignature(html, key) {
       if (settled) return;
       settled = true;
-      addSignature(html);
+      addSignature(html, key);
       changed();
+    },
+    // Put the signature below the quote, or above it.
+    setBelow(on) {
+      below = on;
+      const sig = signature();
+      if (sig) place(sig);
     },
     // The quote of a reply or a forward. It goes at the end, but not after
     // the user removed it.
@@ -864,27 +927,36 @@
     },
     toggleQuote,
     removeQuote,
-    removeSignature() {
-      settled = true;
-      removed = true;
-      const sig = signature();
-      if (sig) sig.remove();
-      ensureParagraph();
-      edited();
+    // A choice in the signature menu: the signature (or null for none)
+    // replaces the signature block. A change of the From address keeps it.
+    chooseSignature(html, key) {
+      replaceSignature(html, key);
+      chosen = true;
     },
-    // The user chose another From address. Its signature (or null for none)
-    // replaces the signature when the user did not edit it. A signature that
-    // the user edited stays, and is sent as edited. A signature that the user
+    // cmd-shift-s: remove the signature. Without one, put back the default
+    // signature `html` (or nothing when it is null). Before the signature
+    // arrived, it only removes: the signature does not come.
+    toggleSignature(html, key) {
+      if (signature()) replaceSignature(null, null);
+      else if (!settled) settled = removed = true;
+      else if (html !== null) replaceSignature(html, key);
+      chosen = false;
+    },
+    // The message has another default signature, as after a change of the
+    // From address. It (or null for none) replaces the signature when the
+    // user did not edit it or choose it in the menu. A signature that the
+    // user edited stays, and is sent as edited. A signature that the user
     // removed does not come back.
-    swapSignature(html) {
+    swapSignature(html, key) {
       const sig = signature();
       settled = true;
-      if (removed || (sig && sig.innerHTML !== original)) {
+      sigUndo = null;
+      if (removed || chosen || (sig && sig.innerHTML !== original)) {
         original = null;
       } else {
         if (sig) sig.remove();
         original = null;
-        if (html !== null) addSignature(html);
+        if (html !== null) addSignature(html, key);
       }
       ensureParagraph();
       changed();
@@ -893,16 +965,18 @@
     // none), and the quote (or null for none). The body is hostile input, as a
     // paste: it goes through the same clean step. A signature of the account
     // does not come after this.
-    openDraft(body, sig, head, quoteHtml, forward, open) {
+    openDraft(body, sig, key, head, quoteHtml, forward, open) {
       doc.replaceChildren();
       saved = null;
       original = null;
       settled = true;
       removed = false;
+      chosen = false;
+      sigUndo = null;
       quoteSettled = true;
       const parsed = parse(blocks(clean(parse(body)).childNodes, false, false));
       doc.append(...parsed.childNodes);
-      if (sig !== null) addSignature(sig);
+      if (sig !== null) addSignature(sig, key);
       if (head !== null) {
         addQuote(head, quoteHtml, forward);
         quote().toggleAttribute('data-open', open);
@@ -911,14 +985,16 @@
       changed();
     },
     // An empty document, with the signature if `html` is not null.
-    reset(html) {
+    reset(html, key) {
       doc.replaceChildren();
       settled = false;
       removed = false;
+      chosen = false;
+      sigUndo = null;
       quoteSettled = false;
       original = null;
       saved = null;
-      if (html !== null) this.setSignature(html);
+      if (html !== null) this.setSignature(html, key);
       ensureParagraph();
       changed();
     },
