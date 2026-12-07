@@ -13,7 +13,7 @@
 - `⌘A` selects the loaded rows only, not each thread of the view in Gmail.
 - Fax does not change or delete Gmail filters. It creates a Gmail filter only for the sender of a smart filter (`⌘⇧G`).
 - Fax has no label settings of Gmail web: "Show in label list", "Show in message list", and "Show if unread". It creates each label as shown. Gmail web collapses nested labels. Fax always shows them open.
-- Fax does not show a preview of an attachment in the app. It does not attach a file as a Google Drive link.
+- Fax shows an attachment only in the Quick Look panel of macOS, not in the app. It does not attach a file as a Google Drive link.
 - A pasted file or a pasted image does not attach. Drop it, or use the paperclip.
 - A `cid:` image that loads after the answer opened is not in its quote.
 - An attachment of a forward that did not load has no retry. Remove it, or forward again.
