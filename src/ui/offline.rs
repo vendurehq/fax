@@ -17,7 +17,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 
 use super::actions::{in_view, undo_of};
-use super::{Fax, bulk, icon};
+use super::{Fax, ThreadMeta, bulk, icon};
 use crate::gmail::{Fetched, Gmail, INBOX, Op, TRASH, Thread, ThreadRef};
 use crate::mail_store::{self, Queued};
 use crate::net;
@@ -96,6 +96,28 @@ fn apply_labels(labels: &mut [(String, Vec<String>)], op: &Op) {
         ids.extend(add.iter().cloned());
         ids.sort();
         ids.dedup();
+    }
+}
+
+/// The request puts the label INBOX on a thread or a message.
+fn adds_inbox(op: &Op) -> bool {
+    match op {
+        Op::Labels { add, .. } | Op::Message { add, .. } => add.iter().any(|label| label == INBOX),
+        Op::Trash | Op::Untrash => false,
+    }
+}
+
+/// What a sign-out would drop, for the first click: "2 changes not in Gmail yet",
+/// "1 message not sent" or both counts.
+fn waiting_text(changes_count: usize, messages_count: usize) -> String {
+    match (changes_count, messages_count) {
+        (_, 0) => format!("{} not in Gmail yet", changes(changes_count)),
+        (0, _) => format!("{} not sent", super::outbox::messages(messages_count)),
+        _ => format!(
+            "{} and {} not in Gmail yet",
+            changes(changes_count),
+            super::outbox::messages(messages_count)
+        ),
     }
 }
 
@@ -260,6 +282,23 @@ impl Fax {
         self.keep_outbox();
     }
 
+    /// The changes in the queue and the messages in the outbox that a sign-out would drop.
+    fn waiting(&self) -> (usize, usize) {
+        if self.gmail.is_some() {
+            (self.offline.queue.len(), self.unsent.list.len())
+        } else {
+            (mail_store::queued_in_file(), mail_store::unsent_in_file())
+        }
+    }
+
+    /// The warning that a click to drop the queue shows in a dialog, while its second
+    /// click can come. `None` when no warning shows.
+    pub(super) fn drop_warning(&self) -> Option<String> {
+        self.offline.warned?;
+        let (changes_count, messages_count) = self.waiting();
+        Some(format!("{}. Import again to drop them.", waiting_text(changes_count, messages_count)))
+    }
+
     /// Give the threads the changes of the queue. A thread that a queued change took out
     /// of the open view leaves the list.
     pub(super) fn overlay(&mut self, threads: Vec<Thread>) -> Vec<Thread> {
@@ -281,7 +320,60 @@ impl Fax {
                 self.stow(thread, meta);
             }
         }
+        self.list_moved_in(&mut shown);
         shown
+    }
+
+    /// Show in the inbox list each thread that a queued action moves there. Gmail does
+    /// not list it until it has the change, and a sync would remove it. The thread goes
+    /// above the first thread with an older newest message, as `put_back` does.
+    fn list_moved_in(&mut self, shown: &mut Vec<Thread>) {
+        if self.loaded != INBOX {
+            return;
+        }
+        let account = self.offline.account.clone();
+        let mut moved: Vec<String> = Vec::new();
+        for queued in self.offline.queue.iter().filter(|queued| queued.ops.iter().any(adds_inbox)) {
+            if !moved.contains(&queued.thread) && !self.listed.iter().any(|r| r.id == queued.thread) {
+                moved.push(queued.thread.clone());
+            }
+        }
+        for id in moved {
+            let (mut thread, meta) = match self.store.get(&id) {
+                Some(stored) => (stored.thread.clone(), ThreadMeta { history_id: stored.meta.history_id.clone(), bodies: stored.meta.bodies }),
+                None => {
+                    let r = ThreadRef { id: id.clone(), history_id: String::new() };
+                    let Some((thread, history_id)) = self.local.store.heads(&account, &[r]).pop() else {
+                        continue;
+                    };
+                    (thread, ThreadMeta { history_id, bodies: false })
+                }
+            };
+            self.offline.overlay_one(&mut thread);
+            if !in_view(&thread, &self.loaded) {
+                continue;
+            }
+            self.store.remove(&id);
+            let date = thread.last().date;
+            let older = shown.iter().position(|t| t.last().date < date);
+            let at = older
+                .and_then(|older| self.listed.iter().position(|r| r.id == shown[older].id))
+                .unwrap_or(self.listed.len());
+            self.listed.insert(at, ThreadRef { id: id.clone(), history_id: meta.history_id.clone() });
+            self.meta.insert(id, meta);
+            shown.insert(older.unwrap_or(shown.len()), thread);
+        }
+    }
+
+    /// A thread of the open view that does not belong there any more leaves it, into the
+    /// store: the undo or the refusal of a queued move to the inbox.
+    pub(super) fn leave_view(&mut self, id: &str) {
+        if self.threads.iter().any(|t| t.id == id && !in_view(t, &self.loaded)) {
+            self.take_out(id);
+            if self.selected.as_deref() == Some(id) {
+                self.selected = None;
+            }
+        }
     }
 
     /// A click that would drop the queue and the outbox: sign-out, or "Clear local
@@ -289,11 +381,7 @@ impl Fax {
     /// so, in the status line and in the lines of the sidebar. True when the click can
     /// go on.
     pub(super) fn confirm_drop(&mut self, cx: &mut Context<Self>) -> bool {
-        let (changes_count, messages_count) = if self.gmail.is_some() {
-            (self.offline.queue.len(), self.unsent.list.len())
-        } else {
-            (mail_store::queued_in_file(), mail_store::unsent_in_file())
-        };
+        let (changes_count, messages_count) = self.waiting();
         let count = changes_count + messages_count;
         if count == 0 || self.offline.warned == Some(count) {
             self.offline.warned = None;
@@ -302,15 +390,7 @@ impl Fax {
         }
         self.offline.warned = Some(count);
         // The count comes first: the status line cuts a long text.
-        let text = match (changes_count, messages_count) {
-            (_, 0) => format!("{} not in Gmail yet. Click again to drop them", changes(changes_count)),
-            (0, _) => format!("{} not sent. Click again to drop them", super::outbox::messages(messages_count)),
-            _ => format!(
-                "{} and {} not in Gmail yet. Click again to drop them",
-                changes(changes_count),
-                super::outbox::messages(messages_count)
-            ),
-        };
+        let text = format!("{}. Click again to drop them", waiting_text(changes_count, messages_count));
         self.set_status(text.clone(), cx);
         self.offline.warning = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WARNING_TIME).await;
@@ -446,6 +526,7 @@ impl Fax {
                 self.removed.lock().unwrap().remove(id);
             }
             self.edit(id, &undo);
+            self.leave_view(id);
             self.put_back(id, cx);
         }
         self.offline.report.failed += 1;
@@ -721,6 +802,97 @@ mod tests {
         });
     }
 
+    /// The thread "z" is in All Mail, with no label. It is not in the inbox list of Gmail.
+    fn all_mail_with_z(fax: &mut Fax, cx: &mut gpui_kit::Context<Fax>) {
+        fax.set_view(super::super::View::All, cx);
+        let mut z = fetched("z", "1", true);
+        z.thread.messages[0].label_ids.clear();
+        let all = vec![fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true), z];
+        fax.set_listed(refs(&["a", "b", "c", "z"]), all, cx);
+    }
+
+    /// The list of the inbox as a sync gives it: Gmail does not have the move yet.
+    fn sync_inbox(fax: &mut Fax, cx: &mut gpui_kit::Context<Fax>) {
+        let gmail = vec![fetched("a", "1", true), fetched("b", "1", true), fetched("c", "1", true)];
+        fax.set_listed(refs(&["a", "b", "c"]), gmail, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_queued_move_to_inbox_shows_in_the_inbox_and_a_sync_keeps_it(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, window, cx| {
+            all_mail_with_z(fax, cx);
+            act_offline(fax, "z", Kind::MoveToInbox, window, cx);
+            assert_eq!(queued(fax).len(), 1);
+            // The inbox shows the thread at once, in the place of its date.
+            fax.set_view(super::super::View::Inbox, cx);
+            assert_eq!(ids(fax), ["a", "b", "c", "z"]);
+            assert!(fax.listed.iter().any(|r| r.id == "z"));
+            // A sync lists the inbox without it. It stays while its row is in the queue.
+            sync_inbox(fax, cx);
+            assert_eq!(ids(fax), ["a", "b", "c", "z"]);
+            assert!(fax.threads[3].has_label(INBOX));
+            // A thread that a sync lists again does not show twice.
+            fax.set_listed(refs(&["a", "z", "b", "c"]), Vec::new(), cx);
+            assert_eq!(ids(fax).iter().filter(|id| *id == "z").count(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_queued_move_to_inbox_shows_after_a_restart(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, window, cx| {
+            all_mail_with_z(fax, cx);
+            act_offline(fax, "z", Kind::MoveToInbox, window, cx);
+            // A restart: the app has no data of "z" in memory, only the stored headers.
+            let mut z = fetched("z", "1", true).thread;
+            z.messages[0].label_ids.clear();
+            fax.local.store.put(ME, &[(&z, "1")]);
+            fax.store.clear();
+            fax.lists.clear();
+            fax.offline = super::Offline::default();
+            fax.set_view(super::super::View::Inbox, cx);
+            sync_inbox(fax, cx);
+            fax.load_queue(cx);
+            assert_eq!(ids(fax), ["a", "b", "c", "z"]);
+            assert!(fax.threads[3].has_label(INBOX));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn undo_of_a_queued_move_to_inbox_takes_the_thread_out_of_the_inbox(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, window, cx| {
+            all_mail_with_z(fax, cx);
+            act_offline(fax, "z", Kind::MoveToInbox, window, cx);
+            fax.set_view(super::super::View::Inbox, cx);
+            sync_inbox(fax, cx);
+            assert_eq!(ids(fax), ["a", "b", "c", "z"]);
+            fax.undo(window, cx);
+            assert!(queued(fax).is_empty());
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+            assert!(!fax.listed.iter().any(|r| r.id == "z"));
+            sync_inbox(fax, cx);
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_move_to_inbox_leaves_the_inbox(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, window, cx| {
+            all_mail_with_z(fax, cx);
+            act_offline(fax, "z", Kind::MoveToInbox, window, cx);
+            fax.set_view(super::super::View::Inbox, cx);
+            assert_eq!(ids(fax), ["a", "b", "c", "z"]);
+            let session = fax.gmail.clone().unwrap();
+            let z = fax.next_queued(&session).unwrap();
+            let refused = net::Unsure("HTTP 503".into()).into();
+            assert!(fax.replayed(&session, z, Err(refused), cx));
+            assert_eq!(ids(fax), ["a", "b", "c"]);
+        });
+    }
+
     #[gpui_kit::test]
     fn a_bulk_action_without_a_connection_waits_and_undo_takes_it_out(cx: &mut TestAppContext) {
         let (window, fax) = signed_in(cx, true);
@@ -836,6 +1008,69 @@ mod tests {
             // Signed out, no file of the user has a queue in a test build.
             assert!(fax.confirm_drop(cx));
             fax.gmail = Some(Arc::new(Gmail::offline()));
+        });
+    }
+
+    /// The id of a Google client, put together at run time: the source has no client ID.
+    fn other_id() -> String {
+        format!("210987654321-other.{}", ["apps", "googleusercontent", "com"].join("."))
+    }
+
+    fn import_other(fax: &mut Fax, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Fax>) {
+        let text = format!(
+            r#"{{ "version": 1, "google_client": {{ "id": "{}", "secret": "demo-secret-0000" }} }}"#,
+            other_id()
+        );
+        fax.import_text(&text, window, cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_import_that_changes_the_client_needs_a_second_import_while_changes_wait(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, false);
+        with(cx, window, &fax, |fax, window, cx| {
+            act_offline(fax, "b", Kind::Archive, window, cx);
+            import_other(fax, window, cx);
+        });
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert_eq!(fax.status, "1 change not in Gmail yet. Click again to drop them");
+            assert_eq!(fax.offline.warned, Some(1));
+            assert!(fax.setup_file_is_open(), "the dialog stays");
+            assert_eq!(fax.drop_warning().as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
+            assert_eq!(queued(fax).len(), 1);
+        });
+        // The second import goes on. A test build writes no configuration, so it stops
+        // at the error of the save, after the warning.
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert_eq!(fax.offline.warned, None);
+            assert!(fax.setup_file_is_open());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_import_without_a_new_client_or_without_waiting_changes_needs_no_warning(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, false);
+        // The same client: no sign-out, so no warning, also while changes wait.
+        with(cx, window, &fax, |fax, window, cx| {
+            let mut config = crate::ui::test_support::config();
+            config.google_client_id = other_id();
+            fax.config = Ok(config);
+            act_offline(fax, "b", Kind::Archive, window, cx);
+            import_other(fax, window, cx);
+        });
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert!(fax.status.is_empty(), "{}", fax.status);
+            assert_eq!(fax.offline.warned, None);
+        });
+        // A new client without waiting changes: no warning either.
+        let (window, fax) = signed_in(cx, false);
+        with(cx, window, &fax, import_other);
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert!(fax.status.is_empty(), "{}", fax.status);
+            assert_eq!(fax.offline.warned, None);
         });
     }
 

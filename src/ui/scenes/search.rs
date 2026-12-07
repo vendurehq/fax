@@ -40,7 +40,7 @@ impl Act for Older {
 }
 
 /// Scroll the list to its end.
-struct ListEnd;
+pub(super) struct ListEnd;
 
 impl Act for ListEnd {
     fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
