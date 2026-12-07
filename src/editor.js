@@ -698,9 +698,10 @@
 
   // ---- keys ----
 
-  // The app takes cmd-enter and cmd-shift-s before the page. The app has no
-  // Edit menu, so WebKit gets no copy:, paste: or undo: from a menu. The
-  // script does these commands itself.
+  // The app takes cmd-enter and cmd-shift-s before the page. The Edit menu
+  // of the app takes cmd-a, cmd-c, cmd-x, cmd-v and cmd-z before the page,
+  // and WebKit does them. The script does these commands itself for a key
+  // that gets to the page.
   function onKey(e) {
     lastKey = { key: e.key, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey };
     const cmd = e.metaKey;
@@ -743,6 +744,23 @@
       if (el && el.closest('li')) document.execCommand(e.shiftKey ? 'outdent' : 'indent');
       else post({ t: 'tab', delta: e.shiftKey ? -1 : 1 });
     }
+  }
+
+  // Select All fires `selectstart` on the document. WebKit selects nothing
+  // when a closed quote is at the end: its visible bar cannot hold the end
+  // of a selection. Then select up to the quote. A drag with the mouse can
+  // also start on the document, so a pressed button keeps WebKit's way.
+  let pointer = false;
+  function onSelectStart(e) {
+    const quote = doc.querySelector('[data-fax-quote]:not([data-open])');
+    if (e.target !== doc || pointer || !quote) return;
+    e.preventDefault();
+    const range = document.createRange();
+    range.setStart(doc, 0);
+    range.setEndBefore(quote);
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
   }
 
   // A signature that the user emptied goes away, as after cmd-shift-s.
@@ -885,6 +903,9 @@
     doc.addEventListener('beforeinput', onBeforeInput);
     doc.addEventListener('input', onInput);
     doc.addEventListener('mousedown', onMouseDown);
+    doc.addEventListener('selectstart', onSelectStart);
+    document.addEventListener('mousedown', () => { pointer = true; });
+    document.addEventListener('mouseup', () => { pointer = false; });
     doc.addEventListener('paste', (e) => onTransfer(e.clipboardData, e));
     doc.addEventListener('drop', (e) => onTransfer(e.dataTransfer, e));
     doc.addEventListener('focus', () => post({ t: 'focus', on: true }));
