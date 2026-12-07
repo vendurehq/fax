@@ -101,6 +101,9 @@ impl std::error::Error for Limited {}
 /// Counts of the requests of one sync or thread load, for the line on stderr.
 #[derive(Default)]
 pub struct Tally {
+    /// The requests go to the Calendar API, not to Gmail. It names the service in the
+    /// line of a rate limit.
+    calendar: bool,
     requests: AtomicU32,
     retries: AtomicU32,
     retry_wait: AtomicU64,
@@ -108,6 +111,18 @@ pub struct Tally {
 }
 
 impl Tally {
+    /// The counts of requests to the Calendar API.
+    pub fn calendar() -> Self {
+        Self { calendar: true, ..Self::default() }
+    }
+
+    /// The line on stderr for a rate limit. It has the status, the reason, the
+    /// `Retry-After` and the wait mode only.
+    fn limit_line(&self, status: u16, reason: &str, after: &str, wait: Wait) -> String {
+        let service = if self.calendar { "calendar" } else { "gmail" };
+        format!("fax: {service} limit: HTTP {status} {reason} retry_after={after} mode={wait:?}")
+    }
+
     /// A retry that waits for `wait`.
     pub fn retry(&self, wait: Duration) {
         self.retries.fetch_add(1, Ordering::Relaxed);
@@ -297,10 +312,7 @@ fn retry(
             let after = reply
                 .retry_after
                 .map_or("none".into(), |after| format!("{}s", after.as_secs()));
-            eprintln!(
-                "fax: gmail limit: HTTP {} {reason} retry_after={after} mode={wait:?}",
-                reply.status
-            );
+            eprintln!("{}", tally.limit_line(reply.status, &reason, &after, wait));
             if wait == Wait::Shown {
                 return Err(Limited(reply.retry_after).into());
             }
@@ -828,6 +840,19 @@ mod tests {
             |_| Ok(reply_with(200, "{}")),
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_calendar_limit_names_calendar_and_a_gmail_limit_names_gmail() {
+        let line = |tally: Tally| tally.limit_line(429, "rateLimitExceeded", "3s", Wait::Short);
+        assert_eq!(
+            line(Tally::default()),
+            "fax: gmail limit: HTTP 429 rateLimitExceeded retry_after=3s mode=Short"
+        );
+        assert_eq!(
+            line(Tally::calendar()),
+            "fax: calendar limit: HTTP 429 rateLimitExceeded retry_after=3s mode=Short"
+        );
     }
 
     #[test]
