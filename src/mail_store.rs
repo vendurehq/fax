@@ -11,6 +11,10 @@
 //! The file also keeps the offline queue: the changes that the user made while Gmail
 //! was not reachable, in their order (see `ui::offline`). A row has ids, label ids and
 //! a time only. It has no subject, no address and no body.
+//!
+//! The file also keeps the outbox: each message that the user sent while Gmail was
+//! not reachable, as its complete RFC 5322 text with its files and inline images,
+//! until Gmail accepted the send (see `ui::outbox`).
 
 use std::path::{Path, PathBuf};
 
@@ -23,8 +27,9 @@ use crate::gmail::{AttachmentBody, Op, SPAM, TRASH, Thread, ThreadRef};
 /// opened or stored longest ago.
 pub const LIMIT: u64 = 2_000_000_000;
 /// The version of the schema. A file with another version is deleted and built again,
-/// except a file of version 2: version 3 only adds the table `queue`.
-const VERSION: i32 = 3;
+/// except a file of version 2 or 3: version 3 only adds the table `queue`, and
+/// version 4 only adds the table `outbox`.
+const VERSION: i32 = 4;
 /// Eviction runs at most once in this many seconds, and at the start.
 const EVICT_EVERY: i64 = 24 * 60 * 60;
 const FILE: &str = "mail.sqlite";
@@ -98,6 +103,16 @@ const SCHEMA: &str = "
         before TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS queue_account ON queue (account, id);
+    CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account TEXT NOT NULL,
+        draft TEXT,
+        thread TEXT,
+        raw BLOB NOT NULL,
+        queued INTEGER NOT NULL,
+        sending INTEGER NOT NULL,
+        refused TEXT
+    );
 ";
 
 /// The requests of one action on one thread that wait for Gmail. `at` is Unix seconds.
@@ -110,6 +125,24 @@ pub struct Queued {
     /// The label ids of each message of the thread before the action, sorted. Empty
     /// when the app does not know them. Two actions that cancel each other give it back.
     pub before: Vec<(String, Vec<String>)>,
+}
+
+/// A message in the outbox. `at` is Unix seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsent {
+    /// The id of the row. It gives the order.
+    pub id: i64,
+    /// The id of the Gmail draft of the message, when Fax knows it.
+    pub draft: Option<String>,
+    /// The thread of an answer.
+    pub thread: Option<String>,
+    /// The RFC 5322 text with the `X-Fax-Draft` header, the files and the inline images.
+    pub raw: String,
+    pub at: i64,
+    /// A send request started, and Fax does not know if Gmail sent the message.
+    pub sending: bool,
+    /// The error of Gmail for a message that Gmail refused.
+    pub refused: Option<String>,
 }
 
 /// The columns `message`, `method`, `add_labels` and `remove_labels` of `op`.
@@ -244,6 +277,17 @@ pub fn queued_in_file() -> usize {
         .map_or(0, |count| count as usize)
 }
 
+/// The messages in the outbox of the store file of the user, while no store has it
+/// open. It opens the file read-only and does not make a file.
+pub fn unsent_in_file() -> usize {
+    let Some(path) = user_path().filter(|path| path.exists()) else {
+        return 0;
+    };
+    Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| conn.query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get::<_, i64>(0)))
+        .map_or(0, |count| count as usize)
+}
+
 /// Delete the store file of the user while no store has it open: after a sign-out
 /// that kept it, the settings can still clear it.
 pub fn delete_file() -> std::io::Result<()> {
@@ -337,7 +381,7 @@ fn connect(path: &Path) -> Result<Connection> {
         .open(path)?;
     let conn = Connection::open(path)?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 0 && version != VERSION && version != 2 {
+    if !matches!(version, 0 | 2 | 3 | VERSION) {
         return Err(OtherVersion(version).into());
     }
     setup(&conn)?;
@@ -813,6 +857,81 @@ impl MailStore {
         }
     }
 
+    /// Add a message to the end of the outbox of `account`. A message with an id of 0
+    /// gets a new id. The result is the id, or `None` when the store did not write it.
+    pub fn put_unsent(&mut self, account: &str, unsent: &Unsent) -> Option<i64> {
+        let id = (unsent.id != 0).then_some(unsent.id);
+        let result = self.conn.execute(
+            "INSERT INTO outbox (id, account, draft, thread, raw, queued, sending, refused)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                account,
+                unsent.draft,
+                unsent.thread,
+                unsent.raw.as_bytes(),
+                unsent.at,
+                unsent.sending,
+                unsent.refused
+            ],
+        );
+        match result {
+            Ok(_) => Some(self.conn.last_insert_rowid()),
+            Err(error) => {
+                eprintln!("fax: outbox not written: {error}");
+                None
+            }
+        }
+    }
+
+    /// The outbox of `account`, in its order.
+    pub fn unsent(&self, account: &str) -> Vec<Unsent> {
+        self.conn
+            .prepare(
+                "SELECT id, draft, thread, raw, queued, sending, refused
+                 FROM outbox WHERE account = ?1 ORDER BY id",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([account], |row| {
+                        Ok(Unsent {
+                            id: row.get(0)?,
+                            draft: row.get(1)?,
+                            thread: row.get(2)?,
+                            raw: String::from_utf8_lossy(&row.get::<_, Vec<u8>>(3)?).into_owned(),
+                            at: row.get(4)?,
+                            sending: row.get(5)?,
+                            refused: row.get(6)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("fax: outbox not read: {error}");
+                Vec::new()
+            })
+    }
+
+    /// Write the draft id, the send state and the refusal of a message of the outbox.
+    pub fn update_unsent(&mut self, account: &str, unsent: &Unsent) {
+        if let Err(error) = self.conn.execute(
+            "UPDATE outbox SET draft = ?3, sending = ?4, refused = ?5 WHERE account = ?1 AND id = ?2",
+            params![account, unsent.id, unsent.draft, unsent.sending, unsent.refused],
+        ) {
+            eprintln!("fax: outbox not written: {error}");
+        }
+    }
+
+    /// Remove a message from the outbox of `account`.
+    pub fn remove_unsent(&mut self, account: &str, id: i64) {
+        if let Err(error) = self
+            .conn
+            .execute("DELETE FROM outbox WHERE account = ?1 AND id = ?2", params![account, id])
+        {
+            eprintln!("fax: outbox not written: {error}");
+        }
+    }
+
     /// Close the store and delete its files.
     pub fn delete(self) -> std::io::Result<()> {
         let Self { conn, path, .. } = self;
@@ -1196,6 +1315,77 @@ mod tests {
         assert!(store.get(ME, "a").is_some(), "the mail stays");
         assert!(store.enqueue(ME, &queued(1, "a", vec![Op::Trash])));
         assert_eq!(store.queue(ME).len(), 1);
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+    }
+
+    fn unsent(raw: &str) -> Unsent {
+        Unsent {
+            id: 0,
+            draft: None,
+            thread: Some("t1".into()),
+            raw: raw.into(),
+            at: 1_700_000_000,
+            sending: false,
+            refused: None,
+        }
+    }
+
+    #[test]
+    fn the_outbox_keeps_the_whole_message_in_its_order_after_a_restart() {
+        let dir = directory("outbox");
+        let path = dir.join(FILE);
+        let mut store = MailStore::at(path.clone());
+        // The message with a file, as Fax writes it.
+        let raw = "To: ann@example.com\r\nSubject: Plan\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                   --b\r\nContent-Type: text/plain\r\n\r\nHello\r\n--b\r\nContent-Type: image/png\r\n\
+                   Content-Transfer-Encoding: base64\r\n\r\nAQID\r\n--b--\r\n";
+        let first = store.put_unsent(ME, &unsent(raw)).unwrap();
+        let second = store.put_unsent(ME, &unsent("Subject: Two\r\n\r\nText")).unwrap();
+        assert!(first < second);
+        assert!(store.unsent("other@example.com").is_empty());
+        let mut changed = store.unsent(ME)[0].clone();
+        changed.draft = Some("r-1".into());
+        changed.sending = true;
+        changed.refused = Some("HTTP 400".into());
+        store.update_unsent(ME, &changed);
+        drop(store);
+        let mut store = MailStore::at(path.clone());
+        let kept = store.unsent(ME);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0], changed);
+        assert_eq!(kept[0].raw, raw);
+        assert_eq!(kept[1].raw, "Subject: Two\r\n\r\nText");
+        for file in files(&path) {
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
+        store.remove_unsent(ME, first);
+        assert_eq!(store.unsent(ME).len(), 1);
+        // A row with an id keeps it, so that a new store has the same order.
+        let mut fresh = MailStore::memory();
+        assert_eq!(fresh.put_unsent(ME, &Unsent { id: 7, ..unsent("x") }), Some(7));
+        // A test build reads no file of the user.
+        assert_eq!(unsent_in_file(), 0);
+    }
+
+    #[test]
+    fn a_file_of_version_3_gets_the_outbox_and_keeps_its_queue() {
+        let dir = directory("version-3");
+        let path = dir.join(FILE);
+        {
+            let mut store = MailStore::at(path.clone());
+            store.put(ME, &[(&thread("a", "Hello"), "1")]);
+            assert!(store.enqueue(ME, &queued(1, "a", vec![Op::Trash])));
+        }
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE outbox; PRAGMA user_version = 3;")
+            .unwrap();
+        let mut store = MailStore::at(path.clone());
+        assert!(store.get(ME, "a").is_some(), "the mail stays");
+        assert_eq!(store.queue(ME).len(), 1, "the queue stays");
+        assert!(store.put_unsent(ME, &unsent("x")).is_some());
         let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(version, VERSION);
     }
