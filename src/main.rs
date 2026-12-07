@@ -31,6 +31,7 @@ mod recipients;
 mod reply;
 mod schedule;
 mod signature;
+mod signatures;
 mod smart;
 mod setup_file;
 mod smart_log;
