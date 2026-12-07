@@ -748,10 +748,22 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_badge_follows_the_sync_a_read_and_an_archive(cx: &mut TestAppContext) {
+    fn the_badge_follows_the_stored_inbox_a_sync_a_read_and_an_archive(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, false);
         let shown = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).notify.shown);
         assert_eq!(shown(cx), Some(0));
+        with(cx, window, &fax, |fax, _, cx| {
+            let account = "me@example.com";
+            fax.local.store.put_heads(account, &[(&unread("cached"), "1")]);
+            fax.local.store.put_list(
+                account,
+                "INBOX",
+                &[listed_ref("cached", "1"), listed_ref("no-headers", "1")],
+                "10",
+            );
+            fax.show_stored(cx);
+        });
+        assert_eq!(shown(cx), Some(1));
         with(cx, window, &fax, |fax, _, cx| {
             sync(fax, &["n", "m", "a", "b", "c"], &["n", "m"], cx)
         });
