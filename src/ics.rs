@@ -482,7 +482,7 @@ fn text(value: &str) -> String {
 
 /// Text without control characters and direction marks, with one space
 /// between words, at most `MAX_TEXT` characters.
-fn clean(value: &str) -> String {
+pub(crate) fn clean(value: &str) -> String {
     let words: Vec<&str> = value.split_whitespace().collect();
     let joined = words.join(" ");
     let mut out: String = joined

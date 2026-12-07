@@ -6,7 +6,7 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::key_hint;
 use super::{Fax, View, icon, icon_button, with_tip};
 use crate::gmail::{Source, Thread};
 use crate::theme::{self, Palette};
@@ -162,8 +162,7 @@ impl Fax {
             .ml(px(-6.))
             .mr_1()
             .h_7()
-            .pl(px(6.))
-            .pr(px(4.))
+            .px(px(6.))
             .rounded(theme::RADIUS_8)
             .border_1()
             .border_color(p.border)
@@ -177,7 +176,7 @@ impl Fax {
                         .text_size(theme::TEXT_SMALL),
                 ),
             )
-            .child(kbd("Esc", p))
+            .child(key_hint("Esc", p.text_tertiary))
     }
 
     /// The search button of the header, while the field is closed.

@@ -14,7 +14,7 @@ use gpui_kit::component::input::{IndentInline, Input, InputEvent, InputState, Mo
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::{kbd, key_hint};
 use super::local_search::{self, Completion, GMAIL, Hit, Index, Query};
 use super::{Fax, ThreadMeta, View, dot, icon, label_color, pill, short_date};
 use crate::gmail::{Source, Thread, ThreadRef};
@@ -792,7 +792,7 @@ impl Fax {
                                 .text_size(theme::TEXT_REGULAR),
                         ),
                     )
-                    .child(kbd("Esc", p)),
+                    .child(key_hint("Esc", p.text_tertiary)),
             )
             .children(self.palette_tokens(finder, p))
             .children(finder.text.is_empty().then(|| {

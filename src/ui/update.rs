@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::key_hint;
 use super::{Fax, icon, icon_button};
 use crate::config;
 use crate::theme::{self, Palette};
@@ -319,13 +319,13 @@ impl Fax {
                 Some(div().flex().items_center().gap_1().ml(px(-8.)).child(notes()).child(
                     primary("update-install", "Install")
                         .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
-                        .child(kbd("⌘⇧U", p)),
+                        .child(key_hint("⌘⇧U", p.primary_text.opacity(0.7))),
                 )),
             ),
             State::Available { install: Err(reason), .. } => (
                 format!("Fax {} is available", update.version),
                 reason.to_string(),
-                Some(div().flex().items_center().ml(px(-8.)).child(notes().child(kbd("⌘⇧U", p)))),
+                Some(div().flex().items_center().ml(px(-8.)).child(notes().child(key_hint("⌘⇧U", p.text_tertiary)))),
             ),
             State::Installing(_) => (
                 format!("Installing Fax {}…", update.version),
@@ -338,7 +338,7 @@ impl Fax {
                 Some(div().flex().items_center().child(
                     primary("update-restart", "Restart")
                         .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
-                        .child(kbd("⌘⇧U", p)),
+                        .child(key_hint("⌘⇧U", p.primary_text.opacity(0.7))),
                 )),
             ),
         };
@@ -424,7 +424,7 @@ impl Fax {
                 .hover(|style| style.bg(p.hover))
                 .on_click(cx.listener(|this, _, _, cx| this.check_updates(true, cx)))
                 .child("Check now")
-                .child(kbd("⌘⇧U", p)),
+                .child(key_hint("⌘⇧U", p.text_tertiary)),
         );
         let row = if state.is_empty() { row } else { row.help(state) };
         row.render(p)
