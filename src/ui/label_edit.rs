@@ -14,7 +14,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::{Kind, kbd};
+use super::actions::{Kind, key_hint};
 use super::{Fax, View, dot, icon, icon_button, label_color, primary_button, with_tip};
 use crate::gmail::{Gmail, Label, Op, Source};
 use crate::theme::{self, Palette};
@@ -746,7 +746,7 @@ impl Fax {
                     .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
                     .on_click(cx.listener(|this, _, window, cx| this.close_label_dialog(window, cx)))
                     .child("Cancel")
-                    .child(kbd("Esc", p)),
+                    .child(key_hint("Esc", p.text_tertiary)),
             )
             .child(
                 confirm

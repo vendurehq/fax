@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::{kbd, key_hint};
 use super::{Fax, icon, primary_button, settings};
 use crate::config::{self, KeySource};
 use crate::setup_file::{self, Client, SetupFile};
@@ -592,7 +592,7 @@ impl Fax {
         };
         let confirm = match action {
             Some(label) => primary_button("setup-file-confirm", label, p)
-                .child(kbd("↵", p).ml(px(6.)))
+                .child(key_hint("↵", p.primary_text.opacity(0.7)).ml(px(6.)))
                 .on_click(cx.listener(|this, _, window, cx| match this.setup.file {
                     Some(Dialog::Export { .. }) => this.save_export(window, cx),
                     _ => this.confirm_import(window, cx),
@@ -624,7 +624,7 @@ impl Fax {
                         .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
                         .on_click(cx.listener(|this, _, window, cx| this.close_setup_file(window, cx)))
                         .child("Cancel")
-                        .child(kbd("Esc", p)),
+                        .child(key_hint("Esc", p.text_tertiary)),
                 )
             })
             .child(confirm);
@@ -694,7 +694,7 @@ pub(super) fn button(
         .cursor_pointer()
         .hover(|style| style.bg(p.hover))
         .child(label)
-        .children(key.map(|key| kbd(key, p)))
+        .children(key.map(|key| key_hint(key, p.text_tertiary)))
 }
 
 fn checkbox(on: bool, p: Palette) -> Div {

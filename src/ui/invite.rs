@@ -26,7 +26,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::key_hint;
 use super::{Fax, icon, settings};
 use crate::calendar::{self, Event, Failure, Found, Item, Span};
 use crate::{attachments, demo};
@@ -702,10 +702,9 @@ impl Fax {
                                 .id(id)
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap(px(6.))
                                 .h_full()
-                                .pl(px(8.))
-                                .pr(px(4.))
+                                .px(px(8.))
                                 .when(index > 0, |segment| segment.border_l_1().border_color(p.border_strong))
                                 .when(on, |segment| segment.bg(p.selected))
                                 .text_color(if on { p.text } else { p.text_secondary })
@@ -713,7 +712,7 @@ impl Fax {
                                 .cursor_pointer()
                                 .when(!on && !busy, |segment| segment.hover(|style| style.bg(p.hover).text_color(p.text)))
                                 .child(text)
-                                .child(kbd(key, p))
+                                .child(key_hint(key, p.text_tertiary))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.answer_invite(answer, window, cx);
                                 }))
@@ -728,8 +727,7 @@ impl Fax {
                             .items_center()
                             .gap_2()
                             .h_7()
-                            .pl_2()
-                            .pr(px(5.))
+                            .px(px(8.))
                             .rounded(theme::RADIUS_8)
                             .text_color(p.text_secondary)
                             .font_weight(theme::WEIGHT_MEDIUM)
@@ -737,7 +735,7 @@ impl Fax {
                             .when(!busy, |button| button.hover(|style| style.bg(p.hover).text_color(p.text)))
                             .child(icon("message-square-text", p.text_tertiary))
                             .child(text)
-                            .child(kbd("⇧C", p))
+                            .child(key_hint("⇧C", p.text_tertiary))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_invite_note(window, cx);
                             })),

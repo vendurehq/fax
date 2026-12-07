@@ -13,7 +13,7 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::{Reopen, kbd};
+use super::actions::{Reopen, key_hint};
 use super::later::{self, Picker};
 use super::{Fax, View, drafts, empty_state, icon};
 use crate::compose::Outgoing;
@@ -597,7 +597,7 @@ impl Fax {
                 .cursor_pointer()
                 .hover(|style| style.bg(p.hover))
                 .child(label)
-                .child(kbd(key, p))
+                .child(key_hint(key, p.text_tertiary))
         };
         let (open, time, now, cancel) = (draft.clone(), draft.clone(), draft.clone(), draft);
         div()
@@ -665,7 +665,7 @@ impl Fax {
         };
         let (to, subject) = self.subject(&entry.draft);
         let draft = entry.draft.clone();
-        let button = |id: &'static str, label: &'static str, key: &'static str| {
+        let button = |id: &'static str, label: &'static str, key: &'static str, hint: Hsla| {
             div()
                 .id(id)
                 .flex()
@@ -677,7 +677,7 @@ impl Fax {
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .cursor_pointer()
                 .child(label)
-                .child(kbd(key, p))
+                .child(key_hint(key, hint))
         };
         let (keep, time, now) = (draft.clone(), draft.clone(), draft);
         let dialog = div()
@@ -716,13 +716,13 @@ impl Fax {
                     .justify_end()
                     .gap_2()
                     .child(
-                        button("late-keep", "Keep as draft", "D")
+                        button("late-keep", "Keep as draft", "D", p.text_tertiary)
                             .text_color(p.text_secondary)
                             .hover(|style| style.bg(p.hover))
                             .on_click(cx.listener(move |this, _, _, cx| this.keep_as_draft(keep.clone(), cx))),
                     )
                     .child(
-                        button("late-time", "Change time", "T")
+                        button("late-time", "Change time", "T", p.text_tertiary)
                             .border_1()
                             .border_color(p.control_border)
                             .hover(|style| style.bg(p.hover))
@@ -731,7 +731,7 @@ impl Fax {
                             })),
                     )
                     .child(
-                        button("late-send", "Send now", "S")
+                        button("late-send", "Send now", "S", p.primary_text.opacity(0.7))
                             .bg(p.primary)
                             .text_color(p.primary_text)
                             .shadow(p.control_shadow())
