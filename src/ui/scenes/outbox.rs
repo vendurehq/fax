@@ -24,6 +24,19 @@ impl Act for Waiting {
     }
 }
 
+/// The first message was open in the composer, and the composer closed before a draft
+/// save worked, as after a quit.
+struct EditedBefore;
+
+impl Act for EditedBefore {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        if let Some(first) = fax.unsent.list.first_mut() {
+            first.edited = true;
+        }
+        cx.notify();
+    }
+}
+
 /// The connection is back: Gmail refuses the first message, and the connection breaks
 /// before the second one.
 struct Refused;
@@ -85,8 +98,13 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "outbox-edit",
-        about: "Enter in the list: the highlighted message leaves the outbox and opens in the composer, with its file",
+        about: "Enter in the list: the highlighted message opens in the composer, with its file, and leaves the outbox after its draft save",
         steps: &[Do(&Waiting), Press("shift-o"), Press("enter")],
+    },
+    Scene {
+        name: "outbox-edited",
+        about: "A message that was opened to edit and not saved: it stays in the list, not sent, with Edit, and the other one still waits",
+        steps: &[Do(&Waiting), Do(&EditedBefore), Press("shift-o")],
     },
     Scene {
         name: "outbox-sign-out",

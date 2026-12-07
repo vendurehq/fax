@@ -111,7 +111,8 @@ const SCHEMA: &str = "
         raw BLOB NOT NULL,
         queued INTEGER NOT NULL,
         sending INTEGER NOT NULL,
-        refused TEXT
+        refused TEXT,
+        edited INTEGER NOT NULL DEFAULT 0
     );
 ";
 
@@ -143,6 +144,9 @@ pub struct Unsent {
     pub sending: bool,
     /// The error of Gmail for a message that Gmail refused.
     pub refused: Option<String>,
+    /// The user took the message back to the composer. It is not sent until a draft
+    /// save of the composer removes it.
+    pub edited: bool,
 }
 
 /// The columns `message`, `method`, `add_labels` and `remove_labels` of `op`.
@@ -862,8 +866,8 @@ impl MailStore {
     pub fn put_unsent(&mut self, account: &str, unsent: &Unsent) -> Option<i64> {
         let id = (unsent.id != 0).then_some(unsent.id);
         let result = self.conn.execute(
-            "INSERT INTO outbox (id, account, draft, thread, raw, queued, sending, refused)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO outbox (id, account, draft, thread, raw, queued, sending, refused, edited)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id,
                 account,
@@ -872,7 +876,8 @@ impl MailStore {
                 unsent.raw.as_bytes(),
                 unsent.at,
                 unsent.sending,
-                unsent.refused
+                unsent.refused,
+                unsent.edited
             ],
         );
         match result {
@@ -888,7 +893,7 @@ impl MailStore {
     pub fn unsent(&self, account: &str) -> Vec<Unsent> {
         self.conn
             .prepare(
-                "SELECT id, draft, thread, raw, queued, sending, refused
+                "SELECT id, draft, thread, raw, queued, sending, refused, edited
                  FROM outbox WHERE account = ?1 ORDER BY id",
             )
             .and_then(|mut query| {
@@ -902,6 +907,7 @@ impl MailStore {
                             at: row.get(4)?,
                             sending: row.get(5)?,
                             refused: row.get(6)?,
+                            edited: row.get(7)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()
@@ -912,11 +918,12 @@ impl MailStore {
             })
     }
 
-    /// Write the draft id, the send state and the refusal of a message of the outbox.
+    /// Write the draft id, the send state, the refusal and the edit mark of a message of
+    /// the outbox.
     pub fn update_unsent(&mut self, account: &str, unsent: &Unsent) {
         if let Err(error) = self.conn.execute(
-            "UPDATE outbox SET draft = ?3, sending = ?4, refused = ?5 WHERE account = ?1 AND id = ?2",
-            params![account, unsent.id, unsent.draft, unsent.sending, unsent.refused],
+            "UPDATE outbox SET draft = ?3, sending = ?4, refused = ?5, edited = ?6 WHERE account = ?1 AND id = ?2",
+            params![account, unsent.id, unsent.draft, unsent.sending, unsent.refused, unsent.edited],
         ) {
             eprintln!("fax: outbox not written: {error}");
         }
@@ -1328,6 +1335,7 @@ mod tests {
             at: 1_700_000_000,
             sending: false,
             refused: None,
+            edited: false,
         }
     }
 
@@ -1348,6 +1356,7 @@ mod tests {
         changed.draft = Some("r-1".into());
         changed.sending = true;
         changed.refused = Some("HTTP 400".into());
+        changed.edited = true;
         store.update_unsent(ME, &changed);
         drop(store);
         let mut store = MailStore::at(path.clone());

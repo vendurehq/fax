@@ -17,8 +17,10 @@
 //! then means that Gmail sent it. This is the rule of scheduled send.
 //!
 //! A message that Gmail refused stays in the outbox, is not sent again, and shows
-//! its error. `⇧O` lists the messages. Enter or Edit takes a message out of the
-//! outbox and opens it in the composer.
+//! its error. `⇧O` lists the messages. Enter or Edit opens a message in the composer
+//! and marks it as edited: it is not sent from the outbox again. It leaves the outbox
+//! when the composer saved it as a draft, sent it, or discarded it. Until then, also
+//! after a close or a quit, it stays in the outbox.
 
 use std::sync::Arc;
 
@@ -50,6 +52,8 @@ pub(super) struct Outbox {
     pub(super) sending: bool,
     /// The id of the message whose requests go now.
     flight: Option<i64>,
+    /// The message that is open in the composer, and the job of that composer.
+    editing: Option<(i64, u64)>,
     /// The highlighted row of the list (`⇧O`), while it is open.
     pub(super) view: Option<usize>,
     report: Report,
@@ -168,6 +172,12 @@ pub(super) fn waits(error: &anyhow::Error, draft: bool) -> Option<bool> {
     }
 }
 
+/// The outbox sends this message: Gmail did not refuse it, and the user did not take
+/// it back to edit it.
+fn due(unsent: &Unsent) -> bool {
+    unsent.refused.is_none() && !unsent.edited
+}
+
 /// "1 message" or "3 messages".
 pub(super) fn messages(count: usize) -> String {
     if count == 1 { "1 message".into() } else { format!("{count} messages") }
@@ -206,6 +216,7 @@ impl Fax {
             at: mail_store::now(),
             sending,
             refused: None,
+            edited: false,
         };
         let account = self.unsent.account.clone();
         let Some(id) = self.local.store.put_unsent(&account, &unsent) else {
@@ -245,7 +256,7 @@ impl Fax {
     /// Send the outbox to Gmail, one message after the other. Demo mode sends nothing.
     pub(super) fn send_outbox(&mut self, cx: &mut Context<Self>) {
         self.load_outbox();
-        let due = self.unsent.list.iter().any(|unsent| unsent.refused.is_none());
+        let due = self.unsent.list.iter().any(due);
         if self.unsent.sending || !due {
             return;
         }
@@ -282,14 +293,14 @@ impl Fax {
         .detach();
     }
 
-    /// The first message of the outbox that Gmail did not refuse, as it was before
-    /// this try, while the session is the one of the send. The store marks it as
+    /// The first message of the outbox that Gmail did not refuse and the user did not
+    /// edit, as it was before this try, while the session is the one of the send. The store marks it as
     /// sending before its requests go.
     pub(super) fn next_unsent(&mut self, session: &Arc<Gmail>) -> Option<Unsent> {
         if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
             return None;
         }
-        let unsent = self.unsent.list.iter_mut().find(|unsent| unsent.refused.is_none())?;
+        let unsent = self.unsent.list.iter_mut().find(|unsent| due(unsent))?;
         let before = unsent.clone();
         unsent.sending = true;
         self.unsent.flight = Some(before.id);
@@ -410,8 +421,9 @@ impl Fax {
         cx.notify();
     }
 
-    /// Take a message out of the outbox and open it in the composer, with its draft.
-    /// It is not sent. Not while its requests go.
+    /// Open a message of the outbox in the composer, with its draft. The message is
+    /// marked as edited, so the outbox does not send it. It stays in the outbox until
+    /// the composer saves, sends or discards it (`edit_done`). Not while its requests go.
     pub(super) fn edit_unsent(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(unsent) = self.unsent.list.get(index).cloned() else {
             return;
@@ -423,10 +435,14 @@ impl Fax {
             return self.set_status("Close the open message first", cx);
         }
         self.unsent.view = None;
-        if !self.open_unsent(&unsent.raw, unsent.draft.clone(), unsent.thread.clone(), window, cx) {
+        let Some(job) = self.open_unsent(&unsent.raw, unsent.draft.clone(), unsent.thread.clone(), window, cx) else {
             return;
+        };
+        if let Some(row) = self.unsent.list.iter_mut().find(|row| row.id == unsent.id) {
+            row.edited = true;
         }
-        self.drop_unsent(unsent.id);
+        self.write_unsent(unsent.id);
+        self.unsent.editing = Some((unsent.id, job));
         if unsent.sending {
             self.set_status(
                 "Gmail may have sent this message. Check the Sent folder before you send it again",
@@ -436,6 +452,21 @@ impl Fax {
         cx.notify();
     }
 
+    /// The message that the job `job` edits is safe: a draft save of its composer
+    /// worked, or the composer sent it, put it into the outbox again, or the user
+    /// discarded it. The message leaves the outbox.
+    pub(super) fn edit_done(&mut self, job: u64) {
+        if let Some((id, _)) = self.unsent.editing.filter(|(_, edits)| *edits == job) {
+            self.unsent.editing = None;
+            self.drop_unsent(id);
+        }
+    }
+
+    /// The message is open in a composer now.
+    fn open_now(&self, id: i64) -> bool {
+        self.unsent.editing.is_some_and(|(edited, job)| edited == id && self.has_job(job))
+    }
+
     /// The line in the sidebar while messages are in the outbox. A click opens the
     /// list. Nothing when the outbox is empty.
     pub(super) fn render_outbox_line(&self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -443,7 +474,7 @@ impl Fax {
         if count == 0 {
             return None;
         }
-        let waiting = self.unsent.list.iter().filter(|unsent| unsent.refused.is_none()).count();
+        let waiting = self.unsent.list.iter().filter(|unsent| due(unsent)).count();
         let refused = count - waiting;
         let verb = if waiting == 1 { "waits" } else { "wait" };
         let warned = self.offline.warned.is_some();
@@ -493,6 +524,8 @@ impl Fax {
             let flight = self.unsent.flight == Some(unsent.id);
             let (name, state, color) = match &unsent.refused {
                 Some(error) => ("mail-warning", format!("Not sent: {error}"), p.destructive_text),
+                None if self.open_now(unsent.id) => ("square-pen", "Open in the composer".to_string(), p.text_secondary),
+                None if unsent.edited => ("square-pen", "Not sent: opened to edit".to_string(), p.text_secondary),
                 None if flight => ("refresh-cw", "Sending…".to_string(), p.text_secondary),
                 None => ("send-horizontal", "Waits for the connection".to_string(), p.text_secondary),
             };
@@ -698,6 +731,7 @@ mod tests {
             at: 1_700_000_000,
             sending: false,
             refused: None,
+            edited: false,
         }
     }
 
@@ -951,12 +985,16 @@ mod tests {
         cx.read(|cx| assert_eq!(fax.read(cx).unsent.view, Some(0)));
         press(cx, window, "j");
         press(cx, window, "enter");
+        // The message stays in the outbox, marked, until its first save worked.
+        let list = waiting(cx, &fax);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].edited && list[1].edited);
         cx.run_until_parked();
         let (to, _, _) = cx.read(|cx| fax.read(cx).compose.as_ref().unwrap().view.read(cx).recipients(cx));
         assert_eq!(to, ["Ann Lee <ann@example.com>"]);
-        assert_eq!(waiting(cx, &fax).len(), 1);
-        // The message saves as a draft, so it is safe when the composer closes.
+        // The message saved as a draft, so it is safe, and it leaves the outbox.
         assert_eq!(super::super::test_support::demo_drafts(cx, &fax).len(), 1);
+        assert_eq!(waiting(cx, &fax), list[..1]);
         // With a composer open, a message stays in the outbox.
         with(cx, window, &fax, |fax, window, cx| {
             fax.edit_unsent(0, window, cx);
@@ -975,17 +1013,69 @@ mod tests {
     fn a_refused_message_stays_visible_and_opens_again(cx: &mut TestAppContext) {
         let (window, fax) = signed_in(cx);
         with(cx, window, &fax, |fax, window, cx| {
-            add(fax, Some("r-9"), false);
+            add(fax, None, false);
             let session = fax.gmail.clone().unwrap();
             let before = fax.next_unsent(&session).unwrap();
-            let refused = Attempt { draft: Some("r-9".into()), result: Err(anyhow::anyhow!("HTTP 400 invalidArgument")) };
+            // Gmail refused the create of the draft.
+            let refused = Attempt { draft: None, result: Err(anyhow::anyhow!("HTTP 400 invalidArgument")) };
             fax.attempted(&session, before, refused, cx);
             assert!(fax.next_unsent(&session).is_none(), "it is not sent again");
             fax.unsent.flight = None;
             fax.edit_unsent(0, window, cx);
             assert!(fax.compose.is_some());
-            assert!(outbox(fax).is_empty());
         });
+        cx.run_until_parked();
+        assert!(waiting(cx, &fax).is_empty(), "the save took it out of the outbox");
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_without_a_save_keeps_the_message_and_the_outbox_skips_it(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx);
+        with(cx, window, &fax, |fax, _, _| {
+            add(fax, None, false);
+            add(fax, None, false);
+            fax.demo_save_error(Some("HTTP 503 backendError"));
+        });
+        press(cx, window, "shift-o");
+        press(cx, window, "enter");
+        cx.run_until_parked();
+        // The save failed: the message stays, and the outbox sends only the other one.
+        let list = waiting(cx, &fax);
+        assert_eq!(list.len(), 2);
+        assert!(list[0].edited);
+        let next = with(cx, window, &fax, |fax, _, _| {
+            let session = fax.gmail.clone().unwrap();
+            let next = fax.next_unsent(&session).map(|unsent| unsent.id);
+            fax.unsent.flight = None;
+            next
+        });
+        assert_eq!(next, Some(list[1].id));
+        // The composer closes before a save worked: the message stays.
+        press(cx, window, "escape");
+        cx.run_until_parked();
+        assert!(waiting(cx, &fax)[0].edited);
+        // After a quit, the message is still there, and still not sent.
+        let next = with(cx, window, &fax, |fax, _, _| {
+            fax.compose = None;
+            fax.unsent = super::Outbox::default();
+            fax.load_outbox();
+            assert_eq!(outbox(fax).len(), 2);
+            assert!(outbox(fax)[0].edited);
+            let session = fax.gmail.clone().unwrap();
+            let next = fax.next_unsent(&session).map(|unsent| unsent.id);
+            fax.unsent.flight = None;
+            next
+        });
+        assert_eq!(next, Some(list[1].id));
+        // A next edit whose save works takes it out of the outbox.
+        with(cx, window, &fax, |fax, window, cx| {
+            fax.demo_save_error(None);
+            fax.open_outbox(cx);
+            fax.outbox_key("enter", window, cx);
+        });
+        cx.run_until_parked();
+        let ids: Vec<i64> = waiting(cx, &fax).iter().map(|unsent| unsent.id).collect();
+        assert_eq!(ids, [list[1].id]);
     }
 
     #[gpui_kit::test]

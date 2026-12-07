@@ -581,6 +581,8 @@ impl Fax {
             if created {
                 self.load_draft_count(cx);
             }
+            // A message of the outbox is safe in Drafts now.
+            self.edit_done(id);
         }
         // The content that came while the save ran saves next.
         let job = self.drafts.jobs.get_mut(&id).expect("the job is there");
@@ -872,6 +874,7 @@ impl Fax {
                 match result {
                     Ok(Outcome::Done(_)) => {
                         this.drafts.jobs.remove(&id);
+                        this.edit_done(id);
                         if open {
                             this.compose = None;
                         }
@@ -915,6 +918,7 @@ impl Fax {
             return false;
         }
         self.drafts.jobs.remove(&id);
+        self.edit_done(id);
         if let Some(draft) = &draft {
             self.drafts.held.remove(draft);
         }
@@ -941,6 +945,8 @@ impl Fax {
         let Some(id) = self.compose_job() else {
             return;
         };
+        // The user discards a message of the outbox too.
+        self.edit_done(id);
         self.compose = None;
         cx.notify();
         let Some(job) = self.drafts.jobs.get_mut(&id) else {
@@ -1075,7 +1081,8 @@ impl Fax {
     /// A message of the outbox comes back into the composer: the raw message, and
     /// the id of its Gmail draft when Fax knows it. Without an id, the token of the
     /// message finds a draft that a create may have made. The message saves at once,
-    /// so that it is safe in Drafts. False when the composer did not open.
+    /// so that it is safe in Drafts. The result is the job of the composer, or `None`
+    /// when the composer did not open.
     pub(super) fn open_unsent(
         &mut self,
         raw: &str,
@@ -1083,7 +1090,7 @@ impl Fax {
         thread: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         let reference = DraftRef {
             id: draft.clone().unwrap_or_default(),
             message_id: String::new(),
@@ -1094,7 +1101,15 @@ impl Fax {
             draft: draft.is_some().then(|| reference.clone()),
             expect: None,
         };
-        self.show_opened(open_raw(reference, raw), known, false, window, cx)
+        if !self.show_opened(open_raw(reference, raw), known, false, window, cx) {
+            return None;
+        }
+        self.compose_job()
+    }
+
+    /// The job `id` is there: its editor is open, or its last save or send runs.
+    pub(super) fn has_job(&self, id: u64) -> bool {
+        self.drafts.jobs.contains_key(&id)
     }
 
     /// Show an opened draft in the composer. `known` is what Fax knows about its Gmail
@@ -1481,6 +1496,7 @@ impl Fax {
         match result {
             Ok(Outcome::Done(_)) => {
                 self.drafts.jobs.remove(&id);
+                self.edit_done(id);
                 self.set_status("Sent", cx);
                 self.play(super::sound::Sound::Sent);
                 self.show_notice("Message sent".into(), None, cx);
