@@ -21,6 +21,7 @@ use gpui_kit::*;
 use super::actions::kbd;
 use super::{Fax, icon, settings};
 use crate::calendar::{self, Event, Found};
+use crate::attachments;
 use crate::gmail::{Attachment, AttachmentBody, Message, Thread};
 use crate::ics::{self, Answer, Invite, Method};
 use crate::theme::{self, Palette};
@@ -90,17 +91,11 @@ pub(super) fn answering(invite: &Invite, scope: Option<bool>, lookup: Option<&Lo
     })
 }
 
-/// A calendar part of a message.
-fn is_calendar(attachment: &Attachment) -> bool {
-    let name = attachment.name.to_ascii_lowercase();
-    matches!(attachment.mime_type.as_str(), "text/calendar" | "application/ics") || name.ends_with(".ics")
-}
-
 /// The newest message of `thread` with a calendar part, and the part. A
 /// `text/calendar` part comes before an `.ics` file.
 pub(super) fn invite_part(thread: &Thread) -> Option<(&Message, &Attachment)> {
     thread.messages.iter().rev().filter(|m| !m.is_draft()).find_map(|message| {
-        let mut parts = message.attachments.iter().filter(|a| is_calendar(a));
+        let mut parts = message.attachments.iter().filter(|a| attachments::is_calendar(a));
         let first = parts.next()?;
         let part = std::iter::once(first)
             .chain(parts)

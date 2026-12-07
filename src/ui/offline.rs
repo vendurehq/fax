@@ -38,8 +38,9 @@ pub(super) struct Offline {
     pub(super) sending: bool,
     /// The action whose requests go now, and whether the user undid it meanwhile.
     flight: Option<(i64, bool)>,
-    /// The size of the queue when the last click that drops it warned about it.
-    warned: Option<usize>,
+    /// The size of the queue and the outbox when the last click that drops them
+    /// warned about them.
+    pub(super) warned: Option<usize>,
     /// Ends the warning after `WARNING_TIME`.
     warning: Option<Task<()>>,
     report: Report,
@@ -106,13 +107,14 @@ fn changes(count: usize) -> String {
 impl Fax {
     /// The account whose queue the app uses: the account of the session, or of the
     /// stored list that shows before Gmail gives the address.
-    fn queue_account(&self) -> Option<String> {
+    pub(super) fn queue_account(&self) -> Option<String> {
         let account = if self.me.is_empty() { self.local.shown.clone()? } else { self.me.clone() };
         (!account.is_empty()).then_some(account)
     }
 
     /// Load the queue of the account from the store, and show its changes.
     pub(super) fn load_queue(&mut self, cx: &mut Context<Self>) {
+        self.load_outbox();
         let Some(account) = self.queue_account() else {
             return;
         };
@@ -249,11 +251,13 @@ impl Fax {
     }
 
     /// Write the queue into a new store after "Clear local mail". It has no mail content.
+    /// The outbox also stays: its messages are not in Gmail yet.
     pub(super) fn keep_queue(&mut self) {
         let account = self.offline.account.clone();
         for queued in &self.offline.queue {
             self.local.store.enqueue(&account, queued);
         }
+        self.keep_outbox();
     }
 
     /// Give the threads the changes of the queue. A thread that a queued change took out
@@ -280,15 +284,17 @@ impl Fax {
         shown
     }
 
-    /// A click that would drop the queue: sign-out, or "Clear local mail" while signed
-    /// out. When changes wait, the first click only says so, in the status line and in
-    /// the line of the queue. True when the click can go on.
+    /// A click that would drop the queue and the outbox: sign-out, or "Clear local
+    /// mail" while signed out. When changes or messages wait, the first click only says
+    /// so, in the status line and in the lines of the sidebar. True when the click can
+    /// go on.
     pub(super) fn confirm_drop(&mut self, cx: &mut Context<Self>) -> bool {
-        let count = if self.gmail.is_some() {
-            self.offline.queue.len()
+        let (changes_count, messages_count) = if self.gmail.is_some() {
+            (self.offline.queue.len(), self.unsent.list.len())
         } else {
-            mail_store::queued_in_file()
+            (mail_store::queued_in_file(), mail_store::unsent_in_file())
         };
+        let count = changes_count + messages_count;
         if count == 0 || self.offline.warned == Some(count) {
             self.offline.warned = None;
             self.offline.warning = None;
@@ -296,7 +302,15 @@ impl Fax {
         }
         self.offline.warned = Some(count);
         // The count comes first: the status line cuts a long text.
-        let text = format!("{} not in Gmail yet. Click again to drop them", changes(count));
+        let text = match (changes_count, messages_count) {
+            (_, 0) => format!("{} not in Gmail yet. Click again to drop them", changes(changes_count)),
+            (0, _) => format!("{} not sent. Click again to drop them", super::outbox::messages(messages_count)),
+            _ => format!(
+                "{} and {} not in Gmail yet. Click again to drop them",
+                changes(changes_count),
+                super::outbox::messages(messages_count)
+            ),
+        };
         self.set_status(text.clone(), cx);
         self.offline.warning = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(WARNING_TIME).await;
@@ -314,6 +328,7 @@ impl Fax {
 
     /// Send the queue to Gmail, one action after the other. Demo mode sends nothing.
     pub(super) fn replay(&mut self, cx: &mut Context<Self>) {
+        self.send_outbox(cx);
         if self.offline.sending || self.offline.queue.is_empty() {
             return;
         }
@@ -493,7 +508,7 @@ impl Fax {
         if count == 0 {
             return None;
         }
-        let (name, text) = if self.offline.warned == Some(count) {
+        let (name, text) = if self.offline.warned.is_some() {
             ("triangle-alert", format!("Click again to drop {}", changes(count)))
         } else if self.offline.sending {
             ("refresh-cw", format!("Sending {} to Gmail…", changes(count)))
