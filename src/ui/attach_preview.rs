@@ -411,6 +411,7 @@ mod tests {
         let (window, fax) = inbox(cx, true);
         conversation(cx, &fax);
         open(cx, window, "a");
+        press(cx, window, "r");
         let (path, file) = on_disk("plan.pdf");
         let loaded = forwarded("b.pdf", Source::Bytes(Arc::new(b"%PDF".to_vec())));
         cx.update(|cx| {

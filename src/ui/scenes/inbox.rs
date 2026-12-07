@@ -90,12 +90,12 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "thread",
-        about: "An HTML mail open",
+        about: "An HTML mail open, without the reply box",
         steps: &[Open("weekly")],
     },
     Scene {
         name: "thread-text",
-        about: "A plain-text thread with three messages open",
+        about: "A plain-text thread with three messages open, without the reply box",
         steps: &[Open("contract")],
     },
     Scene {

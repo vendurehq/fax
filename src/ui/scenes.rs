@@ -37,6 +37,7 @@ mod outbox;
 mod palette;
 mod profile;
 mod reply;
+mod reply_box;
 mod schedule;
 mod search;
 mod select;
@@ -68,6 +69,7 @@ const FEATURES: &[&[Scene]] = &[
     palette::SCENES,
     profile::SCENES,
     reply::SCENES,
+    reply_box::SCENES,
     schedule::SCENES,
     search::SCENES,
     select::SCENES,
@@ -349,7 +351,30 @@ impl Fax {
                         }
                     }
                     // Outside of a `Fax` update: a key event can update `Fax`.
-                    step => cx.update(|window, cx| play(&this, step, &checks, window, cx))??,
+                    step => {
+                        let closed = this.read_with(cx, |fax, _| !fax.reply_open)?;
+                        let start = Instant::now();
+                        cx.update(|window, cx| play(&this, step, &checks, window, cx))??;
+                        // The reply box opened: the time from the key to a
+                        // painted box with the keys in a ready page.
+                        if closed && view.is_some() && this.read_with(cx, |fax, _| fax.reply_open)? {
+                            while !this.update_in(cx, |fax, window, cx| {
+                                let reply = fax.reply.read(cx);
+                                !reply.loading() && reply.page_focused(window)
+                            })? {
+                                cx.background_executor().timer(FRAME).await;
+                                draw();
+                            }
+                            draw();
+                            let page = this.read_with(cx, |fax, cx| fax.reply.read(cx).load_time())?;
+                            eprintln!(
+                                "{}: reply box ready {} ms after the key, its page ready {} ms after the editor started",
+                                scene.name,
+                                start.elapsed().as_millis(),
+                                page.map_or(0, |time| time.as_millis()),
+                            );
+                        }
+                    }
                 }
                 draw();
             }

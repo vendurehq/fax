@@ -66,6 +66,14 @@ header { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
 .answer a:hover { background: var(--hover); color: var(--secondary); }
 .answer a.edit { width: auto; padding: 0 8px; font-size: 12px; text-decoration: none; }
 .draft { flex: none; color: var(--destructive); font-size: 12px; }
+/* Reply, reply all and forward at the end of the thread. */
+.end { display: flex; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--border); padding-top: 20px; }
+.end a { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: 6px; color: var(--secondary); font-weight: 500;
+  text-decoration: none; }
+.end a:hover { background: var(--hover); color: var(--text); }
+.end svg { width: 14px; height: 14px; fill: none; stroke: var(--tertiary); stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
 .answer svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2;
   stroke-linecap: round; stroke-linejoin: round; }
 .text { font-size: 14px; line-height: 21px; color: var(--secondary); white-space: pre-wrap;
@@ -154,6 +162,9 @@ pub struct Page<'a> {
     pub recipients: &'a HashSet<String>,
     /// HTML mail shows its own colors also on a dark page.
     pub original_colors: bool,
+    /// The page ends with the row that answers the newest message. The row
+    /// does not show while the reply box is open.
+    pub end_row: bool,
 }
 
 /// The link of one row. Gmail ids have letters, digits and dots only, and
@@ -264,28 +275,47 @@ pub fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The answers of a message: the kind of the link, the title and the paths of the
+/// Lucide icon.
+const LINKS: [(&str, &str, &str); 3] = [
+    (
+        "reply",
+        "Reply",
+        r#"<path d="M20 18v-2a4 4 0 0 0-4-4H4"/><path d="m9 17-5-5 5-5"/>"#,
+    ),
+    (
+        "reply-all",
+        "Reply all",
+        r#"<path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/><path d="m7 17-5-5 5-5"/>"#,
+    ),
+    (
+        "forward",
+        "Forward",
+        r#"<path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#,
+    ),
+];
+
+/// The row at the end of the thread: Reply, Reply all and Forward for the newest
+/// message `id`, as links with names. The app takes them as the header links.
+fn end_row(id: &str, token: &str) -> String {
+    let links: String = LINKS
+        .iter()
+        .map(|(kind, title, paths)| {
+            format!(
+                "<a href=\"fax:{}/{kind}/{}\"><svg viewBox=\"0 0 24 24\">{paths}</svg>{title}</a>",
+                escape(token),
+                escape(id)
+            )
+        })
+        .collect();
+    format!("<nav class=\"end\">{links}</nav>")
+}
+
 /// The links of a message header: `fax:<token>/<kind>/<message id>`. As
 /// with the attachment rows, only the links of this page have the token, so
 /// a link or a refresh in the mail cannot open a composer. The app takes the
 /// link with `ui::respond::parse_link`. The paths are the Lucide icons.
 fn answer_links(id: &str, token: &str) -> String {
-    const LINKS: [(&str, &str, &str); 3] = [
-        (
-            "reply",
-            "Reply",
-            r#"<path d="M20 18v-2a4 4 0 0 0-4-4H4"/><path d="m9 17-5-5 5-5"/>"#,
-        ),
-        (
-            "reply-all",
-            "Reply all",
-            r#"<path d="m12 17-5-5 5-5"/><path d="M22 18v-2a4 4 0 0 0-4-4H7"/><path d="m7 17-5-5 5-5"/>"#,
-        ),
-        (
-            "forward",
-            "Forward",
-            r#"<path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>"#,
-        ),
-    ];
     let links: String = LINKS
         .iter()
         .map(|(kind, title, paths)| {
@@ -494,12 +524,15 @@ pub fn document(
         .iter()
         .map(|m| message(m, &date(m.date), page, open(m), closable))
         .collect();
+    // A thread of drafts only has nothing to answer.
+    let last = thread.last();
+    let end = if last.is_draft() || !page.end_row { String::new() } else { end_row(&last.id, page.token) };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
          style-src 'unsafe-inline'; img-src {image_sources}\">\
          <meta name=\"referrer\" content=\"no-referrer\">\
-         <style>{STYLE}</style></head><body{}><main>{messages}</main></body></html>",
+         <style>{STYLE}</style></head><body{}><main>{messages}{end}</main></body></html>",
         if page.original_colors { " class=\"original\"" } else { "" },
     )
 }
@@ -560,6 +593,31 @@ mod tests {
         let page = document(&draft, false, |_| String::new(), &page());
         assert!(page.contains("<div class=\"avatar\">A</div>"), "{page}");
         assert!(page.contains("<div class=\"name\">To Lena Fischer &lt;lena@example.com&gt;</div>"));
+        // A thread of drafts only has no row of answers.
+        assert!(!page.contains("class=\"end\""), "{page}");
+    }
+
+    #[test]
+    fn the_end_of_the_thread_answers_the_newest_message() {
+        let mut mail = thread(None);
+        let mut draft = mail.messages[0].clone();
+        draft.id = "d".into();
+        draft.label_ids = vec![crate::gmail::drafts::DRAFT.into()];
+        mail.messages.push(draft);
+        let page = document(&mail, false, |_| String::new(), &page());
+        let end = &page[page.find("<nav class=\"end\">").expect("an end row")..];
+        // The draft is the last message, but the row answers the newest mail.
+        for (kind, name) in [("reply", "Reply"), ("reply-all", "Reply all"), ("forward", "Forward")] {
+            assert!(end.contains(&format!("href=\"fax:{TOKEN}/{kind}/m\"")), "{end}");
+            assert!(end.contains(&format!("</svg>{name}</a>")), "{end}");
+        }
+        assert!(end.starts_with("<nav class=\"end\">") && end.contains("</nav></main>"));
+    }
+
+    #[test]
+    fn a_page_for_the_open_reply_box_has_no_end_row() {
+        let page = document(&thread(None), false, |_| String::new(), &Page { end_row: false, ..page() });
+        assert!(!page.contains("class=\"end\""), "{page}");
     }
 
     #[test]
@@ -765,6 +823,7 @@ mod tests {
             quotes: Box::leak(Box::default()),
             recipients: Box::leak(Box::default()),
             original_colors: false,
+            end_row: true,
         }
     }
 

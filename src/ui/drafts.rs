@@ -71,6 +71,8 @@ struct Job {
     then: Then,
     /// The message in the Undo Send hold, or whose send after the hold failed.
     held: Option<Held>,
+    /// The reply box sent the message. Undo opens it again in the reply box.
+    reply: bool,
 }
 
 /// A message that Fax holds before it sends it. See `crate::hold`.
@@ -347,6 +349,7 @@ impl Fax {
                 quote: None,
                 then: Then::Nothing,
                 held: None,
+                reply: false,
             },
         );
         id
@@ -768,6 +771,7 @@ impl Fax {
             job.owner = Owner::Closed;
             job.thread = Some(thread.id.clone());
             job.original = Some(thread.last().clone());
+            job.reply = true;
         }
         match at {
             Some(at) => self.schedule_job(id, message, at, cx),
@@ -903,6 +907,7 @@ impl Fax {
                             this.compose = None;
                         }
                         this.set_status("Sent", cx);
+                        this.sent(cx);
                         this.play(super::sound::Sound::Sent);
                         this.load_draft_count(cx);
                         this.sync(cx);
@@ -1212,7 +1217,7 @@ impl Fax {
     /// The draft link of a message in the mail view.
     pub(super) fn draft_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = respond::parse_draft_link(url, &self.files.token) {
-            self.open_draft(None, Some(id), window, cx);
+            self.edit_draft(id, window, cx);
         }
     }
 
@@ -1539,7 +1544,7 @@ impl Fax {
                 self.edit_done(id);
                 self.set_status("Sent", cx);
                 self.play(super::sound::Sound::Sent);
-                self.show_notice("Message sent".into(), None, cx);
+                self.sent(cx);
                 self.load_draft_count(cx);
                 self.sync(cx);
             }
@@ -1582,6 +1587,9 @@ impl Fax {
         if let Some(draft) = &job.autosave.known.draft {
             self.drafts.held.remove(&draft.id);
         }
+        if job.reply && job.thread.is_some() && job.thread == self.selected {
+            return self.undo_into_reply(id, message, window, cx);
+        }
         if self.compose.is_some() {
             // The message stays a draft. The save that runs ends the job.
             if job.saving {
@@ -1623,6 +1631,174 @@ impl Fax {
         view.update(cx, |composer, cx| composer.snapshot(cx));
         self.show_notice("Sending undone".into(), None, cx);
         self.show_draft_state(cx);
+    }
+}
+
+/// The jobs of the reply box on demand (see `reply_box.rs`): its draft in the
+/// thread, a reply draft in the box, Undo of a reply, and the move of a reply into
+/// the composer.
+impl Fax {
+    /// The Gmail message of the saved draft of the reply box.
+    pub(super) fn reply_draft_message(&self) -> Option<String> {
+        let job = self.drafts.jobs.get(&self.drafts.reply?)?;
+        job.autosave.known.draft.as_ref().map(|draft| draft.message_id.clone())
+    }
+
+    /// "Edit draft" in the mail view: a reply draft that the reply box can hold
+    /// opens in the box. Other drafts open in the composer.
+    fn edit_draft(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.draft_store() else {
+            return;
+        };
+        if self.compose.is_some() {
+            return self.set_status("Close the open message first", cx);
+        }
+        self.set_status("Opening the draft…", cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let session = store.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let id = store
+                        .list(false)?
+                        .0
+                        .into_iter()
+                        .find(|d| d.message_id == message)
+                        .map(|d| d.id)
+                        .ok_or_else(|| anyhow!("Gmail has no such draft now"))?;
+                    store.open(&id)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                // A result of an earlier session does not open.
+                if !this.is_current_draft_store(&session) {
+                    return;
+                }
+                match result {
+                    Ok(opened) if this.fits_reply_box(&opened) => this.show_reply_draft(opened, window, cx),
+                    Ok(opened) => this.show_draft(opened, window, cx),
+                    Err(error) => this.set_status(format!("Draft not opened: {error}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The draft is a reply to the newest message of the open thread, with the
+    /// recipients and the subject of the reply box, and without parts that the box
+    /// cannot show: Cc, Bcc, files or lost formats.
+    fn fits_reply_box(&self, opened: &Opened) -> bool {
+        let Some(thread) = self.selected_thread() else {
+            return false;
+        };
+        let content = content::content(opened);
+        let original = thread.last();
+        let kind = content
+            .marker
+            .kind
+            .or((!opened.in_reply_to.is_empty()).then_some(Respond::Reply));
+        let (to, _) = reply::recipients(original, &self.my_addresses(), Respond::Reply);
+        let emails = |list: &[crate::compose::Recipient]| -> Vec<String> {
+            list.iter().map(|r| r.email.to_lowercase()).collect()
+        };
+        opened.reference.thread_id == thread.id
+            && kind == Some(Respond::Reply)
+            && opened.in_reply_to == original.rfc_id
+            && emails(&content.to) == emails(&to)
+            && content.cc.is_empty()
+            && content.bcc.is_empty()
+            && content.subject == reply::subject(Respond::Reply, &original.subject)
+            && content.files.is_empty()
+            && content.lossy.is_empty()
+            && !content.images_lost
+    }
+
+    /// Open a reply draft in the reply box, with its job.
+    fn show_reply_draft(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(original) = self.selected_thread().map(|thread| thread.last().clone()) else {
+            return;
+        };
+        self.close_reply(cx);
+        self.reset_reply(window, cx);
+        let content = content::content(&opened);
+        if super::from::find(&self.aliases, &content.from).is_some() {
+            self.reply_from = Some(content.from.clone());
+        }
+        let signature = content.signature.clone().map(crate::signature::Signature::new);
+        self.reply.update(cx, |reply, cx| {
+            reply.open_draft(&content.body, signature, content.quote.clone(), window, cx)
+        });
+        let thread = Some(opened.reference.thread_id.clone());
+        let id = self.new_job(Owner::Reply, Some(Respond::Reply), thread, Some(original));
+        self.drafts.reply = Some(id);
+        if let Some(job) = self.drafts.jobs.get_mut(&id) {
+            job.autosave = Autosave::new(Known::of(opened.reference.clone()));
+            job.autosave.shown = Shown::Saved;
+            job.marker = content.marker.clone();
+            job.marker.kind = Some(Respond::Reply);
+            job.baseline = true;
+            // The content as opened, so that a close without a change saves nothing.
+            job.autosave.start();
+        }
+        self.drafts.reply_asks.push_back(id);
+        self.reply.update(cx, |reply, cx| reply.snapshot(cx));
+        self.set_status("", cx);
+        self.open_reply(window, cx);
+    }
+
+    /// Undo of a reply that the reply box sent: the message comes back into the box
+    /// of its open thread, with its job and its draft.
+    fn undo_into_reply(&mut self, id: u64, message: Outgoing, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_reply(cx);
+        self.reset_reply(window, cx);
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return;
+        };
+        let content = content::of_outgoing(&message, &job.marker);
+        job.owner = Owner::Reply;
+        job.baseline = true;
+        job.reply = false;
+        // The content as it came back, so that a close without a change saves nothing.
+        if !job.saving {
+            job.autosave.start();
+        }
+        self.drafts.reply = Some(id);
+        let signature = content.signature.clone().map(crate::signature::Signature::new);
+        self.reply.update(cx, |reply, cx| {
+            reply.open_draft(&content.body, signature, content.quote.clone(), window, cx)
+        });
+        self.reply_files.add(message.files.clone(), cx);
+        self.drafts.reply_asks.push_back(id);
+        self.reply.update(cx, |reply, cx| reply.snapshot(cx));
+        self.show_notice("Sending undone".into(), None, cx);
+        self.open_reply(window, cx);
+        self.show_draft_state(cx);
+    }
+
+    /// `⌘⇧P`: the job of the reply box goes to the composer `view`, so that the
+    /// reply keeps its one draft. A save that runs ends on this job. `files` and
+    /// `quote` serve a snapshot of the box that still comes. False when the box had
+    /// no job.
+    pub(super) fn move_reply_job(&mut self, view: Entity<Composer>, files: Vec<Attached>, quote: Option<Quote>) -> bool {
+        let (Some(id), Some(new)) = (self.drafts.reply.take(), self.compose_job()) else {
+            return false;
+        };
+        let Some(job) = self.drafts.jobs.get_mut(&id) else {
+            return false;
+        };
+        job.owner = Owner::Composer(view);
+        job.files = files;
+        job.quote = quote;
+        job.baseline = true;
+        if !job.saving {
+            job.autosave.start();
+        }
+        self.drafts.jobs.remove(&new);
+        if let Some(compose) = self.compose.as_mut() {
+            compose.job = id;
+        }
+        true
     }
 }
 
@@ -1872,5 +2048,136 @@ mod tests {
             assert!(!fax.threads.iter().any(|t| t.id == "draft-offsite"));
             assert_eq!(fax.drafts.count, count - 1);
         });
+    }
+}
+
+/// The tests of the jobs of the reply box on demand.
+#[cfg(test)]
+mod reply_box_tests {
+    // No `use super::*`: it would bring in GPUI's `test` macro.
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use crate::ui::test_support::{conversation, demo_drafts, inbox, input, open, page_link, press};
+
+    fn is_open(cx: &mut TestAppContext, fax: &gpui_kit::Entity<crate::ui::Fax>) -> bool {
+        cx.read(|cx| fax.read(cx).reply_open)
+    }
+
+    fn notice(cx: &mut TestAppContext, fax: &gpui_kit::Entity<crate::ui::Fax>) -> String {
+        cx.read(|cx| fax.read(cx).notice.as_ref().map(|n| n.text.to_string()).unwrap_or_default())
+    }
+
+    /// The number of drafts that demo mode created.
+    fn created(cx: &mut TestAppContext, fax: &gpui_kit::Entity<crate::ui::Fax>) -> usize {
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let demo = fax.read(cx).drafts.demo.clone().unwrap();
+            let drafts = demo.drafts.lock().unwrap();
+            drafts.0.iter().filter(|(r, _)| r.id.starts_with("r-new-")).count()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn undo_opens_the_reply_box_again_and_a_send_shows_sent(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Thanks");
+        press(cx, window, "cmd-enter");
+        cx.run_until_parked();
+        assert!(!is_open(cx, &fax));
+        assert_eq!(notice(cx, &fax), "Sending…");
+        press(cx, window, "z");
+        assert!(is_open(cx, &fax));
+        assert!(!cx.read(|cx| fax.read(cx).reply.read(cx).is_empty(cx)));
+        assert_eq!(notice(cx, &fax), "Sending undone");
+        // The box has the job and the draft of the message again.
+        press(cx, window, "cmd-enter");
+        cx.run_until_parked();
+        assert_eq!(demo_drafts(cx, &fax).len(), 1);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let id = *fax.drafts.jobs.keys().next().unwrap();
+                fax.held_result(id, Ok(crate::autosave::Outcome::Done(None)), cx);
+            })
+        });
+        assert_eq!(notice(cx, &fax), "Sent");
+    }
+
+    #[gpui_kit::test]
+    fn edit_draft_opens_a_reply_draft_in_the_reply_box(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.demo_drafts(false, cx)));
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "First words");
+        press(cx, window, "escape");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        let (reference, raw) = drafts[0].clone();
+        // Gmail gives the thread with the draft.
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let message = crate::gmail::drafts::open_raw(reference.clone(), &raw).message;
+                fax.threads[0].messages.push(message);
+                fax.load_mail(cx);
+            })
+        });
+        let link = page_link(cx, &fax, &format!("draft/{}", reference.message_id));
+        cx.update_window(window, |_, window, cx| fax.update(cx, |fax, cx| fax.draft_link(&link, window, cx)))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(is_open(cx, &fax));
+        assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
+        assert!(!cx.read(|cx| fax.read(cx).reply.read(cx).is_empty(cx)));
+        // The box holds this draft, so the page leaves it out.
+        assert_eq!(cx.read(|cx| fax.read(cx).hidden_draft()), Some(reference.message_id.clone()));
+        input(cx, window, " and more");
+        press(cx, window, "escape");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].0.id, reference.id);
+        let saved = crate::gmail::drafts::open_raw(drafts[0].0.clone(), &drafts[0].1).message;
+        assert!(saved.body.contains("and more"), "{}", saved.body);
+    }
+
+    #[gpui_kit::test]
+    fn a_move_keeps_one_draft_and_a_running_save_lands_on_the_moved_job(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.demo_drafts(false, cx)));
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "Moved text");
+        // The save runs while the reply moves.
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.save_now(cx)));
+        assert!(cx.read(|cx| {
+            let fax = fax.read(cx);
+            fax.drafts.jobs.values().any(|job| job.saving)
+        }));
+        press(cx, window, "cmd-shift-p");
+        assert!(cx.read(|cx| fax.read(cx).compose.is_some()));
+        assert_eq!(created(cx, &fax), 1);
+        let draft = cx.read(|cx| {
+            let fax = fax.read(cx);
+            let job = &fax.drafts.jobs[&fax.compose.as_ref().unwrap().job];
+            job.autosave.known.draft.clone().map(|d| d.id)
+        });
+        assert_eq!(draft.as_deref(), Some("r-new-1"));
+        // The composer saves into the same draft.
+        input(cx, window, " and more");
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.save_now(cx)));
+        assert_eq!(created(cx, &fax), 1);
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        let saved = crate::gmail::drafts::open_raw(drafts[0].0.clone(), &drafts[0].1).message;
+        assert!(saved.body.contains("and more"), "{}", saved.body);
     }
 }

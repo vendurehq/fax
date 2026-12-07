@@ -34,7 +34,8 @@
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
 | `o` | While a notice about a message that was not sent shows: open the message, or Drafts. While the notice about a changed scheduled message shows: open the draft |
-| `r` | Reply to the newest message in the reply box |
+| `r` | Open the reply box below the thread: reply to the newest message. `⌘`-click on Reply opens the reply in the composer |
+| `⌘⇧P` | In the reply box: move the reply into the composer, with its text, signature, quote and files |
 | `a` | Reply all to the newest message |
 | `f` | Forward the newest message |
 | `c` | New message |
@@ -58,7 +59,7 @@
 | `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |
 | `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
-| `Esc` | Close the feedback dialog, then a dialog, the settings page, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field or the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+| `Esc` | Close the feedback dialog, then a dialog, the settings page, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field. In the reply box: close it, and save its text as a draft. Then leave the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
 
 In a new message:
 

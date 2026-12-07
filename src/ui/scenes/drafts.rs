@@ -53,7 +53,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "draft-thread",
-        about: "A thread with a draft of a reply: the draft in red, with \"Edit draft\"",
+        about: "A thread with a draft of a reply: the draft in red, with \"Edit draft\", and no reply box",
         steps: &[Do(&Drafts), Open("contract")],
     },
     Scene {
