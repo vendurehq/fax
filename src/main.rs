@@ -2,6 +2,7 @@ mod attach;
 mod attachments;
 mod autosave;
 mod calendar;
+mod capture_pasteboard;
 mod compose;
 mod config;
 mod contacts;
@@ -118,6 +119,7 @@ fn main() {
         // Before the first window and the first web view. See `focus_guard`.
         if background {
             focus_guard::forbid_activation();
+            capture_pasteboard::install();
         }
         gpui_kit::init(cx);
         key_log::install(cx);
