@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use super::actions::kbd;
 use super::{Fax, icon, settings};
-use crate::calendar::{self, Event, Found};
+use crate::calendar::{self, Event, Failure, Found};
 use crate::attachments;
 use crate::gmail::{Attachment, AttachmentBody, Message, Thread};
 use crate::ics::{self, Answer, Invite, Method};
@@ -50,7 +50,7 @@ pub(super) enum Part {
 pub(super) enum Lookup {
     Looking,
     Found(Found),
-    Failed,
+    Failed(Failure),
 }
 
 /// What the card shows below the event.
@@ -65,6 +65,18 @@ pub(super) enum Answering {
 pub(super) const SIGN_IN: &str = "To answer here, sign in again. Fax needs the new permission for Google Calendar.";
 pub(super) const MISSING: &str = "This event is not in your Google Calendar, so Fax cannot answer it.";
 pub(super) const CANCELLED: &str = "The organizer cancelled this event.";
+pub(super) const NOT_REACHED: &str = "Fax could not reach Google Calendar. Open the thread again to try again.";
+pub(super) const API_OFF: &str =
+    "The Google Calendar API is off for this Google client. Turn it on in Google Cloud, then open the thread again.";
+
+/// `when`, with the instant of Google Calendar when the part has a zone without rules.
+/// The part gives the time in the zone of the event, and Google gives the instant.
+pub(super) fn placed(when: Option<&ics::When>, at: Option<chrono::DateTime<chrono::Utc>>) -> Option<ics::When> {
+    match (when, at) {
+        (Some(ics::When::Local(wall, Some(zone))), Some(at)) => Some(ics::When::Zoned(at, *wall, zone.clone())),
+        (when, _) => when.cloned(),
+    }
+}
 
 /// The card of `invite`, or `None` for no card.
 pub(super) fn answering(invite: &Invite, scope: Option<bool>, lookup: Option<&Lookup>) -> Option<Answering> {
@@ -83,7 +95,8 @@ pub(super) fn answering(invite: &Invite, scope: Option<bool>, lookup: Option<&Lo
     } else {
         match lookup {
             None | Some(Lookup::Looking) => Note("Looking for the event in Google Calendar…"),
-            Some(Lookup::Failed) => Note("Fax could not reach Google Calendar. Open the thread again to try again."),
+            Some(Lookup::Failed(failure)) if failure.api_off() => Note(API_OFF),
+            Some(Lookup::Failed(_)) => Note(NOT_REACHED),
             Some(Lookup::Found(Found::Missing)) => Note(MISSING),
             Some(Lookup::Found(Found::NotInvited)) => Note("Your calendar has this event, but not as an invite to you."),
             Some(Lookup::Found(Found::Event(event))) => Answering::Buttons(event.answer),
@@ -214,7 +227,8 @@ impl Fax {
                 .iter()
                 .find(|person| person.email.eq_ignore_ascii_case(&self.me))
                 .map_or(Answer::NeedsAction, |person| person.answer);
-            let event = Event { id: format!("demo-{}", invite.uid), email: self.me.clone(), answer };
+            let event =
+                Event { id: format!("demo-{}", invite.uid), email: self.me.clone(), answer, start: None, end: None };
             self.invites.events.insert(invite.uid.clone(), Lookup::Found(Found::Event(event)));
             return cx.notify();
         }
@@ -228,7 +242,7 @@ impl Fax {
             let key = uid.clone();
             let found = cx
                 .background_executor()
-                .spawn(async move { calendar::find(gmail.auth()?, &key) })
+                .spawn(async move { calendar::find(gmail.auth().map_err(|_| Failure::Offline)?, &key) })
                 .await;
             this.update(cx, |this, cx| {
                 if !this.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, &session)) {
@@ -236,9 +250,9 @@ impl Fax {
                 }
                 let lookup = match found {
                     Ok(found) => Lookup::Found(found),
-                    Err(_) => {
-                        eprintln!("fax: calendar lookup failed");
-                        Lookup::Failed
+                    Err(failure) => {
+                        eprintln!("fax: calendar lookup failed: {failure}");
+                        Lookup::Failed(failure)
                     }
                 };
                 this.invites.events.insert(uid, lookup);
@@ -379,7 +393,14 @@ impl Fax {
                 .child(div().min_w_0().truncate().child(text))
         };
         let title = if invite.summary.is_empty() { "Event without a title".to_string() } else { invite.summary.to_string() };
-        let time = ics::time_text(invite.start.as_ref(), invite.end.as_ref());
+        let (start, end) = match lookup {
+            Some(Lookup::Found(Found::Event(event))) => (event.start, event.end),
+            _ => (None, None),
+        };
+        let time = ics::time_text(
+            placed(invite.start.as_ref(), start).as_ref(),
+            placed(invite.end.as_ref(), end).as_ref(),
+        );
         let busy = self.invites.busy.as_deref() == Some(invite.uid.as_str());
         let footer = match answering {
             Answering::Note(note) => div()
@@ -513,8 +534,8 @@ mod tests {
     // No `use super::*`: GPUI's `test` macro would shadow `#[test]`.
     use gpui_kit::TestAppContext;
 
-    use super::{Answering, CANCELLED, Lookup, MISSING, Part, SIGN_IN, answering, invite_part, people};
-    use crate::calendar::{Event, Found};
+    use super::{API_OFF, Answering, CANCELLED, Lookup, MISSING, NOT_REACHED, Part, SIGN_IN, answering, invite_part, people, placed};
+    use crate::calendar::{Event, Failure, Found};
     use crate::gmail::{Attachment, AttachmentBody};
     use crate::ics::{self, Answer, Invite};
     use crate::ui::Fax;
@@ -531,7 +552,33 @@ ATTENDEE;CN=Alex Morgan;PARTSTAT=NEEDS-ACTION:mailto:alex@example.com\r\nEND:VEV
     }
 
     fn event(answer: Answer) -> Lookup {
-        Lookup::Found(Found::Event(Event { id: "e".into(), email: "alex@example.com".into(), answer }))
+        Lookup::Found(Found::Event(Event { id: "e".into(), email: "alex@example.com".into(), answer, start: None, end: None }))
+    }
+
+    #[test]
+    fn a_project_without_the_calendar_api_gets_its_own_note_and_a_network_error_the_old_one() {
+        let request = invite("METHOD:REQUEST");
+        let off = Lookup::Failed(Failure::Http(403, "accessNotConfigured".into()));
+        assert_eq!(answering(&request, Some(true), Some(&off)), Some(Answering::Note(API_OFF)));
+        for failure in [Failure::Network, Failure::Http(403, "insufficientPermissions".into()), Failure::Auth, Failure::Parse("eof")] {
+            let lookup = Lookup::Failed(failure);
+            assert_eq!(answering(&request, Some(true), Some(&lookup)), Some(Answering::Note(NOT_REACHED)));
+        }
+    }
+
+    #[test]
+    fn the_times_of_google_calendar_place_a_zone_without_rules() {
+        let wall = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap().and_hms_opt(8, 30, 0).unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-10T13:30:00Z").unwrap().to_utc();
+        let zone = || "Eastern Standard Time".to_string();
+        let local = ics::When::Local(wall, Some(zone()));
+        assert_eq!(placed(Some(&local), Some(at)), Some(ics::When::Zoned(at, wall, zone())));
+        // Without the event in the calendar, the time stays as it is.
+        assert_eq!(placed(Some(&local), None), Some(local.clone()));
+        // A floating time, a time in UTC and a day do not change.
+        let floating = ics::When::Local(wall, None);
+        assert_eq!(placed(Some(&floating), Some(at)), Some(floating.clone()));
+        assert_eq!(placed(None, Some(at)), None);
     }
 
     #[test]
@@ -558,7 +605,7 @@ ATTENDEE;CN=Alex Morgan;PARTSTAT=NEEDS-ACTION:mailto:alex@example.com\r\nEND:VEV
         let request = invite("METHOD:REQUEST");
         let missing = Lookup::Found(Found::Missing);
         assert_eq!(answering(&request, Some(true), Some(&missing)), Some(Answering::Note(MISSING)));
-        assert!(matches!(answering(&request, Some(true), Some(&Lookup::Failed)), Some(Answering::Note(_))));
+        assert!(matches!(answering(&request, Some(true), Some(&Lookup::Failed(Failure::Network))), Some(Answering::Note(_))));
         assert!(matches!(answering(&request, Some(true), Some(&Lookup::Looking)), Some(Answering::Note(_))));
         let mut instance = request.clone();
         instance.instance = true;
@@ -654,13 +701,13 @@ ATTENDEE;CN=Alex Morgan;PARTSTAT=NEEDS-ACTION:mailto:alex@example.com\r\nEND:VEV
     #[gpui_kit::test]
     fn a_failed_search_runs_again_when_the_thread_opens_again(cx: &mut TestAppContext) {
         let (window, fax) = with_invite(cx, false);
-        cx.update(|cx| fax.update(cx, |fax, _| fax.invites.events.insert("u1@example.com".into(), Lookup::Failed)));
+        cx.update(|cx| fax.update(cx, |fax, _| fax.invites.events.insert("u1@example.com".into(), Lookup::Failed(Failure::Network))));
         open(cx, window, "a");
         open(cx, window, "b");
         cx.read(|cx| assert_eq!(fax.read(cx).invites.events.get("u1@example.com"), Some(&Lookup::Looking)));
         // Without network, the search fails again.
         cx.run_until_parked();
-        cx.read(|cx| assert_eq!(fax.read(cx).invites.events.get("u1@example.com"), Some(&Lookup::Failed)));
+        cx.read(|cx| assert_eq!(fax.read(cx).invites.events.get("u1@example.com"), Some(&Lookup::Failed(Failure::Offline))));
     }
 
     #[gpui_kit::test]

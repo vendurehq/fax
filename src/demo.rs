@@ -395,7 +395,10 @@ END:VEVENT\r\n\
 END:VCALENDAR\r\n";
 
 fn invite_thread(id: &str, method: &str, subject: &'static str, body: &'static str) -> Thread {
-    let part = INVITE.replace("METHOD:REQUEST", method);
+    calendar_thread(id, INVITE.replace("METHOD:REQUEST", method), subject, body)
+}
+
+fn calendar_thread(id: &str, part: String, subject: &'static str, body: &'static str) -> Thread {
     // Gmail gives both parts. `gmail::parse_message` drops the copy, as here.
     let mut files = vec![
         local("1", "attachment.ics", "text/calendar", part.clone().into_bytes()),
@@ -435,6 +438,40 @@ pub fn invite_with_agenda() -> Thread {
     let agenda = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:agenda-day@example.com\r\nSUMMARY:Agenda day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     thread.messages[0].attachments.push(local("3", "agenda.ics", "text/calendar", agenda.as_bytes().to_vec()));
     thread
+}
+
+/// An invite from an organizer in New York, as Outlook and Zoom send it: a
+/// `VTIMEZONE` with a Windows name and yearly rules.
+pub fn invite_other_zone() -> Thread {
+    let zone = "BEGIN:VTIMEZONE\r\n\
+TZID:Eastern Standard Time\r\n\
+BEGIN:STANDARD\r\n\
+DTSTART:16010101T020000\r\n\
+TZOFFSETFROM:-0400\r\n\
+TZOFFSETTO:-0500\r\n\
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11\r\n\
+END:STANDARD\r\n\
+BEGIN:DAYLIGHT\r\n\
+DTSTART:16010101T020000\r\n\
+TZOFFSETFROM:-0500\r\n\
+TZOFFSETTO:-0400\r\n\
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3\r\n\
+END:DAYLIGHT\r\n\
+END:VTIMEZONE\r\n";
+    let start = INVITE.find("BEGIN:VTIMEZONE").unwrap_or_default();
+    let end = INVITE.find("BEGIN:VEVENT").unwrap_or_default();
+    let part = format!("{}{zone}{}", &INVITE[..start], &INVITE[end..])
+        .replace("DTSTART;TZID=Europe/Berlin:20270114T100000", "DTSTART;TZID=Eastern Standard Time:20261210T083000")
+        .replace("DTEND;TZID=Europe/Berlin:20270114T113000", "DTEND;TZID=Eastern Standard Time:20261210T090000")
+        .replace("UID:spring-workshop-planning@example.com", "UID:vendor-call@example.com")
+        .replace("SUMMARY:Spring workshop planning", "SUMMARY:Vendor call")
+        .replace("LOCATION:Old library\\, room 2\\, Harbor Street 12", "LOCATION:Video call");
+    calendar_thread(
+        "invite-other-zone",
+        part,
+        "Invitation: Vendor call @ Thu 10 Dec 2026 08:30 – 09:00 (EST)",
+        "Theo Brandt has invited you to an event.\n\nVendor call\nThursday 10 December 2026, 08:30 – 09:00 (Eastern Standard Time)\nVideo call",
+    )
 }
 
 /// The organizer cancelled the event of `invite`.
