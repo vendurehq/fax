@@ -33,6 +33,7 @@ mod labels;
 mod local_mail;
 mod notify;
 mod offline;
+mod outbox;
 mod palette;
 mod profile;
 mod reply;
@@ -63,6 +64,7 @@ const FEATURES: &[&[Scene]] = &[
     local_mail::SCENES,
     notify::SCENES,
     offline::SCENES,
+    outbox::SCENES,
     palette::SCENES,
     profile::SCENES,
     reply::SCENES,
