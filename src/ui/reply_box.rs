@@ -51,8 +51,9 @@ impl Fax {
         let reload = self.reply_open;
         self.reply_open = false;
         self.reply_picker = None;
+        self.close_reply_signatures();
         self.end_chip_preview_of(super::attach_preview::Owner::Reply, cx);
-        let signature = self.reply_signature();
+        let signature = self.reply_signature(cx);
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.reply_files = attach::FileList::default();

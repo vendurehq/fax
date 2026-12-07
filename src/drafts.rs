@@ -3,7 +3,8 @@
 //!
 //! A draft that Fax wrote has the same HTML as the mail that it sends: the body,
 //! the signature in `<div class="gmail_signature">` and the quote in
-//! `<div class="gmail_quote">`, as Gmail web writes them. The editor state that
+//! `<div class="gmail_quote">`, as Gmail web writes them. The signature is above
+//! the quote, or below it when the user put it there. The editor state that
 //! the HTML cannot hold is in the private header `X-Fax-Draft`: the kind of
 //! answer and whether the quote is open. Gmail keeps the header in the draft, so
 //! the state survives a restart and another Mac, and no local file is needed.
@@ -102,12 +103,22 @@ pub struct Pieces {
     pub signature: Option<String>,
     /// The attribution line or header block, and the content of the quote.
     pub quote: Option<(String, String)>,
+    /// The signature is below the quote.
+    pub below: bool,
 }
 
 /// Split the HTML part that Fax wrote. The body and the quote content come out of
 /// the serializer of the editor, which escapes text and removes `class`, so the
 /// markers cannot be in them.
 pub fn split(html: &str, kind: Option<Respond>) -> Pieces {
+    // A signature below the quote is the last piece.
+    let below = kind
+        .and(html.rfind(QUOTE_START))
+        .and_then(|quote| html[quote..].find(SIGNATURE_START).map(|start| quote + start));
+    let (html, below) = match below {
+        Some(start) => (&html[..start], Some(&html[start..])),
+        None => (html, None),
+    };
     let (rest, quote) = match (kind, html.rfind(QUOTE_START)) {
         (Some(kind), Some(start)) => {
             let after = &html[start + QUOTE_START.len()..];
@@ -128,18 +139,20 @@ pub fn split(html: &str, kind: Option<Respond>) -> Pieces {
         }
         _ => (html, None),
     };
-    let (body, signature) = match rest.find(SIGNATURE_START) {
-        Some(start) => {
-            let signature = &rest[start + SIGNATURE_START.len()..];
-            let signature = signature.strip_suffix("</div>").unwrap_or(signature);
-            (&rest[..start], Some(signature.to_string()))
-        }
-        None => (rest, None),
+    let signature = |piece: &str| {
+        let signature = &piece[SIGNATURE_START.len()..];
+        signature.strip_suffix("</div>").unwrap_or(signature).to_string()
+    };
+    let (body, signature) = match (below, rest.find(SIGNATURE_START)) {
+        (Some(piece), _) => (rest, Some(signature(piece))),
+        (None, Some(start)) => (&rest[..start], Some(signature(&rest[start..]))),
+        (None, None) => (rest, None),
     };
     Pieces {
         body: body.to_string(),
         signature,
         quote,
+        below: below.is_some(),
     }
 }
 
@@ -196,6 +209,8 @@ pub struct Content {
     pub body: String,
     /// The signature as it was in the draft. `None` when it had none.
     pub signature: Option<String>,
+    /// The signature is below the quote.
+    pub below: bool,
     /// The quote and whether it is open.
     pub quote: Option<(Quote, bool)>,
     pub marker: Marker,
@@ -236,6 +251,7 @@ pub fn content(opened: &Opened) -> Content {
         subject: message.subject.clone(),
         body: html.clone().unwrap_or_else(|| text_html(&message.body)),
         signature: None,
+        below: false,
         quote: None,
         marker: marker.clone().unwrap_or_else(|| Marker::new(None)),
         foreign: true,
@@ -249,6 +265,7 @@ pub fn content(opened: &Opened) -> Content {
             content.foreign = false;
             content.body = pieces.body;
             content.signature = pieces.signature;
+            content.below = pieces.below && pieces.quote.is_some();
             if let (Some(kind), Some((head_html, quoted))) = (marker.kind, pieces.quote) {
                 let quote = Quote {
                     kind,
@@ -310,6 +327,7 @@ pub fn of_outgoing(message: &Outgoing, marker: &Marker) -> Content {
         subject: message.subject.clone(),
         body: pieces.body,
         signature: pieces.signature,
+        below: pieces.below && quote.is_some(),
         quote,
         marker: marker.clone(),
         foreign: false,
@@ -386,12 +404,18 @@ mod tests {
 
     /// The HTML part that the composer sends for a body, a signature and a quote.
     fn mail(body: &str, signature: Option<&str>, quote: Option<&Quote>) -> String {
+        mail_below(body, signature, quote, false)
+    }
+
+    fn mail_below(body: &str, signature: Option<&str>, quote: Option<&Quote>, below: bool) -> String {
         let mut parts = Parts {
             text: String::new(),
             html: body.into(),
             empty: false,
             quote: quote.map(|q| q.wrap(&q.html, &q.text)),
             open: false,
+            signature: None,
+            below,
         };
         if let Some(html) = signature {
             signature::append(&mut parts, "", html);
@@ -447,6 +471,59 @@ mod tests {
         assert_eq!((content.body.as_str(), content.quote.is_none()), (body, true));
         let content = super::content(&opened(&mail(body, None, None), Some(&Marker::new(None))));
         assert_eq!((content.body.as_str(), content.signature), (body, None));
+    }
+
+    #[test]
+    fn the_signature_goes_below_the_quote_in_each_part() {
+        let quote = Quote::new(&original(), Respond::Reply);
+        let parts = |below| Parts {
+            text: "Hi Ann".into(),
+            html: "<p>Hi Ann</p>".into(),
+            empty: false,
+            quote: Some(quote.wrap(&quote.html, &quote.text)),
+            open: false,
+            signature: Some(("Alex".into(), "<p>Alex</p>".into())),
+            below,
+        };
+        let (text, html) = parts(false).mail();
+        assert!(text.starts_with("Hi Ann\n\n-- \nAlex\n\n"), "{text}");
+        assert!(text.ends_with("> Can you check?"), "{text}");
+        assert!(html.starts_with(&format!("<p>Hi Ann</p>{SIGNATURE_START}<p>Alex</p></div>{QUOTE_START}")));
+        let (text, html) = parts(true).mail();
+        assert!(text.starts_with("Hi Ann\n\n"), "{text}");
+        assert!(text.ends_with("> Can you check?\n\n-- \nAlex"), "{text}");
+        assert!(html.starts_with(&format!("<p>Hi Ann</p>{QUOTE_START}")), "{html}");
+        assert!(html.ends_with(&format!("</blockquote></div>{SIGNATURE_START}<p>Alex</p></div>")), "{html}");
+        // Without a quote, the place does not matter.
+        let alone = Parts { quote: None, ..parts(true) }.mail();
+        assert_eq!(alone, Parts { quote: None, ..parts(false) }.mail());
+    }
+
+    #[test]
+    fn a_draft_with_the_signature_below_the_quote_comes_back_in_its_pieces() {
+        let body = "<p style=\"margin:0 0 12px\">Hi</p>";
+        // The HTML of a Fax signature as the editor writes it.
+        let fax = "<p style=\"margin:0 0 12px\">Alex Morgan<br><a href=\"https://example.com\">example.com</a></p>";
+        for kind in [Respond::Reply, Respond::ReplyAll, Respond::Forward] {
+            let quote = Quote::new(&original(), kind);
+            for below in [true, false] {
+                let html = mail_below(body, Some(fax), Some(&quote), below);
+                let marker = Marker {
+                    token: "1".into(),
+                    kind: Some(kind),
+                    quote: Some(true),
+                };
+                let content = content(&opened(&html, Some(&marker)));
+                assert_eq!(content.body, body);
+                assert_eq!(content.signature.as_deref(), Some(fax));
+                assert_eq!(content.below, below, "{kind:?}");
+                let (back, _) = content.quote.expect("a quote");
+                assert_eq!(back.html, quote.html);
+                // The next save writes the same HTML again.
+                let again = mail_below(&content.body, content.signature.as_deref(), Some(&back), content.below);
+                assert_eq!(again, html);
+            }
+        }
     }
 
     #[test]

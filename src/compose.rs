@@ -17,8 +17,9 @@ use crate::gmail::Alias;
 use crate::mime;
 use crate::reply::Quote;
 use crate::ui::attach::{self as attach_ui, FileList};
-use crate::ui::{from, later, templates};
+use crate::ui::{from, later, signatures as signatures_ui, templates};
 use crate::signature::Signature;
+use crate::signatures::{self, Use};
 use crate::theme::{self, Palette, palette};
 
 const SUGGESTIONS: usize = 6;
@@ -199,6 +200,11 @@ pub struct Composer {
     later: Option<later::Picker>,
     /// The open template picker.
     templates: Option<templates::Picker>,
+    /// The Gmail signature of the account. It is the Gmail signature of each
+    /// address while the dialog has no send-as addresses.
+    account: Option<Signature>,
+    /// The open signature menu.
+    signature_menu: Option<from::Picker>,
     /// The time of the send that the editor gives the parts for. `None` sends now.
     later_at: Option<i64>,
     _subscriptions: Vec<Subscription>,
@@ -220,7 +226,10 @@ impl Composer {
             shown: field == Field::To,
         });
         let subject = cx.new(|cx| InputState::new(window, cx).placeholder("Subject"));
-        let editor = cx.new(|cx| Editor::new(editor::Kind::Compose, signature, window, cx));
+        // The New default of the account, with its key for the signature menu. The
+        // send-as addresses come later, in `set_aliases`.
+        let default = signatures::default_for(cx.try_global(), &[], signature.as_ref(), None, Use::New);
+        let editor = cx.new(|cx| Editor::new(editor::Kind::Compose, default, window, cx));
 
         let mut subscriptions = Vec::new();
         for (field, state) in FIELDS.into_iter().zip(&fields) {
@@ -271,6 +280,7 @@ impl Composer {
                 EditorEvent::Attach => this.attach(window, cx),
                 EditorEvent::Drop(paths) => this.attach_paths(paths.clone(), window, cx),
                 EditorEvent::Templates => this.toggle_templates(window, cx),
+                EditorEvent::Signatures => this.toggle_signatures(window, cx),
                 EditorEvent::Body(body) => {
                     if let Some(picker) = &mut this.templates {
                         picker.set_body(body.clone());
@@ -304,6 +314,8 @@ impl Composer {
             from_picker: None,
             later: None,
             templates: None,
+            account: signature,
+            signature_menu: None,
             later_at: None,
             _subscriptions: subscriptions,
         }
@@ -341,6 +353,10 @@ impl Composer {
         self.subject
             .update(cx, |input, cx| input.set_value(subject, window, cx));
         self.waiting = true;
+        // An answer has the default signature of its address for answers.
+        let signature = self.default_signature(cx);
+        self.editor
+            .update(cx, |editor, cx| editor.swap_signature(signature, cx));
         self.set_quote(quote, cx);
         // A forward starts in To, an answer in the body.
         if empty {
@@ -387,8 +403,10 @@ impl Composer {
         // A draft keeps its From address when it is a send-as address.
         self.set_from(&content.from, false, cx);
         let signature = content.signature.clone().map(Signature::new);
+        let default = self.default_signature(cx);
         self.editor.update(cx, |editor, cx| {
-            editor.open_draft(&content.body, signature, content.quote.clone(), window, cx)
+            editor.open_draft(&content.body, signature, content.quote.clone(), content.below, window, cx);
+            editor.set_default(default);
         });
         self.files.add(files, cx);
         self.has_draft = true;
@@ -564,9 +582,17 @@ impl Composer {
         let current = self.from.and_then(|index| self.aliases.get(index)).map(|a| a.email.clone());
         self.aliases = aliases;
         let default = crate::gmail::default_alias(&self.aliases).map(|a| a.email.clone());
+        let known = self.from.is_some();
         self.from = current
             .or(default)
             .and_then(|email| self.aliases.iter().position(|a| a.email.eq_ignore_ascii_case(&email)));
+        // The From address is known now. Its default replaces the default of the
+        // account, but not a signature that the user edited, chose or removed.
+        if !known && self.from.is_some() && !self.has_draft {
+            let signature = self.default_signature(cx);
+            self.editor
+                .update(cx, |editor, cx| editor.swap_signature(signature, cx));
+        }
         cx.notify();
     }
 
@@ -581,9 +607,65 @@ impl Composer {
         }
         self.from = Some(index);
         if signature {
-            let signature = self.aliases[index].signature.clone().map(Signature::new);
+            let signature = self.default_signature(cx);
             self.editor
                 .update(cx, |editor, cx| editor.swap_signature(signature, cx));
+        }
+        cx.notify();
+    }
+
+    /// The default signature of the From address for this kind of message.
+    fn default_signature(&self, cx: &App) -> Option<Signature> {
+        let email = self.from.and_then(|index| self.aliases.get(index)).map(|alias| alias.email.as_str());
+        let kind = if self.answer { Use::Reply } else { Use::New };
+        signatures::default_for(cx.try_global(), &self.aliases, self.account.as_ref(), email, kind)
+    }
+
+    /// `⌘⇧L` or the button: open or close the signature menu.
+    fn toggle_signatures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.signature_menu.take().is_some() {
+            self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else if self.later.is_none() && self.confirm.is_none() {
+            if let Some(picker) = self.from_picker.take() {
+                picker.close(window, cx);
+            }
+            self.templates = None;
+            let items = self.signature_items(cx);
+            let key = self.editor.read(cx).signature_key().unwrap_or("none").to_string();
+            let selected = items.iter().position(|item| item.key == key).unwrap_or(usize::MAX);
+            let mut picker = from::Picker::open(selected, window, cx);
+            picker.highlighted = selected.min(items.len() - 1);
+            picker.previous = None;
+            self.signature_menu = Some(picker);
+        }
+        cx.notify();
+    }
+
+    fn signature_items(&self, cx: &App) -> Vec<signatures::Item> {
+        signatures::items(cx.try_global(), &self.aliases, self.account.as_ref())
+    }
+
+    fn pick_signature(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.signature_menu = None;
+        if let Some(item) = self.signature_items(cx).into_iter().nth(index) {
+            self.editor.update(cx, |editor, cx| {
+                editor.choose_signature(item.signature, cx);
+                editor.focus(window, cx);
+            });
+            cx.emit(ComposerEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    fn key_in_signature_menu(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.signature_items(cx).len();
+        match self.signature_menu.as_mut().and_then(|picker| picker.key(key, count)) {
+            Some(from::Key::Pick(index)) => self.pick_signature(index, window, cx),
+            Some(from::Key::Close) => {
+                self.signature_menu = None;
+                self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+            Some(from::Key::Moved) | None => {}
         }
         cx.notify();
     }
@@ -631,8 +713,11 @@ impl Composer {
         cx.notify();
     }
 
-    /// The signature arrived after the dialog opened.
+    /// The Gmail signature of the account arrived after the dialog opened. The
+    /// default signature of the message goes in, unless the user removed it.
     pub fn set_signature(&mut self, signature: Option<Signature>, cx: &mut Context<Self>) {
+        self.account = signature;
+        let signature = self.default_signature(cx);
         self.editor
             .update(cx, |editor, cx| editor.set_signature(signature, cx));
     }
@@ -967,7 +1052,9 @@ impl Composer {
 
     /// Escape closes the innermost open thing, then the dialog.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(picker) = &mut self.templates {
+        if self.signature_menu.take().is_some() {
+            self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else if let Some(picker) = &mut self.templates {
             if !picker.escape(window, cx) {
                 self.templates = None;
                 self.editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -1068,6 +1155,7 @@ impl Composer {
             "d" if shortcut => self.discard(window, cx),
             "f" if shortcut => self.toggle_from(window, cx),
             "t" if shortcut => self.toggle_templates(window, cx),
+            "l" if shortcut => self.toggle_signatures(window, cx),
             "enter" if shortcut => cx.emit(ComposerEvent::Later),
             "enter"
                 if self
@@ -1542,6 +1630,11 @@ impl Composer {
                     .test_support(),
             )
             .child(
+                signatures_ui::button("compose-signature", p)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_signatures(window, cx)))
+                    .test_support(),
+            )
+            .child(
                 crate::ui::discard_button("compose-discard-draft", p)
                     .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx)))
                     .test_support(),
@@ -1677,6 +1770,23 @@ impl Render for Composer {
             )
         });
 
+        // In the layout, below the body. The web view of the body covers a popup.
+        let signature_menu = self.signature_menu.as_ref().map(|picker| {
+            let items = self.signature_items(cx);
+            div().flex().flex_none().px(PADDING_X).pb(px(8.)).child(
+                signatures_ui::menu(
+                    "compose-signature-menu",
+                    &items,
+                    picker,
+                    p,
+                    cx,
+                    Self::pick_signature,
+                    Self::key_in_signature_menu,
+                )
+                .test_support(),
+            )
+        });
+
         // The files, in the layout below the body.
         let files = (!self.files.is_empty()).then(|| {
             div()
@@ -1733,6 +1843,7 @@ impl Render for Composer {
                     .children(files)
                     .children(link)
                     .children(picker)
+                    .children(signature_menu)
                     .children(later)
                     .child(self.render_footer(p, cx)),
             )
@@ -2272,5 +2383,85 @@ mod tests {
         assert!(!cx.read(|cx| editor.read(cx).has_signature()));
         cx.update(|cx| composer.update(cx, |c, cx| c.set_from("team@example.com", true, cx)));
         assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+    }
+
+    fn two_addresses() -> Vec<crate::gmail::Alias> {
+        let alias = |email: &str, name: &str, signature: &str| crate::gmail::Alias {
+            email: email.into(),
+            name: name.into(),
+            reply_to: None,
+            signature: Some(signature.into()),
+            default: email == "me@example.com",
+            primary: email == "me@example.com",
+        };
+        vec![
+            alias("me@example.com", "Ann Lee", "<p>Me</p>"),
+            alias("team@example.com", "Halden Team", "<p>Team</p>"),
+        ]
+    }
+
+    fn fax_signatures() -> crate::signatures::Signatures {
+        crate::signatures::Signatures::with(vec![crate::signatures::FaxSignature {
+            id: "short".into(),
+            name: "Short".into(),
+            html: "<p>Ann · Example Ltd.</p>".into(),
+        }])
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_chooses_the_signature_and_a_new_from_address_keeps_it(cx: &mut TestAppContext) {
+        let (window, composer, _) = open(cx, Some("<p>Me</p>"));
+        cx.update(|cx| cx.set_global(fax_signatures()));
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_aliases(two_addresses(), cx)));
+        let editor = cx.read(|cx| composer.read(cx).editor.clone());
+        let key = |cx: &mut TestAppContext| cx.read(|cx| editor.read(cx).signature_key().map(String::from));
+        assert_eq!(key(cx).as_deref(), Some("gmail:me@example.com"));
+        press(cx, window, "tab");
+        press(cx, window, "tab");
+        input(cx, window, "Hi");
+
+        // The rows: no signature, the two Gmail signatures, "Short". The check is
+        // at the signature of the message.
+        press(cx, window, "cmd-shift-l");
+        assert!(shown(cx, window, "compose-signature-menu"));
+        press(cx, window, "down");
+        press(cx, window, "down");
+        press(cx, window, "enter");
+        assert!(!shown(cx, window, "compose-signature-menu"));
+        assert_eq!(key(cx).as_deref(), Some("fax:short"));
+
+        // A chosen signature stays after a change of the From address.
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_from("team@example.com", true, cx)));
+        assert_eq!(key(cx).as_deref(), Some("fax:short"));
+
+        // "No signature", then cmd-shift-s puts back the default of the address.
+        press(cx, window, "cmd-shift-l");
+        press(cx, window, "up");
+        press(cx, window, "up");
+        press(cx, window, "up");
+        press(cx, window, "enter");
+        assert!(!cx.read(|cx| editor.read(cx).has_signature()));
+        press(cx, window, "cmd-shift-s");
+        assert_eq!(key(cx).as_deref(), Some("gmail:team@example.com"));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_message_gets_the_new_default_of_its_address(cx: &mut TestAppContext) {
+        let (_, composer, _) = open(cx, Some("<p>Me</p>"));
+        cx.update(|cx| {
+            let mut store = fax_signatures();
+            let short = crate::signatures::Choice::Fax("short".into());
+            store.set_default("me@example.com", crate::signatures::Use::New, short).unwrap();
+            cx.set_global(store);
+        });
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_aliases(two_addresses(), cx)));
+        let editor = cx.read(|cx| composer.read(cx).editor.clone());
+        assert_eq!(cx.read(|cx| editor.read(cx).signature_key().map(String::from)).as_deref(), Some("fax:short"));
+        // The other address has no default, so it gets its Gmail signature.
+        cx.update(|cx| composer.update(cx, |c, cx| c.set_from("team@example.com", true, cx)));
+        assert_eq!(
+            cx.read(|cx| editor.read(cx).signature_key().map(String::from)).as_deref(),
+            Some("gmail:team@example.com")
+        );
     }
 }

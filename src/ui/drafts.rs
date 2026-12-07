@@ -1726,8 +1726,10 @@ impl Fax {
             self.reply_from = Some(content.from.clone());
         }
         let signature = content.signature.clone().map(crate::signature::Signature::new);
+        let default = self.reply_signature(cx);
         self.reply.update(cx, |reply, cx| {
-            reply.open_draft(&content.body, signature, content.quote.clone(), window, cx)
+            reply.open_draft(&content.body, signature, content.quote.clone(), content.below, window, cx);
+            reply.set_default(default);
         });
         let thread = Some(opened.reference.thread_id.clone());
         let id = self.new_job(Owner::Reply, Some(Respond::Reply), thread, Some(original));
@@ -1765,8 +1767,10 @@ impl Fax {
         }
         self.drafts.reply = Some(id);
         let signature = content.signature.clone().map(crate::signature::Signature::new);
+        let default = self.reply_signature(cx);
         self.reply.update(cx, |reply, cx| {
-            reply.open_draft(&content.body, signature, content.quote.clone(), window, cx)
+            reply.open_draft(&content.body, signature, content.quote.clone(), content.below, window, cx);
+            reply.set_default(default);
         });
         self.reply_files.add(message.files.clone(), cx);
         self.drafts.reply_asks.push_back(id);

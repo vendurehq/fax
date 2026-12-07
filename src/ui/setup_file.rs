@@ -697,7 +697,7 @@ pub(super) fn button(
         .children(key.map(|key| key_hint(key, p.text_tertiary)))
 }
 
-fn checkbox(on: bool, p: Palette) -> Div {
+pub(super) fn checkbox(on: bool, p: Palette) -> Div {
     div()
         .flex()
         .flex_none()

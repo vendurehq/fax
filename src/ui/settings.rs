@@ -174,6 +174,13 @@ impl Fax {
         }
     }
 
+    /// Scroll the settings page to `y` points below its top. For scenes.
+    pub(super) fn scroll_settings_to(&self, y: f32) {
+        if let Some(page) = &self.settings {
+            page.scroll.set_offset(point(px(0.), px(-y)));
+        }
+    }
+
     /// The page, or `None` while it is closed.
     pub(super) fn render_settings(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let page = self.settings.as_ref()?;
@@ -212,6 +219,7 @@ impl Fax {
                 ],
                 p,
             ))
+            .child(section("Signatures", self.render_signature_settings(p, cx), p))
             .child(section("Account", [self.render_client_settings(p, cx).into_any_element()], p))
             .child(section("Jev", [self.render_jev_settings(p, cx).into_any_element()], p))
             .child(section(
