@@ -3,7 +3,7 @@
 //! the event away.
 
 use super::*;
-use crate::calendar::Found;
+use crate::calendar::{Failure, Found};
 use crate::ui::invite::Lookup;
 
 /// Add the thread of this function of `demo.rs` to the inbox, and sync it.
@@ -40,6 +40,19 @@ impl Act for NotInCalendar {
     }
 }
 
+/// The Google Cloud project of the client does not have the Calendar API: the
+/// search of the open invite failed with HTTP 403 `accessNotConfigured`.
+struct ApiOff;
+
+impl Act for ApiOff {
+    fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
+        for lookup in fax.invites.events.values_mut() {
+            *lookup = Lookup::Failed(Failure::Http(403, "accessNotConfigured".into()));
+        }
+        cx.notify();
+    }
+}
+
 pub const SCENES: &[Scene] = &[
     Scene {
         name: "invite",
@@ -60,6 +73,16 @@ pub const SCENES: &[Scene] = &[
         name: "invite-missing",
         about: "An invite whose event is not in Google Calendar: the event, no buttons, and a note",
         steps: &[Do(&Add(demo::invite)), Open("invite"), Do(&NotInCalendar)],
+    },
+    Scene {
+        name: "invite-api-off",
+        about: "An invite whose search failed because the Google Calendar API is off for the client: the event, no buttons, and the note to turn it on",
+        steps: &[Do(&Add(demo::invite)), Open("invite"), Do(&ApiOff)],
+    },
+    Scene {
+        name: "invite-other-zone",
+        about: "An invite in Eastern Standard Time with a Windows VTIMEZONE: the local time first, the time of the event zone in brackets",
+        steps: &[Do(&Add(demo::invite_other_zone)), Open("invite-other-zone")],
     },
     Scene {
         name: "invite-cancelled",
