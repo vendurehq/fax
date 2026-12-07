@@ -52,6 +52,7 @@ impl Fax {
         let reload = self.reply_open && self.hidden_draft_in_page();
         self.reply_open = false;
         self.reply_picker = None;
+        self.end_chip_preview_of(super::attach_preview::Owner::Reply, cx);
         let signature = self.reply_signature();
         self.reply
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
@@ -258,6 +259,28 @@ mod tests {
         // The box opens again empty.
         press(cx, window, "r");
         assert!(cx.read(|cx| fax.read(cx).reply.read(cx).is_empty(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn escape_ends_the_chip_preview_of_the_box(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        press(cx, window, "r");
+        let dir = std::env::temp_dir().join(format!("fax-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plan.pdf");
+        std::fs::write(&path, b"data").unwrap();
+        let file = crate::attach::file(&path).unwrap();
+        cx.update(|cx| fax.update(cx, |fax, cx| fax.reply_files.add(vec![file], cx)));
+        press(cx, window, "cmd-y");
+        assert!(cx.read(|cx| fax.read(cx).files.chip.is_some()));
+        // Back in the text, Escape closes the box.
+        cx.update_window(window, |_, window, cx| fax.update(cx, |fax, cx| fax.reply.update(cx, |reply, cx| reply.focus(window, cx))))
+            .unwrap();
+        press(cx, window, "escape");
+        assert!(!is_open(cx, &fax));
+        assert!(cx.read(|cx| fax.read(cx).files.chip.is_none()));
     }
 
     #[gpui_kit::test]
