@@ -379,9 +379,12 @@ impl Fax {
             self.unsent.list.len()
         );
         if report.sent > 0 {
-            let text = if report.sent == 1 { "Message sent".to_string() } else { format!("{} sent", messages(report.sent)) };
             self.play(super::sound::Sound::Sent);
-            self.show_notice(text, None, cx);
+            // One message gives the notice of a direct send.
+            match report.sent {
+                1 => self.sent(cx),
+                count => self.show_notice(format!("{} sent", messages(count)), None, cx),
+            }
             self.load_draft_count(cx);
             self.sync(cx);
         }
@@ -950,7 +953,23 @@ mod tests {
             fax.unsent.sending = true;
             fax.outbox_end(&session, cx);
             assert_eq!(fax.status, "1 message refused by Gmail: HTTP 400 invalidArgument");
-            assert!(fax.notice.as_ref().is_some_and(|n| n.text == "Message sent"));
+            assert!(fax.notice.as_ref().is_some_and(|n| n.text == "Sent"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_from_the_outbox_gives_the_notice_of_a_direct_send(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx);
+        with(cx, window, &fax, |fax, _, cx| {
+            assert!(fax.add_unsent(Some("r-1".into()), Some("a".into()), raw(), false));
+            let session = fax.gmail.clone().unwrap();
+            let reply = fax.next_unsent(&session).unwrap();
+            assert!(fax.attempted(&session, reply, Attempt { draft: Some("r-1".into()), result: Ok(()) }, cx));
+            fax.unsent.sending = true;
+            fax.outbox_end(&session, cx);
+            assert!(fax.notice.as_ref().is_some_and(|n| n.text == "Sent"));
+            // The reply box closed when the reply went into the outbox, as after a direct send.
+            assert!(!fax.reply_open);
         });
     }
 
