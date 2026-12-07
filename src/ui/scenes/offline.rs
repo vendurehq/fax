@@ -47,6 +47,36 @@ impl Act for SignOut {
     }
 }
 
+/// Move this thread to the inbox while the connection is lost, and open the inbox.
+struct MoveToInboxOffline(&'static str);
+
+impl Act for MoveToInboxOffline {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        let Some(session) = fax.gmail.clone() else {
+            return;
+        };
+        fax.act(self.0, Kind::MoveToInbox, window, cx);
+        let action = fax.next_action - 1;
+        fax.finished(action, &session, Err(lost()), cx);
+        fax.set_view(crate::ui::View::Inbox, cx);
+    }
+}
+
+/// Show the import of a setup file with another Google client than the one of the
+/// session. The client ID has its suffix put together at run time, so that the binary
+/// has no client ID.
+struct ImportOtherClient;
+
+impl Act for ImportOtherClient {
+    fn play(&self, fax: &mut Fax, window: &mut Window, cx: &mut Context<Fax>) {
+        let id = format!("210987654321-other.{}", ["apps", "googleusercontent", "com"].join("."));
+        let text = format!(
+            r#"{{ "version": 1, "google_client": {{ "id": "{id}", "secret": "demo-secret-0000" }} }}"#
+        );
+        fax.import_text(&text, window, cx);
+    }
+}
+
 /// Click Sign out on the settings page once.
 struct SettingsSignOut;
 
@@ -120,6 +150,22 @@ pub const SCENES: &[Scene] = &[
             Press("cmd-,"),
             Do(&super::settings::End),
             Do(&Clear),
+        ],
+    },
+    Scene {
+        name: "offline-move-to-inbox",
+        about: "A thread moved to the inbox from All Mail without a connection: it shows in the inbox list at once (the list is scrolled to its end, where its date puts it), with its notice and the sidebar line \"Offline. 1 change waits\"",
+        steps: &[Do(&super::search::AllMail), Do(&MoveToInboxOffline("kickoff")), Open("kickoff"), Do(&super::search::ListEnd)],
+    },
+    Scene {
+        name: "offline-import-client",
+        about: "The import of a setup file with another Google client while changes wait, after the first `Enter`: the dialog stays and says that the changes are not in Gmail yet, as the status line and the sidebar do",
+        steps: &[
+            Open("contract"),
+            Do(&ArchiveOffline(&["roadmap", "standup"])),
+            Press("cmd-,"),
+            Do(&ImportOtherClient),
+            Press("enter"),
         ],
     },
     Scene {

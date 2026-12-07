@@ -264,6 +264,13 @@ impl Fax {
         }
     }
 
+    /// The warning that a click to drop the queue shows in a dialog, while its second
+    /// click can come. `None` when no warning shows.
+    pub(super) fn drop_warning(&self) -> Option<String> {
+        let count = self.offline.warned?;
+        Some(format!("{} not in Gmail yet. Import again to drop them.", changes(count)))
+    }
+
     /// Give the threads the changes of the queue. A thread that a queued change took out
     /// of the open view leaves the list.
     pub(super) fn overlay(&mut self, threads: Vec<Thread>) -> Vec<Thread> {
@@ -1002,6 +1009,7 @@ mod tests {
             assert_eq!(fax.status, "1 change not in Gmail yet. Click again to drop them");
             assert_eq!(fax.offline.warned, Some(1));
             assert!(fax.setup_file_is_open(), "the dialog stays");
+            assert_eq!(fax.drop_warning().as_deref(), Some("1 change not in Gmail yet. Import again to drop them."));
             assert_eq!(queued(fax).len(), 1);
         });
         // The second import goes on. A test build writes no configuration, so it stops

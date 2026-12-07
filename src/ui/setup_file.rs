@@ -564,6 +564,18 @@ impl Fax {
                                 div().text_color(p.text_secondary).child(line)
                             })),
                     )
+                    .when_some(self.drop_warning(), |body, warning| {
+                        body.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .p(px(10.))
+                                .rounded(theme::RADIUS_8)
+                                .bg(p.selected)
+                                .child(icon("triangle-alert", p.destructive_text))
+                                .child(div().flex_1().min_w_0().text_color(p.text_secondary).child(warning)),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(theme::TEXT_MINI)
