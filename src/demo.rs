@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use chrono::{Duration, Local, TimeZone};
 
 use crate::attachments;
+use crate::calendar::{Item, Span};
 use crate::contacts::Contacts;
 use crate::filters::{Action, Criteria, Filter};
 use crate::gmail::{Attachment, AttachmentBody, Label, Message, Thread};
@@ -482,6 +483,35 @@ pub fn cancelled_invite() -> Thread {
         "Cancelled event: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)",
         "This event has been cancelled and removed from your calendar.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)",
     )
+}
+
+/// The events of the user on the day of a demo invite at `span`, as
+/// `calendar::day` gives them: an event of the whole day, an event before the
+/// invite, an event that overlaps its end, and a free event after it. The
+/// times are relative to the invite, so the rows do not depend on the zone of
+/// the Mac.
+pub fn agenda(span: Span) -> Vec<Item> {
+    let start = match span {
+        Span::Time(start, _) => start,
+        Span::Days(first, _) => Local
+            .from_local_datetime(&first.and_hms_opt(10, 0, 0).unwrap_or_default())
+            .earliest()
+            .map_or_else(chrono::Utc::now, |at| at.to_utc()),
+    };
+    let day = start.with_timezone(&Local).date_naive();
+    let item = |uid: &str, title: &str, span: Span, free: bool| Item {
+        uid: format!("{uid}@example.com"),
+        title: title.into(),
+        span,
+        free,
+    };
+    let at = |from: i64, to: i64| Span::Time(start + Duration::minutes(from), start + Duration::minutes(to));
+    vec![
+        item("freeze", "Release freeze", Span::Days(day, day.succ_opt().unwrap_or(day)), false),
+        item("standup", "Daily standup", at(-90, -75), false),
+        item("review", "Design review with Maya", at(60, 120), false),
+        item("walk", "Lunch walk", at(150, 180), true),
+    ]
 }
 
 /// An archived thread with a body of about 3 MB and one inline image of

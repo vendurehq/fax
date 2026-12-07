@@ -2563,7 +2563,7 @@ impl Fax {
         if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
             return cx.stop_propagation();
         }
-        if modifiers.shift && self.invite_key(key, cx) {
+        if modifiers.shift && self.invite_key(key, window, cx) {
             return cx.stop_propagation();
         }
         let selected = self.selected.clone();
@@ -2666,6 +2666,9 @@ impl Fax {
         }
         if self.unsent.view.is_some() {
             return self.close_outbox(window, cx);
+        }
+        if self.close_invite_note(window, cx) {
+            return;
         }
         if self.close_editor(window, cx) {
             return;
