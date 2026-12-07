@@ -44,7 +44,8 @@
 | `Tab` | In the search palette: complete the filter of the last word |
 | `⌘↵` | Send the message or the reply |
 | `⌘⇧↵` | Send the message or the reply later: choose a time |
-| `⌘⇧S` | Remove the signature from the message or the reply |
+| `⌘⇧S` | Remove the signature from the message or the reply. Again: put the default signature back |
+| `⌘⇧L` | Signatures of the message or the reply: `↵` chooses the highlighted signature. `⌘Z` right after it gives the old signature back |
 | `⌘⇧O` | Open or close the quoted original |
 | `⌘⇧A` | Attach files to the message or the reply |
 | `⌘Y` | Show a file of the message or the reply in Quick Look: the file of the chip with the focus, or else the first file. See [Attachments](writing.md#new-messages) |
