@@ -40,7 +40,7 @@ pub const SCENES: &[Scene] = &[
     },
     Scene {
         name: "reply-open",
-        about: "The reply box after `r`: empty, with the caret and the signature",
+        about: "The reply box after `r`: empty, with the caret and the signature. The thread has no row at its end",
         steps: &[Open("contract"), Press("r")],
     },
     Scene {

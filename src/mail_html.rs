@@ -162,6 +162,9 @@ pub struct Page<'a> {
     pub recipients: &'a HashSet<String>,
     /// HTML mail shows its own colors also on a dark page.
     pub original_colors: bool,
+    /// The page ends with the row that answers the newest message. The row
+    /// does not show while the reply box is open.
+    pub end_row: bool,
 }
 
 /// The link of one row. Gmail ids have letters, digits and dots only, and
@@ -523,7 +526,7 @@ pub fn document(
         .collect();
     // A thread of drafts only has nothing to answer.
     let last = thread.last();
-    let end = if last.is_draft() { String::new() } else { end_row(&last.id, page.token) };
+    let end = if last.is_draft() || !page.end_row { String::new() } else { end_row(&last.id, page.token) };
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
@@ -609,6 +612,12 @@ mod tests {
             assert!(end.contains(&format!("</svg>{name}</a>")), "{end}");
         }
         assert!(end.starts_with("<nav class=\"end\">") && end.contains("</nav></main>"));
+    }
+
+    #[test]
+    fn a_page_for_the_open_reply_box_has_no_end_row() {
+        let page = document(&thread(None), false, |_| String::new(), &Page { end_row: false, ..page() });
+        assert!(!page.contains("class=\"end\""), "{page}");
     }
 
     #[test]
@@ -814,6 +823,7 @@ mod tests {
             quotes: Box::leak(Box::default()),
             recipients: Box::leak(Box::default()),
             original_colors: false,
+            end_row: true,
         }
     }
 

@@ -418,6 +418,7 @@ mod tests {
             quotes: &Default::default(),
             recipients: &Default::default(),
             original_colors: false,
+            end_row: true,
         };
         let page = document(&thread, false, |_| String::new(), &page);
         let urls = fax_urls(&page);

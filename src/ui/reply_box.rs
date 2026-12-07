@@ -21,7 +21,6 @@ impl Fax {
             return;
         }
         let opens = !self.reply_open;
-        let reload = opens && self.hidden_draft_in_page();
         self.reply_open = true;
         self.reply.update(cx, |reply, cx| reply.focus(window, cx));
         if opens {
@@ -31,8 +30,8 @@ impl Fax {
             let reply = self.reply.clone();
             window.on_next_frame(move |_, cx| reply.update(cx, |reply, cx| reply.script("fax.scroll(0)", cx)));
         }
-        if reload {
-            self.load_mail(cx);
+        if opens {
+            self.reload_at_newest(cx);
         }
         cx.notify();
     }
@@ -49,7 +48,7 @@ impl Fax {
     /// Close the reply box and start it again empty, for the open thread. The page
     /// shows the draft of the box again.
     pub(super) fn reset_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let reload = self.reply_open && self.hidden_draft_in_page();
+        let reload = self.reply_open;
         self.reply_open = false;
         self.reply_picker = None;
         self.end_chip_preview_of(super::attach_preview::Owner::Reply, cx);
@@ -58,8 +57,23 @@ impl Fax {
             .update(cx, |reply, cx| reply.reset(signature, window, cx));
         self.reply_files = attach::FileList::default();
         if reload {
-            self.load_mail(cx);
+            self.reload_at_newest(cx);
         }
+    }
+
+    /// Load the page again for the state of the reply box: the end row and the
+    /// draft of the box show only while the box is closed. The page shows the
+    /// newest message.
+    fn reload_at_newest(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.hidden_draft();
+        let Some(newest) = self
+            .selected_thread()
+            .and_then(|thread| thread.messages.iter().rev().find(|m| Some(&m.id) != hidden.as_ref()))
+        else {
+            return;
+        };
+        self.folds.anchor = Some(format!("m-{}", newest.id));
+        self.load_mail(cx);
     }
 
     /// A click on Reply, Reply all or Forward, for the message `id` or else the
@@ -139,15 +153,6 @@ impl Fax {
     pub(super) fn hidden_draft(&self) -> Option<String> {
         self.reply_open.then(|| self.reply_draft_message()).flatten()
     }
-
-    /// The open thread has the draft of the reply box as a message.
-    fn hidden_draft_in_page(&self) -> bool {
-        let Some(id) = self.reply_draft_message() else {
-            return false;
-        };
-        self.selected_thread()
-            .is_some_and(|thread| thread.messages.iter().any(|m| m.id == id))
-    }
 }
 
 /// `thread` without the message `hidden`. A thread keeps at least one message.
@@ -223,7 +228,9 @@ mod tests {
         assert!(is_open(cx, &fax));
         assert!(cx.read(|cx| fax.read(cx).compose.is_none()));
         press(cx, window, "escape");
-        // A command click opens the composer.
+        // A command click opens the composer. Each open and close of the box
+        // loads the page again, with a new token.
+        let link = page_link(cx, &fax, "reply/a-2");
         cx.update_window(window, |_, window, cx| {
             fax.update(cx, |fax, cx| fax.mail_link(&link, true, window, cx))
         })
@@ -281,6 +288,25 @@ mod tests {
         press(cx, window, "escape");
         assert!(!is_open(cx, &fax));
         assert!(cx.read(|cx| fax.read(cx).files.chip.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn the_page_loads_again_without_the_end_row_while_the_box_is_open(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        open(cx, window, "a");
+        let token = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).files.token.clone());
+        let anchor = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).folds.anchor.clone());
+        let closed = token(cx);
+        press(cx, window, "r");
+        let opened = token(cx);
+        assert_ne!(opened, closed);
+        assert_eq!(anchor(cx), Some("m-a-2".into()));
+        // A second Reply does not load the page again.
+        press(cx, window, "r");
+        assert_eq!(token(cx), opened);
+        press(cx, window, "escape");
+        assert_ne!(token(cx), opened);
     }
 
     #[gpui_kit::test]

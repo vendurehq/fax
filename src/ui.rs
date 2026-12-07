@@ -2176,6 +2176,7 @@ impl Fax {
             quotes: &quotes,
             recipients: &recipients,
             original_colors: thread.is_some_and(|t| self.original_colors(t)),
+            end_row: !self.reply_open,
         };
         if let (Some(web), Some(thread)) = (&self.web, thread) {
             let images = self.remote_images(thread);
