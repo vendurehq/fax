@@ -631,7 +631,7 @@ impl Fax {
                         .hover(|style| style.bg(p.hover))
                         .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx)))
                         .child("Undo")
-                        .child(kbd("Z", p)),
+                        .child(key_hint("Z", p.text_tertiary)),
                 )
             })
             .when_some(notice.reopen, |notice, reopen| {
@@ -653,7 +653,7 @@ impl Fax {
                         .hover(|style| style.bg(p.hover))
                         .on_click(cx.listener(move |this, _, window, cx| this.reopen(reopen, window, cx)))
                         .child(label)
-                        .child(kbd(key, p)),
+                        .child(key_hint(key, p.text_tertiary)),
                 )
             })
             .when(notice.reveal.is_some(), |notice| {
@@ -671,7 +671,7 @@ impl Fax {
                         .hover(|style| style.bg(p.hover))
                         .on_click(cx.listener(|this, _, _, cx| this.reveal_saved(cx)))
                         .child("Show in Finder")
-                        .child(kbd("⌥⌘R", p)),
+                        .child(key_hint("⌥⌘R", p.text_tertiary)),
                 )
             });
         Some(
@@ -705,6 +705,19 @@ pub(super) fn undo_of(ops: &[Op]) -> Vec<Op> {
             Op::Untrash => Op::Trash,
         })
         .collect()
+}
+
+/// A key hint inside a control, such as a button or a field: the key as text in
+/// `color`, without a box. The control has the same padding on both sides, so
+/// the space after the hint is the space before the label. Use `kbd` for a
+/// hint that is not in a control, such as in a menu row, a footer or a tooltip.
+pub(super) fn key_hint(key: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .text_size(theme::TEXT_MINI)
+        .font_weight(theme::WEIGHT_MEDIUM)
+        .text_color(color)
+        .child(key)
 }
 
 /// A key hint: the `Kbd` of Vendure.

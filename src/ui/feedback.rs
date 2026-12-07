@@ -18,7 +18,7 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::key_hint;
 use super::{Fax, SYSTEM_VIEWS, View, icon, primary_button};
 use crate::theme::{self, Palette};
 
@@ -380,7 +380,7 @@ impl Fax {
                     .hover(|style| style.bg(p.hover).text_color(p.text_secondary))
                     .on_click(cx.listener(|this, _, window, cx| this.close_feedback(window, cx)))
                     .child("Cancel")
-                    .child(kbd("Esc", p)),
+                    .child(key_hint("Esc", p.text_tertiary)),
             )
             .child(
                 div()

@@ -44,10 +44,10 @@ While Fax runs and you are signed in, Fax keeps one connection to the IMAP serve
 
 ## Calendar invites
 
-When you open a mail with a calendar invite, Fax asks your primary Google Calendar for the event with the ID of the invite (`events.list` with `iCalUID`), once per invite while Fax runs. When you answer, Fax sets only your own answer on that event (`events.patch`), and Google Calendar sends the answer to the organizer (`sendUpdates=all`). Fax reads no other event, never creates or deletes an event, and sends no request before you open an invite.
+When you open a mail with a calendar invite, Fax asks your primary Google Calendar for the event with the ID of the invite (`events.list` with `iCalUID`), once per invite while Fax runs. For the agenda of the card, Fax also asks once for your events of the day of the invite (`events.list` with `timeMin` and `timeMax`). The reply has only the time, the title, the status, the transparency and your answer of each event (`fields` and `maxAttendees=1`): no guests, descriptions or links. The titles stay on your Mac. When you answer, Fax sets only your own answer and note on that event (`events.patch`), and Google Calendar sends the answer to the organizer (`sendUpdates=all`). Fax reads no event of another day or another calendar, never creates or deletes an event, and sends no request before you open an invite.
 
 - **The scope.** This needs the scope `https://www.googleapis.com/auth/calendar.events`. Google describes it as "View and edit events on all your calendars". A sign-in from before this scope keeps working: the invite shows the event without the buttons, and the row **Answers to invites** in Settings says to sign in again. Sign out and sign in again to turn it on.
-- **The invite is hostile input.** Fax reads only the fields of the card and shows them as text. It opens no link, loads nothing and shows no HTML from the invite.
+- **The invite is hostile input.** Fax reads only the fields of the card and shows them as text. The titles of the agenda are hostile input too, and show as text. It opens no link, loads nothing and shows no HTML from the invite.
 - **The log.** Fax writes no title, address or ID of an event to stderr.
 - Demo mode, a capture and a test build send no calendar request.
 
