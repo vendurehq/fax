@@ -36,6 +36,15 @@ pub struct Recipient {
     pub email: String,
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Prefill {
+    pub to: Vec<Recipient>,
+    pub cc: Vec<Recipient>,
+    pub bcc: Vec<Recipient>,
+    pub subject: String,
+    pub body: String,
+}
+
 /// The message to send. Each address is `email` or `Name <email>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outgoing {
@@ -296,6 +305,18 @@ impl Composer {
             later_at: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Initialize a new composer from a validated link. The fill emits no edit.
+    pub(crate) fn prefill(&mut self, fields: Prefill, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, chips) in FIELDS.into_iter().zip([fields.to, fields.cc, fields.bcc]) {
+            let state = self.field(field);
+            state.shown = field == Field::To || !chips.is_empty();
+            state.chips = chips;
+        }
+        self.subject.update(cx, |input, cx| input.set_value(fields.subject, window, cx));
+        self.editor.update(cx, |editor, cx| editor.set_plain_body(&fields.body, window, cx));
+        cx.notify();
     }
 
     /// Fill the dialog for an answer to a message: a reply all, a reply to

@@ -259,12 +259,15 @@ impl Fax {
         self.show_setup_file(dialog, window, cx);
     }
 
-    /// The URLs that Finder gives to the app, such as after a double-click on a
-    /// setup file.
+    /// Open a Fax link or import a setup file from macOS.
     pub fn open_urls(&mut self, urls: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let paths: Vec<PathBuf> = urls.iter().filter_map(|url| setup_file::file_path(url)).collect();
+        let (actions, files): (Vec<_>, Vec<_>) = urls.iter().partition(|url| super::external::handles(url));
+        let paths: Vec<PathBuf> = files.into_iter().filter_map(|url| setup_file::file_path(url)).collect();
         if !paths.is_empty() {
             self.import_paths(paths, window, cx);
+        }
+        for url in actions {
+            self.open_external(url, window, cx);
         }
     }
 

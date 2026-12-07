@@ -950,6 +950,18 @@
     },
     output,
     send() { post(output()); },
+    // A link supplies plain text. Keep the signature and report no edit.
+    setPlainBody(text) {
+      bodyNodes().forEach((node) => node.remove());
+      const paragraph = document.createElement('p');
+      text.split('\n').forEach((line, i) => {
+        if (i) paragraph.append(document.createElement('br'));
+        paragraph.append(line);
+      });
+      if (!text || text.endsWith('\n')) paragraph.append(document.createElement('br'));
+      doc.insertBefore(paragraph, signature() || quote());
+      changed();
+    },
     // The scenes use the functions below.
     setBody(html) {
       bodyNodes().forEach((n) => n.remove());

@@ -36,6 +36,7 @@ mod actions;
 pub(crate) mod attach;
 mod bulk;
 mod drafts;
+mod external;
 mod feedback;
 mod files;
 mod filter_list;
@@ -191,6 +192,8 @@ fn row_key(id: &str) -> u64 {
 
 struct Compose {
     view: Entity<Composer>,
+    /// A link filled this message, and the user has not edited it.
+    unmodified_link: bool,
     /// A send of this message runs.
     sending: bool,
     /// The message that the composer answers or forwards.
@@ -2338,8 +2341,20 @@ impl Fax {
             ComposerEvent::Schedule(message, at) => {
                 this.send_composed(view.clone(), message.clone(), Some(*at), window, cx)
             }
-            ComposerEvent::Close => this.close_composer(cx),
-            ComposerEvent::Changed => this.composer_changed(cx),
+            ComposerEvent::Close => {
+                if this.compose.as_ref().is_some_and(|compose| compose.unmodified_link) {
+                    this.discard_composer(cx);
+                    this.focus.focus(window, cx);
+                } else {
+                    this.close_composer(cx);
+                }
+            }
+            ComposerEvent::Changed => {
+                if let Some(compose) = this.compose.as_mut() {
+                    compose.unmodified_link = false;
+                }
+                this.composer_changed(cx);
+            }
             ComposerEvent::Snapshot(message) => {
                 this.composer_snapshot(view, message.clone(), cx);
                 // A close without a change to save closes at once.
@@ -2356,6 +2371,7 @@ impl Fax {
         let job = self.composer_job(view.clone());
         self.compose = Some(Compose {
             view: view.clone(),
+            unmodified_link: false,
             sending: false,
             answer: None,
             job,
@@ -2792,37 +2808,47 @@ fn own_page(url: &str, loaded: &str) -> bool {
     !loaded.is_empty() && url.split('#').next() == Some(loaded)
 }
 
+fn open_mail_link_outside(url: &str) -> bool {
+    let external = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme));
+    // In a capture, the browser would take the focus.
+    if external && !cfg!(test) && !crate::focus_guard::in_capture() {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    external
+}
+
+fn navigate_mail(url: String, page: &str, on_link: impl FnOnce(String)) -> bool {
+    // A mail cannot invoke an action through the app URL handler.
+    if external::handles(&url) {
+        return false;
+    }
+    if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
+        on_link(url);
+        return false;
+    }
+    // A link or refresh in a mail cannot load a different page.
+    !open_mail_link_outside(&url) && own_page(&url, page)
+}
+
 fn mail_web_view(
     page: Rc<RefCell<String>>,
     on_link: impl Fn(String, bool) + 'static,
 ) -> WebViewBuilder<'static> {
-    fn open_outside(url: &str) -> bool {
-        let external = ["http://", "https://", "mailto:"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme));
-        // In a capture, the browser would take the focus.
-        if external && !crate::focus_guard::in_capture() {
-            let _ = std::process::Command::new("open").arg(url).spawn();
-        }
-        external
-    }
     WebViewBuilder::new()
         .with_javascript_disabled()
         // A store that is not saved: an image host gets no cookie of an
         // earlier session, and none of the editor.
         .with_incognito(true)
         .with_navigation_handler(move |url| {
-            if url.starts_with("fax-attachment:") || url.starts_with("fax:") {
+            navigate_mail(url, &page.borrow(), |url| {
                 // The page has no script, so the modifiers come from AppKit.
                 on_link(url, crate::quick_look::command_down());
-                return false;
-            }
-            // Each other URL, such as `data:`, `about:` or `file:` from a link
-            // or a meta refresh of a mail, does not load.
-            !open_outside(&url) && own_page(&url, &page.borrow())
+            })
         })
         .with_new_window_req_handler(|url, _| {
-            open_outside(&url);
+            open_mail_link_outside(&url);
             NewWindowResponse::Deny
         })
 }
@@ -3279,7 +3305,9 @@ impl Fax {
     }
 
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let status = if !self.queued.is_empty() {
+        let status = if external::is_status(&self.status) {
+            self.status.clone().into_any_element()
+        } else if !self.queued.is_empty() {
             format!("Jev sorts {} threads…", self.queued.len()).into_any_element()
         } else if self.jev_key().is_none() {
             self.render_jev_off(p, cx).into_any_element()
