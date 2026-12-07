@@ -14,7 +14,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::actions::kbd;
+use super::actions::key_hint;
 use super::{Fax, from, icon, icon_button, primary_button, with_tip};
 use crate::editor::{self, Editor, EditorEvent};
 use crate::signature::Signature;
@@ -585,11 +585,11 @@ impl Fax {
                         this.close_signature_editor(window, cx);
                     }))
                     .child("Cancel")
-                    .child(kbd("Esc", p)),
+                    .child(key_hint("Esc", p.text_tertiary)),
             )
             .child(
                 primary_button("signature-editor-save", "Save", p)
-                    .child(kbd("⌘↵", p).ml(px(6.)))
+                    .child(key_hint("⌘↵", p.primary_text.opacity(0.7)).ml(px(6.)))
                     .on_click(cx.listener(|this, _, _, cx| this.save_signature_editor(cx))),
             );
         Some(
