@@ -10,7 +10,7 @@ When a sync of the inbox finds new mail, macOS shows a notification with the sen
 - A thread far down the list, below the first 50, has no message data in Fax. When it comes into the first 50 with a changed history id and an unread newest message from another person, Fax counts that message as new. A label change in another client on such an unread thread can thus show a notification.
 - There is no notification while the Fax window is active and shows the inbox.
 - When one sync finds new mail in more than 3 threads, the first 3 show a notification each, and one more notification says how many others came. A click on it opens the inbox.
-- Fax asks macOS for the permission the first time it would show a notification, not at the start. If you deny it, Fax shows no error. The settings row (`⌘,`) then says `Off in macOS`. To change the permission, open **System Settings › Notifications › Fax**.
+- Fax asks macOS for permission the first time it has a notification or a nonzero Dock count to show. If you deny it, the settings row (`⌘,`) says `Off in macOS`. To change the permission, open **System Settings › Notifications › Fax**.
 - Fax checks for new mail each 60 seconds while the window is active and each 5 minutes while it is not. While the IMAP signal runs (**Instant new mail** in the settings), Gmail tells Fax about new inbox mail at once, and the check runs each 10 minutes (see [Sync and Gmail quota](sync-and-quota.md)). The check syncs the open view. While a label view is open (such as Starred, Sent or one of your labels), its history sync also finds new inbox mail and shows the notification. While All Mail or a search is open, there is no notification: their sync lists the threads of the view only. The new mail then shows a notification when it is still unread at the next sync of the inbox. When Gmail has no history from the last sync on, or when a sync has too many changes, the sync of a label view lists its threads and the new inbox mail shows no notification until the inbox syncs.
 
 ## Only for Action required
@@ -35,9 +35,11 @@ Both sounds are off by default. When you turn a sound on, it plays once, so that
 
 ## Dock badge
 
-The Dock icon shows the count of unread threads in the inbox. With 0, there is no badge. The count changes after each sync, and when you open, archive, delete or mark a thread in Fax.
+The Dock icon shows the count of unread threads in the inbox. With 0, there is no badge. Fax uses the stored inbox at startup. The count changes after each sync, and when you open, archive, delete or mark a thread in Fax.
 
 The count comes from the inbox threads that Fax has loaded: the 50 newest, and more when you scroll. With more unread threads further down, the badge shows fewer than Gmail web. The badge sends no request to Gmail.
+
+Turn on **Badge app icon** in **System Settings › Notifications › Fax**. Fax asks macOS for badge permission when it first has a count to show. If you already allowed notifications, macOS keeps your choice and does not prompt again. If the badge stays off, check **Badge app icon** in System Settings.
 
 ## Settings
 
