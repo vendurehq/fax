@@ -34,6 +34,7 @@ use crate::theme::{self, Palette, palette};
 // Keep this list sorted by module name.
 mod actions;
 pub(crate) mod attach;
+mod attach_preview;
 mod bulk;
 mod drafts;
 mod external;
@@ -2306,6 +2307,7 @@ impl Fax {
             return None;
         };
         let quote = self.reply.read(cx).quote().cloned();
+        self.end_chip_preview_of(attach_preview::Owner::Reply, cx);
         let files = self.reply_files.take();
         let reply = drafts::reply_message(
             thread.last(),
@@ -2388,6 +2390,9 @@ impl Fax {
                 this.focus.focus(window, cx);
             }
             ComposerEvent::Resolve(resolution) => this.resolve(*resolution, window, cx),
+            ComposerEvent::Preview(index) => {
+                this.preview_chip(attach_preview::Owner::Compose, *index, cx)
+            }
         });
         let job = self.composer_job(view.clone());
         self.compose = Some(Compose {
@@ -2451,6 +2456,10 @@ impl Fax {
         if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() && self.settings.is_none() {
             self.open_reply(window, cx);
             return self.attach_to_reply(window, cx);
+        }
+        if modifiers.platform && !modifiers.shift && !modifiers.alt && key == "y" && self.compose.is_none() && self.files.picker.is_none() && self.settings.is_none() {
+            self.preview_reply_files(window, cx);
+            return cx.stop_propagation();
         }
         if modifiers.platform && modifiers.shift && key == "f" && self.compose.is_none() && self.selected.is_some() && self.settings.is_none() {
             if self.aliases.len() > 1 {
@@ -4091,6 +4100,7 @@ impl Render for Fax {
         if self.compose.is_none() && window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
+        self.guard_chip_preview(cx);
         let p = palette(cx);
         // The native web view draws above all GPUI content, so hide it
         // when no thread is open and while the composer covers the window.

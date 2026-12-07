@@ -78,6 +78,8 @@ pub enum ComposerEvent {
     Close,
     /// The user changed the message.
     Changed,
+    /// Show file `index` in Quick Look.
+    Preview(usize),
     /// The message as it is now, after `snapshot`, for a save of the draft.
     Snapshot(Outgoing),
     /// The user discards the message and its draft.
@@ -480,9 +482,19 @@ impl Composer {
         cx.notify();
     }
 
-    #[cfg(test)]
     pub fn files(&self) -> &[Attached] {
         self.files.files()
+    }
+
+    /// Say why something did not go as the user wished, in the footer.
+    pub fn set_note(&mut self, note: String, cx: &mut Context<Self>) {
+        self.note = Some(note);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 
     #[cfg(test)]
@@ -493,6 +505,20 @@ impl Composer {
     /// The files of the dialog, for the scenes.
     pub fn file_list(&mut self) -> &mut FileList {
         &mut self.files
+    }
+
+    fn preview_file(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(ComposerEvent::Preview(index));
+    }
+
+    /// `⌘Y`: show the file of the chip with the focus, or else the first file.
+    fn preview_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files.is_empty() {
+            return;
+        }
+        let index = self.files.focused(window).unwrap_or(0);
+        self.files.focus(index, window, cx);
+        cx.emit(ComposerEvent::Preview(index));
     }
 
     fn remove_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1036,6 +1062,9 @@ impl Composer {
             "c" if shortcut => self.show(Field::Cc, window, cx),
             "b" if shortcut => self.show(Field::Bcc, window, cx),
             "a" if shortcut => self.attach(window, cx),
+            "y" if keystroke.modifiers.platform && !keystroke.modifiers.shift && !keystroke.modifiers.alt => {
+                self.preview_files(window, cx)
+            }
             "d" if shortcut => self.discard(window, cx),
             "f" if shortcut => self.toggle_from(window, cx),
             "t" if shortcut => self.toggle_templates(window, cx),
@@ -1663,6 +1692,7 @@ impl Render for Composer {
                     p,
                     cx,
                     Self::remove_file,
+                    Self::preview_file,
                 ))
                 .test_support()
         });

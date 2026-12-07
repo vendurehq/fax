@@ -834,6 +834,16 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn clock_at(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>, at: i64) {
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.scheduled.offset = at - chrono::Utc::now().timestamp();
+                fax.check_schedule(cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
     fn waiting(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Option<(String, crate::schedule::Ask)> {
         cx.read(|cx| {
             let (entry, ask) = fax.read(cx).scheduled.schedule.asked()?;
@@ -859,9 +869,9 @@ mod tests {
         cx.run_until_parked();
         let entries = cx.read(|cx| fax.read(cx).scheduled.schedule.entries().to_vec());
         assert_eq!(entries.len(), 1);
-        let tomorrow = 22 * 3600 + 30 * 60;
+        let at = entries[0].at;
         let time = |at: i64| crate::ui::later::local(at).format("%H:%M").to_string();
-        assert_eq!(time(entries[0].at), "08:00");
+        assert_eq!(time(at), "08:00");
         let drafts = demo_drafts(cx, &fax);
         assert_eq!(drafts.len(), 1);
         assert_eq!(entries[0].draft, drafts[0].0.id);
@@ -876,11 +886,11 @@ mod tests {
         });
 
         // Not before its time.
-        clock(cx, &fax, tomorrow - 1);
+        clock_at(cx, &fax, at - 60);
         assert!(outbox(cx, &fax).is_empty());
         // At its time, Fax reads the draft and sends it without its header. Demo mode
         // has no network: the send fails, the message stays a draft, and Fax asks.
-        clock(cx, &fax, tomorrow);
+        clock_at(cx, &fax, at);
         let sent = outbox(cx, &fax);
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("To: ann@example.com\r\n"), "{}", sent[0]);
@@ -942,7 +952,8 @@ mod tests {
                 fax.demo_change_draft("r-later-1");
             })
         });
-        clock(cx, &fax, 90 * 60);
+        let at = cx.read(|cx| fax.read(cx).scheduled.schedule.get("r-later-1").unwrap().at);
+        clock_at(cx, &fax, at);
         assert!(outbox(cx, &fax).is_empty());
         cx.read(|cx| {
             let fax = fax.read(cx);
