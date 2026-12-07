@@ -21,6 +21,7 @@
 | `n` | Not this: in the view of a smart filter, the open thread does not match |
 | `⇧M` | Edit the smart filter of the open view |
 | `⇧H` | Show what the smart filters did, with Undo |
+| `⇧O` | The [outbox](writing.md#outbox): the messages that wait for a connection. `↵` takes the highlighted message back to the composer |
 | `⇧Y` | Sync smart filters across Macs: turn on, review a change (Enter accepts, `d` declines), turn off (`t`) |
 | `⌘⇧E` | In the smart filter editor, suggest a description from the examples |
 | `⌘⇧G` | In the smart filter editor, save it and make a Gmail filter for the sender of its examples |
@@ -51,7 +52,7 @@
 | `⌘⇧T` | Templates of the message or the reply: `↵` inserts the highlighted template. The last row saves the text as a new template |
 | `⌘R` / `⌘D` | In the template list: rename or delete the highlighted template |
 | `⌘R` | Sync |
-| `⌘,` | Open or close the settings page (also **Fax › Settings…**). It takes the place of the list and the thread. The keys of the list and the thread do nothing there. The page has these settings: add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the state of Instant new mail, the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
+| `⌘,` | Open or close the settings page (also **Fax › Settings…**). It takes the place of the list and the thread. The keys of the list and the thread do nothing there. The page has these settings: add or remove the Jev key, the Undo Send time, Show images in mails, notifications for new mail and the Dock badge, the state of Instant new mail, Answers to invites (the calendar permission of the sign-in), the size of the local mail and Clear local mail, sign out, remove the Google client, import or export a setup file, the update check |
 | `⌘O` | In the settings or on the setup screen: import a setup file |
 | `⌘S` | In the settings: export a setup file |
 | `⌘⇧I` | Send feedback (also **Fax › Send Feedback…**): open a new GitHub issue in your browser. Not while the composer is open |

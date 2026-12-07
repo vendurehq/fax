@@ -477,6 +477,7 @@ fn decode_data(data: &str) -> Option<Vec<u8>> {
 fn parse_attachments(payload: &Part, html: Option<&str>) -> (Vec<Attachment>, bool) {
     let mut found = Vec::new();
     payload.attachments(&mut found);
+    attachments::drop_calendar_copies(&mut found);
     let metadata = payload.parts.is_empty()
         && payload.body.data.is_none()
         && payload.body.attachment_id.is_none();
@@ -3076,6 +3077,65 @@ mod tests {
         let listed: Vec<_> = attachments::listed(&message).iter().map(|a| a.part_id.clone()).collect();
         assert_eq!(listed, ["1", "2", "3", "4"]);
         assert!(message.has_attachment);
+    }
+
+    /// The structure of an invite from Google Calendar: the inline
+    /// `text/calendar` part has no file name, and `invite.ics` has its bytes.
+    fn invite_json(file: &str) -> Value {
+        let ics = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+        json!({
+            "id": "m2",
+            "internalDate": "1",
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/mixed",
+                "filename": "",
+                "headers": [header("Content-Type", "multipart/mixed; boundary=a")],
+                "body": {"size": 0},
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "multipart/alternative",
+                        "filename": "",
+                        "body": {"size": 0},
+                        "parts": [
+                            {"partId": "0.0", "mimeType": "text/plain", "filename": "",
+                             "body": {"size": 3, "data": b64("Hi\n")}},
+                            {"partId": "0.1", "mimeType": "text/calendar", "filename": "",
+                             "headers": [header("Content-Type", "text/calendar; method=REQUEST")],
+                             "body": {"size": ics.len(), "attachmentId": "ATT-inline"}}
+                        ]
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "application/ics",
+                        "filename": "invite.ics",
+                        "headers": [header("Content-Disposition", "attachment; filename=\"invite.ics\"")],
+                        "body": {"size": if file == "same" { ics.len() } else { 900 }, "attachmentId": "ATT-file"}
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn an_invite_lists_its_calendar_file_once() {
+        let message = parse_message(serde_json::from_value(invite_json("same")).unwrap());
+        let names: Vec<_> = message.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["invite.ics"]);
+        // The paperclip, the file list and the files of a forward agree.
+        assert!(message.has_attachment);
+        assert_eq!(attachments::listed(&message).len(), 1);
+        let quote = crate::reply::Quote::new(&message, crate::reply::Respond::Forward);
+        assert_eq!(crate::reply::forwarded_attachments(&message, &quote).len(), 1);
+    }
+
+    #[test]
+    fn a_different_calendar_file_is_listed_next_to_the_invite() {
+        let message = parse_message(serde_json::from_value(invite_json("other")).unwrap());
+        let names: Vec<_> = message.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["attachment.ics", "invite.ics"]);
+        assert_eq!(attachments::listed(&message).len(), 2);
     }
 
     #[test]

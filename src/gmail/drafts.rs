@@ -327,6 +327,26 @@ impl Gmail {
             .map_err(may_have_sent)
     }
 
+    /// `drafts.create` (10 units) with the raw message `raw`, as an upload. The outbox
+    /// makes the draft of a message with it. It is not repeated after a server error,
+    /// because Gmail may have made the draft.
+    pub fn create_raw_draft(&self, raw: &str, thread_id: Option<&str>) -> Result<DraftRef> {
+        if raw.contains(super::UPLOAD) {
+            anyhow::bail!("The message cannot go as an upload");
+        }
+        if raw.len() > super::MAX_MESSAGE {
+            anyhow::bail!("The message is too large for Gmail");
+        }
+        let metadata = body(None, thread_id);
+        let body = format!(
+            "--{upload}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
+             --{upload}\r\nContent-Type: message/rfc822\r\n\r\n{raw}\r\n--{upload}--\r\n",
+            upload = super::UPLOAD
+        );
+        let made: Value = self.upload(call(DRAFT_CREATE, false), false, "/drafts", body.into_bytes())?;
+        parse_ref(&made).ok_or_else(|| net::Unsure("Gmail gave no draft id".into()).into())
+    }
+
     /// The number of drafts, from the label `DRAFT` (1 unit).
     pub fn draft_count(&self) -> Result<usize> {
         let label: Value = self.get_with(

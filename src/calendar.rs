@@ -59,7 +59,7 @@ fn offline() -> Result<()> {
 pub fn find(auth: &Auth, uid: &str) -> Result<Found> {
     offline()?;
     let token = auth.access_token()?;
-    let tally = Tally::default();
+    let tally = Tally::calendar();
     let reply = net::authorized(token.clone(), || auth.renew(&token), |token| {
         net::call(true, Wait::Short, &tally, || {
             net::reply(
@@ -81,7 +81,7 @@ pub fn find(auth: &Auth, uid: &str) -> Result<Found> {
 pub fn answer(auth: &Auth, event: &Event, answer: Answer) -> Result<()> {
     offline()?;
     let token = auth.access_token()?;
-    let tally = Tally::default();
+    let tally = Tally::calendar();
     let url = format!("{EVENTS}/{}", net::encode(&event.id));
     let body = patch(&event.email, answer);
     net::authorized(token.clone(), || auth.renew(&token), |token| {

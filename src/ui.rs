@@ -55,6 +55,7 @@ pub(crate) mod later;
 mod local_search;
 mod notify;
 mod offline;
+mod outbox;
 mod palette;
 mod poll;
 mod profile;
@@ -411,6 +412,8 @@ pub struct Fax {
     inbox_zero: bool,
     /// The changes that wait for a connection. See `offline`.
     offline: offline::Offline,
+    /// The messages that wait for a connection. See `outbox`.
+    unsent: outbox::Outbox,
     /// The IMAP signal for new mail. See `instant`.
     instant: instant::Instant,
     /// The invite cards. See `invite`.
@@ -530,6 +533,7 @@ impl Fax {
             notify: notify::Notify::default(),
             inbox_zero: false,
             offline: offline::Offline::default(),
+            unsent: outbox::Outbox::default(),
             instant: instant::Instant::default(),
             invites: invite::Invites::default(),
             _subscriptions: subscriptions,
@@ -792,6 +796,7 @@ impl Fax {
         self.removed = Arc::default();
         self.history = history_sync::History::default();
         self.offline = offline::Offline::default();
+        self.unsent = outbox::Outbox::default();
         self.set_status("", cx);
     }
 
@@ -2504,6 +2509,10 @@ impl Fax {
                 self.log_key(key, cx);
                 return cx.stop_propagation();
             }
+            if self.unsent.view.is_some() {
+                self.outbox_key(key, window, cx);
+                return cx.stop_propagation();
+            }
         }
         if self.scheduled_key(key, window, cx) {
             return cx.stop_propagation();
@@ -2556,6 +2565,7 @@ impl Fax {
             ("m", true, _) => self.edit_view_filter(window, cx),
             ("h", true, _) => self.open_log(cx),
             ("y", true, _) => self.open_sync(cx),
+            ("o", true, _) => self.open_outbox(cx),
             ("n", false, Some(_)) => self.not_this(window, cx),
             ("l", true, _) => self.open_label_dialog(label_edit::Mode::Create, window, cx),
             ("r", true, _) if self.view_label().is_some() => {
@@ -2633,6 +2643,9 @@ impl Fax {
         if self.smart.log_view.is_some() {
             return self.close_log(window, cx);
         }
+        if self.unsent.view.is_some() {
+            return self.close_outbox(window, cx);
+        }
         if self.close_editor(window, cx) {
             return;
         }
@@ -2670,6 +2683,7 @@ impl Fax {
             || self.setup_file_is_open()
             || self.scheduled.covers()
             || self.templates.is_some()
+            || self.unsent.view.is_some()
     }
 }
 
@@ -3416,6 +3430,7 @@ impl Fax {
             )
             .children(self.render_update(p, cx))
             .children(self.render_offline(p))
+            .children(self.render_outbox_line(p, cx))
             .child(
                 div()
                     .flex()
@@ -4172,6 +4187,7 @@ impl Render for Fax {
             .children(self.render_smart_picker(p, cx))
             .children(self.render_smart_editor(p, cx))
             .children(self.render_log(p, cx))
+            .children(self.render_outbox(p, cx))
             .children(self.render_sync(p, cx))
             .children(self.render_setup_file(p, cx))
             .children(self.render_label_dialog(p, cx))

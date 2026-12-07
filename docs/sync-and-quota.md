@@ -40,6 +40,8 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
   fax: evict removed=0 bytes=0 total=0.01s
   fax: offline queued actions=1
   fax: offline replay sent=3 gone=0 failed=0 left=0
+  fax: outbox queued messages=1
+  fax: outbox send sent=1 refused=0 left=0
   ```
 
   `view` is a label id, `ALL` for All Mail or `SEARCH` for a search. The line never has the query. `path` is `history` for a history sync and `list` for a full sync. A history sync that must list the threads writes `list`. `page` is `first` for a sync, `next` for the next page and `fill` for rows that load again near your place. `outcome` is `done`, `failed`, `replaced` (a newer sync began) or `signed out`.
@@ -50,4 +52,4 @@ Gmail allows 6,000 quota units per minute for one user. A thread with bodies cos
 - **Attachments.** The list rows show a paperclip from the data that the list already loads: the `Content-Type` header of each message (`multipart/mixed`), which the headers fetch asks for at no extra cost. A bodies fetch knows the parts, so the paperclip then shows only for a real attachment. Open and Save load the bytes with one `messages.attachments.get` (20 units). A part whose bytes came with the message costs nothing.
 - **Inline images.** An open HTML mail that shows `cid:` images loads each image once with `messages.attachments.get` (20 units), one after the other, after its bodies. A thread with n such images costs 120 + 20 × n units. A thread with bodies that are there already loads no bodies again.
 - **Attached files.** A message without files goes to `messages.send` as JSON (100 units). A message with files or with images of the quote goes as one multipart upload to `upload/gmail/v1/users/me/messages/send` (100 units). A forward loads each attachment of the original with one `messages.attachments.get` (20 units), in the background. A forward of a mail with n attachments costs 120 + 20 × n units before the send.
-- **Send.** A send is tried again only when Gmail did not accept it. When the connection breaks or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
+- **Send.** A send is tried again only when Gmail did not accept it. When the request did not leave the Mac (no network, no DNS, no connection), the message goes into the [outbox](writing.md#outbox). When the connection breaks during the send of a draft, the message also goes into the outbox: a second `drafts.send` of the same draft cannot send it two times. When the connection breaks during the send of a new message without a draft (`messages.send`), or Gmail answers with a server error, Gmail may have sent the message. Fax then says so, keeps the message open and does not send it again. Check the Sent folder first.
