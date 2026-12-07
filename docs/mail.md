@@ -89,6 +89,17 @@ The attachments of a message show as rows below its body: an icon for the type, 
 - **Safety.** A row is a link with a random token that each page gets anew. A link in the mail cannot know it, so it cannot open or save a file. The rows are outside the part of the page that holds the mail, so the styles of the mail cannot change or cover them.
 - The status line shows `Saving report.pdf…` while the bytes load, and the error if a load fails. The bytes go to the file at once and leave memory.
 
+## Calendar invites
+
+A mail with a calendar invite shows a card below the subject: the title, the time, the place, the organizer and the guests. The card is part of the app, not of the mail page. Fax reads the `text/calendar` part of the mail, or else an `.ics` file of it, and shows its text as text. Fax does not open a link of the invite, does not load anything from it and does not show its description: the mail below the card has the text of the organizer.
+
+- **Answer.** Accept (`⇧A`), Maybe (`⇧T`) and Decline (`⇧N`), or the buttons of the card. The card marks the answer at once. Fax then sets your answer in your primary Google Calendar, and Google Calendar sends it to the organizer. If Google Calendar refuses it, the card shows the answer from before again, and the status line shows the error. While an answer is on its way, the card takes no other answer.
+- **Your answer.** When you open the invite, Fax finds its event in your Google Calendar once and marks the answer that the calendar has, also an answer from another app.
+- **No buttons.** The card shows a short note instead of the buttons when the sign-in does not have the calendar permission (sign in again, see [Privacy](privacy.md#calendar-invites)), when the event is not in your Google Calendar (for example, Gmail did not add it), when the calendar has the event but not as an invite to you, and when the invite changes one event of a series. Then answer in Google Calendar.
+- **Kinds.** Only an invite (`METHOD:REQUEST`) has buttons. A cancelled event (`METHOD:CANCEL`) shows the card with the title struck through and no buttons. An answer of a guest (`METHOD:REPLY`), another method, and a calendar file without a method show no card. The part stays a file of the mail.
+- **Time.** A time in UTC shows in the time zone of your Mac. A time with a time zone shows in that zone, with its name, such as `10:00 – 11:30 (Europe/Berlin)`. Fax does not convert it.
+- **Limits.** Fax reads a calendar part of at most 256 KB and 5,000 lines. It skips a line longer than 8 KB, and shows at most 100 guests (the card names three and counts the others).
+
 ## Thread actions
 
 The header of an open thread has buttons for archive, spam, delete, the read mark, labels and the star. Their tooltips name the key. On a row, archive, delete and the read mark show when the pointer is on it. A click on them does not open the thread.

@@ -32,12 +32,16 @@ pub const PROFILE_SCOPE: &str = "https://www.googleapis.com/auth/userinfo.profil
 /// check each minute stays, and the sign-in stays. `gmail.modify` stays in the
 /// list: the Gmail API calls use it, and a user can grant it without this scope.
 pub const MAIL_SCOPE: &str = "https://mail.google.com/";
+/// The scope of the answers to calendar invites (`calendar`). A sign-in from
+/// before Fax asked for it does not have it. Then the invite card shows the event
+/// without the answer buttons, and the sign-in stays.
+pub const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events";
 /// The error when a stored token has fewer scopes than Fax asks for now.
 pub const NEW_PERMISSION: &str = "Fax needs a new permission. Sign in again.";
 
 /// The scopes that a sign-in asks for, with spaces between them.
 fn scope() -> String {
-    format!("{} {PROFILE_SCOPE} {MAIL_SCOPE}", REQUIRED.join(" "))
+    format!("{} {PROFILE_SCOPE} {MAIL_SCOPE} {CALENDAR_SCOPE}", REQUIRED.join(" "))
 }
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -299,14 +303,28 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_asks_for_four_scopes_and_no_other() {
+    fn a_sign_in_asks_for_five_scopes_and_no_other() {
         assert_eq!(
             super::scope(),
             "https://www.googleapis.com/auth/gmail.modify \
              https://www.googleapis.com/auth/gmail.settings.basic \
              https://www.googleapis.com/auth/userinfo.profile \
-             https://mail.google.com/"
+             https://mail.google.com/ \
+             https://www.googleapis.com/auth/calendar.events"
         );
+    }
+
+    #[test]
+    fn an_old_sign_in_does_not_have_the_calendar_scope_and_stays() {
+        let old = "https://www.googleapis.com/auth/gmail.modify \
+                   https://www.googleapis.com/auth/gmail.settings.basic \
+                   https://mail.google.com/";
+        assert!(super::check_scope(Some(old)).is_ok());
+        assert!(!super::granted(old, super::CALENDAR_SCOPE));
+        let new = format!("{old} {}", super::CALENDAR_SCOPE);
+        assert!(super::granted(&new, super::CALENDAR_SCOPE));
+        // The calendar scope alone does not replace the scopes of the Gmail API.
+        assert!(super::check_scope(Some(super::CALENDAR_SCOPE)).is_err());
     }
 
     #[test]

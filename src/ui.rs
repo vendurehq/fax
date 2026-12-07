@@ -46,6 +46,7 @@ pub(crate) mod from;
 mod images;
 mod inbox_zero;
 mod instant;
+mod invite;
 mod label_edit;
 mod labels;
 mod local_mail;
@@ -411,6 +412,8 @@ pub struct Fax {
     offline: offline::Offline,
     /// The IMAP signal for new mail. See `instant`.
     instant: instant::Instant,
+    /// The invite cards. See `invite`.
+    invites: invite::Invites,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -527,6 +530,7 @@ impl Fax {
             inbox_zero: false,
             offline: offline::Offline::default(),
             instant: instant::Instant::default(),
+            invites: invite::Invites::default(),
             _subscriptions: subscriptions,
         };
         let fax = cx.weak_entity();
@@ -747,6 +751,7 @@ impl Fax {
         self.gmail = None;
         self.poll.stop();
         self.stop_instant();
+        self.invites = invite::Invites::default();
         self.notify.forget();
         self.clear_drafts();
         self.clear_schedule();
@@ -977,6 +982,7 @@ impl Fax {
                     self.account_known(cx);
                     self.load_queue(cx);
                     self.start_instant(cx);
+                    self.check_calendar_scope(cx);
                     if self.loaded == INBOX {
                         self.triage_unsorted(cx);
                     }
@@ -2004,6 +2010,7 @@ impl Fax {
         }
         self.open_fold(id);
         self.load_images(cx);
+        self.load_invite(cx);
         self.load_mail(cx);
         if self.partial(id) {
             self.load_thread(id, cx);
@@ -2129,6 +2136,7 @@ impl Fax {
         );
         if self.selected.as_deref() == Some(&id) {
             self.load_images(cx);
+            self.load_invite(cx);
             self.load_mail(cx);
         }
         self.quotes_loaded(&id, cx);
@@ -2512,6 +2520,9 @@ impl Fax {
             return cx.stop_propagation();
         }
         if !self.selection.is_empty() && self.selection_key(key, modifiers.shift, window, cx) {
+            return cx.stop_propagation();
+        }
+        if modifiers.shift && self.invite_key(key, cx) {
             return cx.stop_propagation();
         }
         let selected = self.selected.clone();
@@ -3929,7 +3940,8 @@ impl Fax {
                                 .filter(|label| thread.has_label(&label.id))
                                 .map(|label| pill(label.name.clone(), label_color(label, p), p)),
                         ),
-                ),
+                )
+                .children(self.render_invite(thread, p, cx)),
         ))
         // The web view scrolls the mail itself. A native view cannot be
         // clipped, so it must not sit inside a GPUI scroll area.

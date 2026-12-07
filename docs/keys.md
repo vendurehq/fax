@@ -29,6 +29,7 @@
 | `⇧F` | Filters |
 | `;` | Open each message of the thread, or close all but the newest |
 | `v` | Attachments of the open thread. In the list, `↵` shows a file in Quick Look (also `Space` while the filter is empty; `↑` / `↓` go to the next file, `↵`, `Space` or `Esc` closes it), `⌘O` opens it with the default app and `⌘↵` saves it to Downloads |
+| `⇧A` / `⇧T` / `⇧N` | On an open invite: accept, maybe or decline. See [Calendar invites](mail.md#calendar-invites) |
 | `⌥⌘R` | Show the saved file in Finder while its notice shows |
 | `z` | Undo the last action while its notice shows. After `⌘↵`: stop the send. After Send later: cancel the schedule |
 | `o` | While a notice about a message that was not sent shows: open the message, or Drafts. While the notice about a changed scheduled message shows: open the draft |
