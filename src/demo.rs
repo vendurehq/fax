@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use chrono::{Duration, Local, TimeZone};
 
+use crate::attachments;
 use crate::contacts::Contacts;
 use crate::filters::{Action, Criteria, Filter};
 use crate::gmail::{Attachment, AttachmentBody, Label, Message, Thread};
@@ -395,6 +396,12 @@ END:VCALENDAR\r\n";
 
 fn invite_thread(id: &str, method: &str, subject: &'static str, body: &'static str) -> Thread {
     let part = INVITE.replace("METHOD:REQUEST", method);
+    // Gmail gives both parts. `gmail::parse_message` drops the copy, as here.
+    let mut files = vec![
+        local("1", "attachment.ics", "text/calendar", part.clone().into_bytes()),
+        local("2", "invite.ics", "application/ics", part.into_bytes()),
+    ];
+    attachments::drop_calendar_copies(&mut files);
     thread(
         id,
         &[],
@@ -402,10 +409,7 @@ fn invite_thread(id: &str, method: &str, subject: &'static str, body: &'static s
             to: "Alex Morgan <alex.morgan@example.com>, Maya Okafor <maya.okafor@example.com>",
             ..mail(("Theo Brandt", "theo.brandt@example.com"), subject, at(0, 8, 40), body)
         }
-        .with(vec![
-            local("1", "attachment.ics", "text/calendar", part.clone().into_bytes()),
-            local("2", "invite.ics", "application/ics", part.into_bytes()),
-        ])],
+        .with(files)],
     )
 }
 
@@ -417,6 +421,20 @@ pub fn invite() -> Thread {
         "Invitation: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)",
         "Theo Brandt has invited you to an event.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)\nOld library, room 2, Harbor Street 12",
     )
+}
+
+/// An invite with a second calendar file that has other content: the file list
+/// shows `invite.ics` and `agenda.ics`.
+pub fn invite_with_agenda() -> Thread {
+    let mut thread = invite_thread(
+        "invite-agenda",
+        "METHOD:REQUEST",
+        "Invitation: Spring workshop planning @ Thu 14 Jan 2027 10:00 – 11:30 (CET)",
+        "Theo Brandt has invited you to an event.\n\nSpring workshop planning\nThursday 14 January 2027, 10:00 – 11:30 (Central European Time - Berlin)\nOld library, room 2, Harbor Street 12",
+    );
+    let agenda = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:agenda-day@example.com\r\nSUMMARY:Agenda day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    thread.messages[0].attachments.push(local("3", "agenda.ics", "text/calendar", agenda.as_bytes().to_vec()));
+    thread
 }
 
 /// The organizer cancelled the event of `invite`.

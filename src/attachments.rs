@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::gmail::{Attachment, Message};
+use crate::gmail::{Attachment, AttachmentBody, Message};
 
 /// The largest inline image that the mail page shows, in bytes.
 pub const MAX_IMAGE: u64 = 5 * 1024 * 1024;
@@ -49,6 +49,49 @@ pub fn listed(message: &Message) -> Vec<&Attachment> {
         .iter()
         .filter(|attachment| !shows_inline(attachment, &shown))
         .collect()
+}
+
+/// A calendar part: `text/calendar`, `application/ics` or an `.ics` file.
+pub fn is_calendar(attachment: &Attachment) -> bool {
+    let mime = attachment.mime_type.to_ascii_lowercase();
+    matches!(mime.as_str(), "text/calendar" | "application/ics")
+        || attachment.name.to_ascii_lowercase().ends_with(".ics")
+}
+
+/// Remove the calendar parts that repeat another calendar part of the same
+/// message. Gmail lists the inline `text/calendar` part of an invite, which
+/// has no file name, next to the `invite.ics` file with the same bytes.
+/// Two parts are the same file when their sizes are equal and, if both give
+/// their bytes, the bytes are equal. Gmail gives only an attachment id for a
+/// large part, so then the size is all that is known. Of two copies, the part
+/// with a real file name stays, else the first part. A calendar file with
+/// other content stays.
+pub fn drop_calendar_copies(list: &mut Vec<Attachment>) {
+    fn named(attachment: &Attachment) -> bool {
+        attachment.name != fallback_name(&attachment.mime_type)
+    }
+    fn same(a: &Attachment, b: &Attachment) -> bool {
+        a.size == b.size
+            && match (&a.body, &b.body) {
+                (AttachmentBody::Data(x), AttachmentBody::Data(y)) if !x.is_empty() && !y.is_empty() => x == y,
+                _ => true,
+            }
+    }
+    let keep: Vec<bool> = list
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            !is_calendar(part)
+                || !list.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && is_calendar(other)
+                        && same(part, other)
+                        && (named(other), j < i) > (named(part), i < j)
+                })
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    list.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// The page shows this part as an image, so the list leaves it out.
@@ -780,6 +823,74 @@ mod tests {
     fn keeps_text_that_only_looks_encoded() {
         assert_eq!(decode_words("a =? b"), "a =? b");
         assert_eq!(decode_words("x =?utf-8?X?abc?= y"), "x =?utf-8?X?abc?= y");
+    }
+
+    fn calendar(id: &str, name: &str, mime: &str, size: u64, body: AttachmentBody) -> Attachment {
+        Attachment {
+            part_id: id.into(),
+            name: name.into(),
+            mime_type: mime.into(),
+            size,
+            content_id: None,
+            inline: false,
+            body,
+        }
+    }
+
+    fn names(list: &[Attachment]) -> Vec<&str> {
+        list.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_invite_with_both_parts_lists_one_calendar_file() {
+        let bytes = AttachmentBody::Data(b"BEGIN:VCALENDAR".to_vec());
+        let mut list = vec![
+            calendar("1", "attachment.ics", "text/calendar", 15, bytes.clone()),
+            calendar("2", "invite.ics", "application/ics", 15, bytes),
+        ];
+        drop_calendar_copies(&mut list);
+        assert_eq!(names(&list), ["invite.ics"]);
+        // Only the size is known when Gmail gives attachment ids.
+        let mut list = vec![
+            calendar("1", "attachment.ics", "text/calendar", 15, AttachmentBody::Id("a".into())),
+            calendar("2", "invite.ics", "application/ics", 15, AttachmentBody::Id("b".into())),
+        ];
+        drop_calendar_copies(&mut list);
+        assert_eq!(names(&list), ["invite.ics"]);
+        // The named file stays when it comes first, too.
+        let mut list = vec![
+            calendar("2", "invite.ics", "application/ics", 15, AttachmentBody::Id("b".into())),
+            calendar("1", "attachment.ics", "text/calendar", 15, AttachmentBody::Id("a".into())),
+        ];
+        drop_calendar_copies(&mut list);
+        assert_eq!(names(&list), ["invite.ics"]);
+    }
+
+    #[test]
+    fn a_calendar_file_with_other_content_stays() {
+        let mut list = vec![
+            calendar("1", "attachment.ics", "text/calendar", 15, AttachmentBody::Data(b"BEGIN:VCALENDAR".to_vec())),
+            calendar("2", "other.ics", "application/ics", 15, AttachmentBody::Data(b"BEGIN:VEVENT!!!".to_vec())),
+        ];
+        drop_calendar_copies(&mut list);
+        assert_eq!(names(&list), ["attachment.ics", "other.ics"]);
+        let mut list = vec![
+            calendar("1", "attachment.ics", "text/calendar", 15, AttachmentBody::Id("a".into())),
+            calendar("2", "other.ics", "application/ics", 40, AttachmentBody::Id("b".into())),
+        ];
+        drop_calendar_copies(&mut list);
+        assert_eq!(names(&list), ["attachment.ics", "other.ics"]);
+    }
+
+    #[test]
+    fn two_named_copies_keep_the_first_and_other_files_stay() {
+        let mut list = vec![
+            calendar("1", "a.ics", "text/calendar", 15, AttachmentBody::Id("a".into())),
+            calendar("2", "plan.pdf", "application/pdf", 15, AttachmentBody::Id("p".into())),
+            calendar("3", "b.ics", "application/ics", 15, AttachmentBody::Id("b".into())),
+        ];
+        drop_calendar_copies(&mut list);
+        assert_eq!(names(&list), ["a.ics", "plan.pdf"]);
     }
 
     #[test]

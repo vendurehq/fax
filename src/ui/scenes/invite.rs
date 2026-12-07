@@ -67,6 +67,16 @@ pub const SCENES: &[Scene] = &[
         steps: &[Do(&Add(demo::cancelled_invite)), Open("invite-cancelled")],
     },
     Scene {
+        name: "invite-files",
+        about: "The file list (`v`) of an invite that Gmail sent with the inline calendar part and `invite.ics`: one row",
+        steps: &[Do(&Add(demo::invite)), Open("invite"), Press("v")],
+    },
+    Scene {
+        name: "invite-files-other",
+        about: "The file list (`v`) of an invite with a second `.ics` file with other content: two rows",
+        steps: &[Do(&Add(demo::invite_with_agenda)), Open("invite-agenda"), Press("v")],
+    },
+    Scene {
         name: "invite-settings",
         about: "The row Answers to invites in General for a sign-in without the calendar scope: Off, sign in again",
         steps: &[Do(&NoScope), Open("contract"), Press("cmd-,")],
