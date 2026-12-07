@@ -702,10 +702,10 @@ impl Fax {
                                 .id(id)
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap_1()
                                 .h_full()
-                                .pl(px(10.))
-                                .pr(px(5.))
+                                .pl(px(8.))
+                                .pr(px(4.))
                                 .when(index > 0, |segment| segment.border_l_1().border_color(p.border_strong))
                                 .when(on, |segment| segment.bg(p.selected))
                                 .text_color(if on { p.text } else { p.text_secondary })
@@ -825,10 +825,11 @@ impl Fax {
                         .items_start()
                         .gap_3()
                         .min_w_0()
-                        // Room for the tile and the answer control. A narrower
-                        // card puts the agenda below.
-                        .flex_grow(3.)
-                        .flex_basis(px(320.))
+                        // Room for the tile and the answer control. The agenda
+                        // gets about 38% of a wide card. A narrower card puts
+                        // the agenda below.
+                        .flex_grow(62.)
+                        .flex_basis(px(292.))
                         .children(span.map(|span| date_tile(agenda_day(span, &chrono::Local), cancelled, p)))
                         .child(event_part),
                 )
@@ -944,8 +945,8 @@ fn render_guests(invite: &Invite, me: &str, event: Option<&Event>, p: Palette) -
                     .children(people.into_iter().map(|(name, answer, organizer)| {
                         chip()
                             .child(badge(answer))
-                            .child(name.to_string())
-                            .when(organizer, |chip| chip.child(div().text_color(p.text_tertiary).child("organizer")))
+                            .child(div().text_color(p.text).child(name.to_string()))
+                            .when(organizer, |chip| chip.child("· organizer"))
                     }))
                     .when(more > 0, |row| row.child(chip().child(format!("{more} more")))),
             ),
@@ -959,7 +960,7 @@ fn date_tile(day: NaiveDate, cancelled: bool, p: Palette) -> Div {
         .flex_none()
         .flex_col()
         .items_center()
-        .w(px(48.))
+        .w(px(44.))
         .pt(px(5.))
         .pb(px(6.))
         .rounded(theme::RADIUS_8)
@@ -993,8 +994,8 @@ fn render_agenda(agenda: &Agenda, invite: &Invite, title: &str, span: Span, p: P
         .flex_col()
         .gap_1()
         .min_w_0()
-        .flex_grow(1.)
-        .flex_basis(px(180.))
+        .flex_grow(38.)
+        .flex_basis(px(220.))
         .child(
             div()
                 .px_2()
