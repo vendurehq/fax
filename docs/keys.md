@@ -21,6 +21,7 @@
 | `n` | Not this: in the view of a smart filter, the open thread does not match |
 | `⇧M` | Edit the smart filter of the open view |
 | `⇧H` | Show what the smart filters did, with Undo |
+| `⇧O` | The [outbox](writing.md#outbox): the messages that wait for a connection. `↵` takes the highlighted message back to the composer |
 | `⇧Y` | Sync smart filters across Macs: turn on, review a change (Enter accepts, `d` declines), turn off (`t`) |
 | `⌘⇧E` | In the smart filter editor, suggest a description from the examples |
 | `⌘⇧G` | In the smart filter editor, save it and make a Gmail filter for the sender of its examples |

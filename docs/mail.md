@@ -122,6 +122,7 @@ When a request of an action does not get to Gmail (no network, no DNS, a timeout
 - **Undo.** Undo of a waiting change takes it out of the queue and sends nothing. When Fax sends the change at that time, it sends the inverse after it.
 - **Errors.** When Gmail no longer has the thread (HTTP 404), the change goes without a message. When Gmail refuses a change, the thread goes back as it was and the status line says `2 changes refused by Gmail:` and the first error.
 - **Order.** An action on a thread that has a waiting change also waits, so that Gmail gets the changes in the order that you made them.
+- **Messages.** A message that you send without a connection waits in the [outbox](writing.md#outbox), and goes to Gmail at the same time.
 
 ## Selection and bulk actions
 
