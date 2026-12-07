@@ -19,7 +19,7 @@ use crate::autosave::{self, Autosave, Known, Outcome, Shown, Store};
 use crate::compose::{Ask, Composer, Outgoing, Resolution};
 use crate::drafts::{self as content, Marker};
 use crate::gmail::drafts::{DRAFT, DraftRef, Opened, open_raw};
-use crate::gmail::{Draft, Message, Thread};
+use crate::gmail::{Draft, Gmail, Message, Thread};
 use crate::hold;
 use crate::reply::{self, Quote, Respond};
 use crate::theme::{self, Palette};
@@ -246,6 +246,10 @@ impl Fax {
         }
     }
 
+    fn is_current_draft_store(&self, store: &Arc<dyn Store + Send + Sync>) -> bool {
+        self.draft_store().is_some_and(|current| Arc::ptr_eq(&current, store))
+    }
+
     /// Demo mode: the drafts of `demo::drafts` in Gmail and in their threads.
     pub(super) fn demo_drafts(&mut self, with_fixture: bool, cx: &mut Context<Self>) {
         let drafts = if with_fixture { crate::demo::drafts() } else { Vec::new() };
@@ -283,13 +287,18 @@ impl Fax {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
+        let session = gmail.clone();
+        let request = cx.background_spawn(async move { gmail.draft_count() });
+        self.finish_draft_count(session, request, cx);
+    }
+
+    fn finish_draft_count(&mut self, session: Arc<Gmail>, request: Task<Result<usize>>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { gmail.draft_count() })
-                .await;
-            if let Ok(count) = result {
+            if let Ok(count) = request.await {
                 this.update(cx, |this, cx| {
+                    if !this.gmail.as_ref().is_some_and(|gmail| Arc::ptr_eq(gmail, &session)) {
+                        return;
+                    }
                     this.drafts.count = count;
                     cx.notify();
                 })
@@ -375,11 +384,16 @@ impl Fax {
         if self.drafts.ticking {
             return;
         }
+        let Some(session) = self.draft_store() else {
+            return;
+        };
         self.drafts.ticking = true;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
-                let more = this.update(cx, |this, cx| this.tick(cx)).unwrap_or(false);
+                let more = this
+                    .update(cx, |this, cx| this.is_current_draft_store(&session) && this.tick(cx))
+                    .unwrap_or(false);
                 if !more {
                     break;
                 }
@@ -520,6 +534,7 @@ impl Fax {
         let background = job.then == Then::Nothing && job.held.is_none();
         self.show_draft_state(cx);
         cx.spawn(async move |this, cx| {
+            let session = store.clone();
             let saved = message.clone();
             let result = cx
                 .background_executor()
@@ -530,7 +545,12 @@ impl Fax {
                     autosave::save(store.as_ref(), &known, &token, &draft, thread.as_deref(), background)
                 })
                 .await;
-            this.update(cx, |this, cx| this.saved(id, saved, result, cx)).ok();
+            this.update(cx, |this, cx| {
+                if this.is_current_draft_store(&session) {
+                    this.saved(id, saved, result, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -817,6 +837,7 @@ impl Fax {
         self.record(&message, original.as_ref(), thread.as_deref());
         self.set_status("Sending…", cx);
         cx.spawn(async move |this, cx| {
+            let session = store.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -827,6 +848,9 @@ impl Fax {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if !this.is_current_draft_store(&session) {
+                    return;
+                }
                 let open = match &owner {
                     Owner::Composer(view) => this.compose.as_ref().is_some_and(|c| c.view == *view),
                     _ => false,
@@ -914,17 +938,23 @@ impl Fax {
         let (known, token) = (job.autosave.known.clone(), job.marker.token.clone());
         let message = job.autosave.known.draft.as_ref().map(|d| d.message_id.clone());
         cx.spawn(async move |this, cx| {
+            let session = store.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { autosave::discard(store.as_ref(), &known, &token) })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.remove_draft_messages(message.as_slice(), cx);
-                    this.set_status("Draft discarded", cx);
-                    this.load_draft_count(cx);
+            this.update(cx, |this, cx| {
+                if !this.is_current_draft_store(&session) {
+                    return;
                 }
-                Err(error) => this.set_status(format!("Draft not discarded: {error}"), cx),
+                match result {
+                    Ok(()) => {
+                        this.remove_draft_messages(message.as_slice(), cx);
+                        this.set_status("Draft discarded", cx);
+                        this.load_draft_count(cx);
+                    }
+                    Err(error) => this.set_status(format!("Draft not discarded: {error}"), cx),
+                }
             })
             .ok();
         })
@@ -987,6 +1017,7 @@ impl Fax {
         }
         self.set_status("Opening the draft…", cx);
         cx.spawn_in(window, async move |this, cx| {
+            let session = store.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1004,9 +1035,14 @@ impl Fax {
                     store.open(&id)
                 })
                 .await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(opened) => this.show_draft(opened, window, cx),
-                Err(error) => this.set_status(format!("Draft not opened: {error}"), cx),
+            this.update_in(cx, |this, window, cx| {
+                if !this.is_current_draft_store(&session) {
+                    return;
+                }
+                match result {
+                    Ok(opened) => this.show_draft(opened, window, cx),
+                    Err(error) => this.set_status(format!("Draft not opened: {error}"), cx),
+                }
             })
             .ok();
         })
@@ -1114,6 +1150,7 @@ impl Fax {
         self.selection.clear();
         self.set_status("Discarding…", cx);
         cx.spawn(async move |this, cx| {
+            let session = store.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1127,6 +1164,9 @@ impl Fax {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if !this.is_current_draft_store(&session) {
+                    return;
+                }
                 match result {
                     Ok(done) => {
                         this.remove_draft_messages(&done, cx);
@@ -1514,6 +1554,30 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
     use crate::oauth;
     use crate::ui::test_support::{conversation, demo_drafts, inbox, input, open, press};
+
+    #[gpui_kit::test]
+    fn a_draft_count_from_an_old_session_does_not_change_the_sidebar(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        let count = |cx: &mut TestAppContext| cx.read(|cx| fax.read(cx).count(&super::view()));
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.finish_draft_count(session, cx.background_spawn(async { Ok(3) }), cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), 3);
+
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let session = fax.gmail.clone().unwrap();
+                fax.finish_draft_count(session, cx.background_spawn(async { Ok(7) }), cx);
+                fax.sign_out(cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(count(cx), 0);
+    }
 
     /// The sent sound plays when Gmail has the message, after the Undo Send
     /// hold. A send that waits in the hold or that failed plays nothing.
