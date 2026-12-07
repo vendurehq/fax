@@ -248,10 +248,11 @@ impl Fax {
     }
 
     /// A link of the mail view. Links of the mail itself and links of an
-    /// older page have another token and do nothing.
-    pub(super) fn mail_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// older page have another token and do nothing. `command`: the user held
+    /// `⌘` at the click.
+    pub(super) fn mail_link(&mut self, url: &str, command: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((kind, id)) = parse_link(url, &self.files.token) {
-            self.respond(kind, Some(&id), window, cx);
+            self.answer(kind, Some(&id), command, window, cx);
         }
     }
 
@@ -421,17 +422,15 @@ mod tests {
         let page = document(&thread, false, |_| String::new(), &page);
         let urls = fax_urls(&page);
         let taken: Vec<_> = urls.iter().filter_map(|url| parse_link(url, TOKEN)).collect();
-        // Only the three controls of the header of the page.
-        assert_eq!(
-            taken,
-            [
-                (Respond::Reply, "m".to_string()),
-                (Respond::ReplyAll, "m".to_string()),
-                (Respond::Forward, "m".to_string()),
-            ],
-            "{urls:?}"
-        );
-        assert_eq!(urls.len(), 3 + 5, "{urls:?}");
+        // Only the three controls of the header of the page, and the same three in
+        // the row at the end of the thread.
+        let three = [
+            (Respond::Reply, "m".to_string()),
+            (Respond::ReplyAll, "m".to_string()),
+            (Respond::Forward, "m".to_string()),
+        ];
+        assert_eq!(taken, [three.clone(), three].concat(), "{urls:?}");
+        assert_eq!(urls.len(), 6 + 5, "{urls:?}");
     }
 
     /// The reply to the open thread, as `send_reply` would send it.

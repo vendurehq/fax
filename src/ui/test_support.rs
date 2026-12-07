@@ -187,7 +187,7 @@ pub(super) fn outbox(cx: &mut TestAppContext, fax: &gpui_kit::Entity<Fax>) -> Ve
 /// A click on a link of the mail view.
 pub(super) fn answer_link(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, fax: &gpui_kit::Entity<Fax>, url: String) {
     cx.update_window(window, |_, window, cx| {
-        fax.update(cx, |fax, cx| fax.mail_link(&url, window, cx))
+        fax.update(cx, |fax, cx| fax.mail_link(&url, false, window, cx))
     })
     .unwrap();
 }

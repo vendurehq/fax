@@ -36,6 +36,7 @@ mod offline;
 mod palette;
 mod profile;
 mod reply;
+mod reply_box;
 mod schedule;
 mod search;
 mod select;
@@ -66,6 +67,7 @@ const FEATURES: &[&[Scene]] = &[
     palette::SCENES,
     profile::SCENES,
     reply::SCENES,
+    reply_box::SCENES,
     schedule::SCENES,
     search::SCENES,
     select::SCENES,

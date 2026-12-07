@@ -57,6 +57,7 @@ mod offline;
 mod palette;
 mod poll;
 mod profile;
+mod reply_box;
 mod respond;
 pub mod scenes;
 mod scheduled;
@@ -332,6 +333,10 @@ pub struct Fax {
     reply: Entity<Editor>,
     /// The files of the reply.
     reply_files: attach::FileList,
+    /// The reply box shows below the thread. See `reply_box`.
+    reply_open: bool,
+    /// The next parts of the reply box go into the composer (`⌘⇧P`), not out.
+    reply_move: bool,
     compose: Option<Compose>,
     /// Address book for the composer. Set once per session, when the
     /// sent mail has loaded.
@@ -431,6 +436,9 @@ impl Fax {
                     EditorEvent::Send => this.send_reply(cx),
                     EditorEvent::Later => this.open_reply_later(window, cx),
                     EditorEvent::Escape => this.escape(window, cx),
+                    EditorEvent::Output(parts) if std::mem::take(&mut this.reply_move) => {
+                        this.move_reply(parts.clone(), window, cx);
+                    }
                     EditorEvent::Output(parts) => {
                         let at = this.scheduled.reply_at.take();
                         if let Some((reply, thread)) = this.take_reply(parts.clone(), window, cx) {
@@ -488,6 +496,8 @@ impl Fax {
             seen: 0,
             reply,
             reply_files: attach::FileList::default(),
+            reply_open: false,
+            reply_move: false,
             compose: None,
             contacts: Rc::default(),
             signature: None,
@@ -1978,6 +1988,7 @@ impl Fax {
         self.selected = Some(id.to_string());
         self.open_from_disk(id);
         self.images = self.show_images;
+        self.reply_open = false;
         self.reply_from = None;
         self.reply_picker = None;
         let signature = self.reply_signature();
@@ -1996,7 +2007,7 @@ impl Fax {
                     .spawn(async move |cx| {
                         weak.update_in(cx, |this, window, cx| {
                             this.file_link(&url, command, window, cx);
-                            this.mail_link(&url, window, cx);
+                            this.mail_link(&url, command, window, cx);
                             this.draft_link(&url, window, cx);
                             this.fold_link(&url, cx);
                         })
@@ -2149,6 +2160,9 @@ impl Fax {
         use base64::Engine as _;
         self.files.token = files::token();
         let thread = self.selected_thread();
+        // The draft of the open reply box is in the box, not in the page.
+        let shown = thread.zip(self.hidden_draft()).and_then(|(t, id)| reply_box::without(t, &id));
+        let thread = shown.as_ref().or(thread);
         let expanded = thread.map(|t| self.folds.expanded(t)).unwrap_or_default();
         let quotes = thread.map(|t| self.folds.quotes(&t.id)).unwrap_or_default();
         let recipients = thread.map(|t| self.folds.recipients(&t.id)).unwrap_or_default();
@@ -2301,9 +2315,8 @@ impl Fax {
             quote.as_ref(),
             files,
         );
-        let signature = self.reply_signature();
-        self.reply
-            .update(cx, |reply, cx| reply.reset(signature, window, cx));
+        // The reply box closes at a send. Undo opens it again.
+        self.reset_reply(window, cx);
         self.focus.focus(window, cx);
         Some((reply, thread))
     }
@@ -2434,11 +2447,20 @@ impl Fax {
         if modifiers.platform && key == "r" {
             return self.sync(cx);
         }
+        // The keys of the reply box open it first.
         if modifiers.platform && modifiers.shift && key == "a" && self.compose.is_none() && self.settings.is_none() {
+            self.open_reply(window, cx);
             return self.attach_to_reply(window, cx);
         }
         if modifiers.platform && modifiers.shift && key == "f" && self.compose.is_none() && self.selected.is_some() && self.settings.is_none() {
+            if self.aliases.len() > 1 {
+                self.open_reply(window, cx);
+            }
             self.toggle_reply_from(window, cx);
+            return cx.stop_propagation();
+        }
+        if modifiers.platform && modifiers.shift && key == "p" && self.reply_open && self.settings.is_none() {
+            self.move_reply_out(cx);
             return cx.stop_propagation();
         }
         if modifiers.platform && !modifiers.shift && !modifiers.alt && key == "k" && self.palette_key(window, cx) {
@@ -2537,9 +2559,7 @@ impl Fax {
             }
             ("/", false, _) => self.open_search(window, cx),
             ("z", false, _) => self.undo(window, cx),
-            ("r", false, Some(_)) => {
-                self.reply.update(cx, |reply, cx| reply.focus(window, cx));
-            }
+            ("r", false, Some(_)) => self.open_reply(window, cx),
             ("a", false, Some(_)) => self.respond(Respond::ReplyAll, None, window, cx),
             ("f", false, Some(_)) => self.respond(Respond::Forward, None, window, cx),
             ("l", false, Some(_)) => self.open_labels(window, cx),
@@ -2591,7 +2611,7 @@ impl Fax {
 
     /// Escape closes a label dialog, the filters, the smart filter editor, the "More like this"
     /// list, the label picker or the file list, then leaves the search field,
-    /// then leaves a text field. On the list, it clears the selection, and then, in the
+    /// then closes the reply box, then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_open() {
@@ -2644,6 +2664,9 @@ impl Fax {
         }
         if self.focus.is_focused(window) && matches!(self.view, View::Search(_)) {
             return self.leave_search(cx);
+        }
+        if self.reply_open && self.reply.read(cx).focus_handle(cx).contains_focused(window, cx) {
+            return self.close_reply_box(window, cx);
         }
         self.focus.focus(window, cx);
     }
@@ -3895,13 +3918,14 @@ impl Fax {
                 .children(self.colors_button(thread, p, cx))
                 .child(with_tip(
                     icon_button("reply", "reply", p).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.reply.update(cx, |reply, cx| reply.focus(window, cx));
+                        |this, event: &ClickEvent, window, cx| {
+                            let command = event.modifiers().platform;
+                            this.answer(Respond::Reply, None, command, window, cx);
                         },
                     )),
                     "Reply",
                     "R",
-                ))
+                ).test_support())
                 .child(with_tip(
                     icon_button("reply-all", "reply-all", p).on_click(cx.listener(
                         |this, _, window, cx| this.respond(Respond::ReplyAll, None, window, cx),
@@ -3947,8 +3971,8 @@ impl Fax {
         // clipped, so it must not sit inside a GPUI scroll area.
         .child(div().flex_1().min_h_0().children(self.web.clone()))
         // A rule ends the mail, and a gap keeps the reply box away from the
-        // last visible line of the web view.
-        .child(
+        // last visible line of the web view. The box shows after Reply only.
+        .when(self.reply_open, |pane| pane.child(
             div()
                 .flex_none()
                 .pt(px(12.))
@@ -4057,7 +4081,7 @@ impl Fax {
                             .children(reply_from_list),
                     ),
                 )),
-        )
+        ))
     }
 }
 
@@ -4081,7 +4105,7 @@ impl Render for Fax {
             web.update(cx, |web, _| if visible { web.show() } else { web.hide() });
         }
         self.reply
-            .update(cx, |reply, cx| reply.set_visible(visible, cx));
+            .update(cx, |reply, cx| reply.set_visible(visible && self.reply_open, cx));
         let root = div()
             .id("fax")
             .track_focus(&self.focus)
