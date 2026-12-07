@@ -41,6 +41,10 @@ pub(super) struct Files {
     pub(super) picker: Option<Picker>,
     /// The file of the list that the Quick Look panel shows or loads.
     pub(super) preview: Option<Preview>,
+    /// The file of a chip of an outgoing message that the panel shows. See
+    /// `attach_preview`. The panel shows one file, so this and `preview`
+    /// are never both set.
+    pub(super) chip: Option<super::attach_preview::ChipPreview>,
     /// Where the panel sends its keys. See `quick_look_events`.
     events: Option<Sender<Event>>,
 }
@@ -422,6 +426,7 @@ impl Fax {
         if self.files.preview.as_ref().is_some_and(|p| p.key == key) {
             return;
         }
+        self.end_chip_preview(cx);
         if let Some(path) = self.files.preview.take().and_then(|p| p.path) {
             let _ = fs::remove_file(path);
         }
@@ -469,6 +474,7 @@ impl Fax {
 
     /// Close the panel and remove its file.
     pub(super) fn end_preview(&mut self, cx: &mut Context<Self>) {
+        self.end_chip_preview(cx);
         let Some(preview) = self.files.preview.take() else {
             return;
         };
@@ -489,6 +495,13 @@ impl Fax {
 
     /// A key of the panel, when the panel is the key window, or its end.
     pub(super) fn quick_look_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        // The panel shows one file of a chip: the arrows do nothing.
+        if self.files.chip.is_some() {
+            if matches!(event, Event::Close | Event::Closed) {
+                self.end_chip_preview(cx);
+            }
+            return;
+        }
         if self.files.preview.is_none() {
             return;
         }
@@ -501,7 +514,7 @@ impl Fax {
 
     /// The channel of the panel. The panel calls back outside GPUI, so its
     /// events come to `quick_look_event` through a task.
-    fn quick_look_events(&mut self, cx: &mut Context<Self>) -> Sender<Event> {
+    pub(super) fn quick_look_events(&mut self, cx: &mut Context<Self>) -> Sender<Event> {
         if let Some(events) = &self.files.events {
             return events.clone();
         }

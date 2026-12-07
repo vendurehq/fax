@@ -160,6 +160,43 @@ pub const SCENES: &[Scene] = &[
             Press("escape"),
         ],
     },
+    // The panel of Quick Look never opens in a capture. The chip with the
+    // focus and the note or the status line show what a key does.
+    Scene {
+        name: "compose-attachments-preview",
+        about: "`⌘Y` in a new message with three files: the first chip has the focus, and the footer says that a capture shows no previews",
+        steps: &[
+            Press("c"),
+            Type("maya.okafor@example.com,"),
+            Press("tab"),
+            Type("Halden plan"),
+            Press("cmd-shift-a"),
+            Do(&Attach("Halden budget.xlsx", 48_000)),
+            Press("cmd-y"),
+        ],
+    },
+    Scene {
+        name: "forward-attachments-preview",
+        about: "`⌘Y` in a forward whose first file loads and whose other file did not load: the first chip has the focus, and no panel and no error show",
+        steps: &[
+            Open("invoice"),
+            Press("f"),
+            Do(&Busy("invoice-2318.pdf")),
+            Do(&Fails("workshop-hours.xlsx")),
+            Press("cmd-y"),
+        ],
+    },
+    Scene {
+        name: "reply-attachments-preview",
+        about: "`⌘Y` in the reply box with two files: the first chip has the focus, and the status line says that a capture shows no previews",
+        steps: &[
+            Open("contract"),
+            Press("r"),
+            Type("The files are attached."),
+            Press("cmd-shift-a"),
+            Press("cmd-y"),
+        ],
+    },
     // The files of a new message go with it, the names as they are.
     Scene {
         name: "check-attachments",
