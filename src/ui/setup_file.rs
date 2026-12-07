@@ -285,11 +285,19 @@ impl Fax {
             return;
         };
         let file = file.clone();
+        let old = self.current_client();
+        // A new client signs out and drops the queued changes. When changes wait, the
+        // first import only says so, as Sign out does.
+        let new_client = file.client.as_ref().is_some_and(|client| {
+            !matches!(old, Some((_, KeySource::Env))) && old.as_ref().is_none_or(|(id, _)| *id != client.id)
+        });
+        if new_client && !self.confirm_drop(cx) {
+            return;
+        }
         if self.fixture.is_some() {
             self.close_setup_file(window, cx);
             return self.set_status("Demo mode saves nothing", cx);
         }
-        let old = self.current_client();
         if let Some(client) = &file.client
             && !matches!(old, Some((_, KeySource::Env)))
             && let Err(error) = config::save_client(&client.id, &client.secret)

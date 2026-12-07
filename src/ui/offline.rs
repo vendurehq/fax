@@ -977,6 +977,68 @@ mod tests {
         });
     }
 
+    /// The id of a Google client, put together at run time: the source has no client ID.
+    fn other_id() -> String {
+        format!("210987654321-other.{}", ["apps", "googleusercontent", "com"].join("."))
+    }
+
+    fn import_other(fax: &mut Fax, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Fax>) {
+        let text = format!(
+            r#"{{ "version": 1, "google_client": {{ "id": "{}", "secret": "demo-secret-0000" }} }}"#,
+            other_id()
+        );
+        fax.import_text(&text, window, cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_import_that_changes_the_client_needs_a_second_import_while_changes_wait(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, false);
+        with(cx, window, &fax, |fax, window, cx| {
+            act_offline(fax, "b", Kind::Archive, window, cx);
+            import_other(fax, window, cx);
+        });
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert_eq!(fax.status, "1 change not in Gmail yet. Click again to drop them");
+            assert_eq!(fax.offline.warned, Some(1));
+            assert!(fax.setup_file_is_open(), "the dialog stays");
+            assert_eq!(queued(fax).len(), 1);
+        });
+        // The second import goes on. A test build writes no configuration, so it stops
+        // at the error of the save, after the warning.
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert_eq!(fax.offline.warned, None);
+            assert!(fax.setup_file_is_open());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_import_without_a_new_client_or_without_waiting_changes_needs_no_warning(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, false);
+        // The same client: no sign-out, so no warning, also while changes wait.
+        with(cx, window, &fax, |fax, window, cx| {
+            let mut config = crate::ui::test_support::config();
+            config.google_client_id = other_id();
+            fax.config = Ok(config);
+            act_offline(fax, "b", Kind::Archive, window, cx);
+            import_other(fax, window, cx);
+        });
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert!(fax.status.is_empty(), "{}", fax.status);
+            assert_eq!(fax.offline.warned, None);
+        });
+        // A new client without waiting changes: no warning either.
+        let (window, fax) = signed_in(cx, false);
+        with(cx, window, &fax, import_other);
+        press(cx, window, "enter");
+        with(cx, window, &fax, |fax, _, _| {
+            assert!(fax.status.is_empty(), "{}", fax.status);
+            assert_eq!(fax.offline.warned, None);
+        });
+    }
+
     #[gpui_kit::test]
     fn the_warning_of_a_click_that_drops_the_queue_ends(cx: &mut TestAppContext) {
         let (window, fax) = signed_in(cx, true);
