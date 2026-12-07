@@ -1,5 +1,5 @@
 //! The calls to macOS for new mail: the notifications of
-//! `UNUserNotificationCenter` and the badge of the Dock icon. `ui/notify.rs`
+//! `UNUserNotificationCenter` and the count on the Dock icon. `ui/notify.rs`
 //! decides what to show. See `docs/notifications.md`.
 //!
 //! `UNUserNotificationCenter` stops the process when the app has no bundle
@@ -8,13 +8,13 @@
 //! nothing when `available` is false.
 
 use std::ptr::NonNull;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use block2::RcBlock;
 use gpui_kit::base::async_util::{Receiver, Sender, unbounded};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, class, define_class, msg_send};
+use objc2::runtime::{Bool, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
@@ -88,17 +88,21 @@ pub fn post(notes: Vec<Note>, sound: bool) {
 /// Ask for the permission, then show the notes if the user gave it.
 fn ask(notes: Vec<Note>, sound: bool) {
     let notes = Mutex::new(Some(notes));
-    let then = RcBlock::new(move |granted: Bool, _: *mut NSError| {
-        if granted.as_bool()
+    request_authorization(move |granted| {
+        if granted
             && let Some(notes) = notes.lock().ok().and_then(|mut notes| notes.take())
         {
             add(notes, sound);
         }
     });
+}
+
+fn request_authorization(then: impl Fn(bool) + 'static) {
+    let finished = RcBlock::new(move |granted: Bool, _: *mut NSError| then(granted.as_bool()));
     UNUserNotificationCenter::currentNotificationCenter()
         .requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-            &then,
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound | UNAuthorizationOptions::Badge,
+            &finished,
         );
 }
 
@@ -137,18 +141,71 @@ pub fn blocked(answer: Sender<bool>) {
         .getNotificationSettingsWithCompletionHandler(&then);
 }
 
-/// Show `count` on the Dock icon. 0 removes the badge. Call it on the main thread.
+#[derive(Default)]
+enum BadgePermission {
+    #[default]
+    Unrequested,
+    Pending,
+    Answered,
+}
+
+#[derive(Default)]
+struct Badge {
+    count: usize,
+    permission: BadgePermission,
+}
+
+impl Badge {
+    /// True when the first nonzero count needs to request permission.
+    fn update(&mut self, count: usize, apply: impl FnOnce(usize)) -> bool {
+        self.count = count;
+        match self.permission {
+            BadgePermission::Unrequested if count > 0 => {
+                self.permission = BadgePermission::Pending;
+                true
+            }
+            BadgePermission::Pending => false,
+            _ => {
+                apply(count);
+                false
+            }
+        }
+    }
+
+    fn authorized(&mut self, granted: bool, apply: impl FnOnce(usize)) {
+        self.permission = BadgePermission::Answered;
+        if granted {
+            apply(self.count);
+        }
+    }
+}
+
+/// Show `count` on the Dock icon. 0 removes the badge.
 pub fn set_badge(count: usize) {
     if !available() {
         return;
     }
-    let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
-    // SAFETY: AppKit calls on the main thread. `setBadgeLabel:` takes nil.
-    unsafe {
-        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let tile: *mut AnyObject = msg_send![app, dockTile];
-        let _: () = msg_send![tile, setBadgeLabel: label.as_deref()];
+
+    static BADGE: LazyLock<Mutex<Badge>> = LazyLock::new(Mutex::default);
+    let request = BADGE.lock().is_ok_and(|mut badge| badge.update(count, apply_badge));
+    if request {
+        // Ask also on an upgrade from Fax versions that requested alerts and sound only.
+        request_authorization(|granted| {
+            eprintln!("fax: badge authorized={granted}");
+            if let Ok(mut badge) = BADGE.lock() {
+                badge.authorized(granted, apply_badge);
+            }
+        });
     }
+}
+
+fn apply_badge(count: usize) {
+    let finished = RcBlock::new(move |error: *mut NSError| {
+        eprintln!("fax: badge count={count} applied={}", error.is_null());
+    });
+    // Fax.app requires macOS 13, the first version with setBadgeCount.
+    UNUserNotificationCenter::currentNotificationCenter()
+        .setBadgeCount_withCompletionHandler(count as isize, Some(&finished));
 }
 
 define_class!(
@@ -186,7 +243,20 @@ impl FaxNotificationDelegate {
 
 #[cfg(test)]
 mod tests {
-    use super::{Note, available, post, set_badge};
+    use super::{Badge, Note, available, post, set_badge};
+
+    #[test]
+    fn the_badge_uses_the_latest_count_after_authorization() {
+        let mut badge = Badge::default();
+        let mut shown = vec![];
+        assert!(badge.update(3, |count| shown.push(count)));
+        assert!(!badge.update(0, |count| shown.push(count)));
+        assert!(shown.is_empty());
+        badge.authorized(true, |count| shown.push(count));
+        assert_eq!(shown, [0]);
+        assert!(!badge.update(2, |count| shown.push(count)));
+        assert_eq!(shown, [0, 2]);
+    }
 
     #[test]
     fn a_test_build_calls_no_notification_center_and_no_dock() {

@@ -46,6 +46,7 @@
 | `⌘⇧S` | Remove the signature from the message or the reply |
 | `⌘⇧O` | Open or close the quoted original |
 | `⌘⇧A` | Attach files to the message or the reply |
+| `⌘Y` | Show a file of the message or the reply in Quick Look: the file of the chip with the focus, or else the first file. See [Attachments](writing.md#new-messages) |
 | `⌘⇧D` | Discard the message or the draft |
 | `⌘⇧F` | Choose the From address of the message or the reply |
 | `⌘⇧T` | Templates of the message or the reply: `↵` inserts the highlighted template. The last row saves the text as a new template |
@@ -65,6 +66,7 @@ In a new message:
 | --- | --- |
 | `Tab` / `⇧Tab` | Next or previous field: To, Cc, Bcc, Subject, body, file chips. In the body, they indent list items |
 | `⌫` | On a file chip: remove the file |
+| `Space` / `↵` | On a file chip: show the file in Quick Look. `Space` or `Esc` closes the panel |
 | `⌘⇧C` / `⌘⇧B` | Show Cc or Bcc |
 | `⌘B` / `⌘I` / `⌘E` | Bold, italic or inline code |
 | `⌘K` | Add, change or remove a link. Enter applies it. With no selection, the URL becomes the link text |

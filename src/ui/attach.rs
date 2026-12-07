@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{Fax, icon, icon_button, with_tip};
@@ -181,12 +182,15 @@ pub(crate) fn attach_button(id: &'static str, p: Palette) -> Stateful<Div> {
 
 /// The chips of `list` and their total size. A click on the cross of a
 /// chip, or Backspace on a chip with the focus, gives its index to `remove`.
+/// A click on the chip, or Space or Enter on a chip with the focus, gives its
+/// index to `preview`.
 pub(crate) fn render<T: 'static>(
     list: &FileList,
     prefix: &'static str,
     p: Palette,
     cx: &mut Context<T>,
     remove: fn(&mut T, usize, &mut Window, &mut Context<T>),
+    preview: fn(&mut T, usize, &mut Window, &mut Context<T>),
 ) -> Div {
     let total = attach::total(&list.files);
     let over = total > attach::MAX_FILES;
@@ -221,12 +225,18 @@ pub(crate) fn render<T: 'static>(
                 .border_color(p.border)
                 .focus(|style| style.border_color(p.brand))
                 .bg(p.selected)
+                .when(matches!(file.source, Source::Path { .. } | Source::Bytes(_)), |chip| {
+                    chip.cursor_pointer().hover(|style| style.bg(p.hover))
+                })
+                // GPUI also sends a click for Space and Enter on a chip with the focus.
+                .on_click(cx.listener(move |this, _, window, cx| preview(this, index, window, cx)))
                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     if matches!(event.keystroke.key.as_str(), "backspace" | "delete") {
                         remove(this, index, window, cx);
                         cx.stop_propagation();
                     }
                 }))
+                .test_support()
                 .child(icon(attachments::icon_for(&file.mime_type, &file.name), p.text_tertiary))
                 .child(
                     div()
@@ -249,8 +259,11 @@ pub(crate) fn render<T: 'static>(
                         .hover(|style| style.bg(p.hover))
                         .child(icon("x", p.text_tertiary))
                         .on_click(cx.listener(move |this, _, window, cx| {
+                            // The click is not a click on the chip.
+                            cx.stop_propagation();
                             remove(this, index, window, cx)
-                        })),
+                        }))
+                        .test_support(),
                 )
         }))
         .child(
@@ -359,6 +372,10 @@ impl Fax {
         cx.notify();
     }
 
+    fn preview_reply_file(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) {
+        self.preview_chip(super::attach_preview::Owner::Reply, index, cx);
+    }
+
     pub(super) fn render_reply_files(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         (!self.reply_files.is_empty()).then(|| {
             div().px(px(10.)).child(render(
@@ -367,6 +384,7 @@ impl Fax {
                 p,
                 cx,
                 Self::remove_reply_file,
+                Self::preview_reply_file,
             ))
         })
     }

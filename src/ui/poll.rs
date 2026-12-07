@@ -24,18 +24,28 @@ const INSTANT_TICKS: u32 = 10;
 /// After failed checks, the ticks between two checks double, up to this many.
 const MAX_TICKS: u32 = 16;
 
+struct CheckTime {
+    started: SystemTime,
+    elapsed: Option<Duration>,
+    active: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Poll {
     /// A loop runs for the session.
     started: bool,
     /// The window is the active window.
     active: bool,
+    /// Keep background checks and the IMAP signal responsive while the window is inactive.
+    activity: Option<ActivityGuard>,
     /// The history id of the mailbox at the last check that started a sync.
     pub(super) history_id: String,
     /// Ticks since the last check.
     ticks: u32,
     /// A check waits for Gmail.
     checking: bool,
+    /// The start of the most recent check and its distance from the previous one.
+    check_time: Option<CheckTime>,
     /// Failed checks in a row.
     pub(super) failures: u32,
     /// The wall clock time of the last tick. The monotonic clock stops while the Mac
@@ -64,6 +74,14 @@ impl Poll {
         self.active
     }
 
+    fn update_activity(&mut self, begin: impl FnOnce() -> Option<ActivityGuard>) {
+        if self.active || !self.started {
+            self.activity = None;
+        } else if self.activity.is_none() {
+            self.activity = begin();
+        }
+    }
+
     /// The ticks from one check to the next.
     fn every(&self) -> u32 {
         let pace = if self.instant {
@@ -90,10 +108,50 @@ impl Poll {
 
     /// The window became active or not. True when a check must start: a tick passed
     /// since the last check.
-    fn activated(&mut self, active: bool) -> bool {
+    fn activated(&mut self, active: bool, begin: impl FnOnce() -> Option<ActivityGuard>) -> bool {
         self.active = active;
+        self.update_activity(begin);
         self.started && active && !self.checking && self.ticks > 0
     }
+
+    fn start_check(&mut self, now: SystemTime) {
+        self.check_time = Some(CheckTime {
+            started: now,
+            elapsed: self
+                .check_time
+                .as_ref()
+                .and_then(|last| now.duration_since(last.started).ok()),
+            active: self.active,
+        });
+        self.checking = true;
+        self.ticks = 0;
+    }
+
+    fn log_check(&self, outcome: &str) {
+        let Some(time) = &self.check_time else {
+            return;
+        };
+        let elapsed = time.elapsed.map_or_else(|| "-".into(), |d| format!("{}s", d.as_secs()));
+        eprintln!(
+            "fax: check outcome={outcome} elapsed={elapsed} active={} failures={} next={}s",
+            time.active,
+            self.failures,
+            self.every() as u64 * TICK.as_secs()
+        );
+    }
+}
+
+/// GPUI uses an NSProcessInfo activity that allows idle system sleep.
+fn begin_mail_activity(demo: bool, cx: &App) -> Option<ActivityGuard> {
+    if cfg!(test) || demo || focus_guard::in_capture() {
+        return None;
+    }
+    let activity = cx.background_executor().prevent_app_nap("Fax checks for new mail");
+    eprintln!("fax: mail activity=begin");
+    Some(ActivityGuard::new(move || {
+        drop(activity);
+        eprintln!("fax: mail activity=end");
+    }))
 }
 
 impl Fax {
@@ -115,6 +173,7 @@ impl Fax {
             started: true,
             ..Poll::new(self.poll.active)
         };
+        self.poll.update_activity(|| begin_mail_activity(self.fixture.is_some(), cx));
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -138,7 +197,7 @@ impl Fax {
 
     /// The window became active or not. An active window checks at once.
     pub(super) fn window_activated(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.poll.activated(active) {
+        if self.poll.activated(active, || begin_mail_activity(self.fixture.is_some(), cx)) {
             self.check(cx);
         }
     }
@@ -157,8 +216,7 @@ impl Fax {
         let Some(gmail) = self.gmail.clone() else {
             return;
         };
-        self.poll.checking = true;
-        self.poll.ticks = 0;
+        self.poll.start_check(SystemTime::now());
         cx.spawn(async move |this, cx| {
             let session = gmail.clone();
             let result = cx
@@ -190,24 +248,26 @@ impl Fax {
                 self.poll.failures = 0;
                 self.replay(cx);
                 self.history.known = id.clone();
-                if id == self.poll.history_id || self.run.is_some() {
+                if id == self.poll.history_id {
+                    self.poll.log_check("same");
                     return;
                 }
-                eprintln!("fax: check outcome=changed");
+                if self.run.is_some() {
+                    self.poll.log_check("busy");
+                    return;
+                }
+                self.poll.log_check("changed");
                 self.poll.history_id = id;
                 self.sync(cx);
             }
             Err(error) if let Some(end) = session_end(&error.to_string()) => {
+                self.poll.log_check("session_ended");
                 self.end_session(end, cx);
                 self.set_status(error.to_string(), cx);
             }
             Err(_) => {
                 self.poll.failures += 1;
-                eprintln!(
-                    "fax: check outcome=failed failures={} next={}s",
-                    self.poll.failures,
-                    self.poll.every() as u64 * TICK.as_secs()
-                );
+                self.poll.log_check("failed");
             }
         }
     }
@@ -216,10 +276,10 @@ impl Fax {
 #[cfg(test)]
 mod tests {
     use super::{Poll, TICK};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
 
-    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+    use gpui_kit::{ActivityGuard, AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
     use super::super::test_support::{fetch_all, fetched, ids, inbox, listed, names, refs, refs_of, run};
     use super::super::{Fax, Kind, Row};
@@ -473,23 +533,45 @@ mod tests {
     }
 
     #[test]
+    fn only_a_running_inactive_session_holds_the_mail_activity() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let begin = || {
+            events.lock().unwrap().push("begin");
+            let events = events.clone();
+            Some(ActivityGuard::new(move || events.lock().unwrap().push("end")))
+        };
+        let mut poll = Poll::new(false);
+        poll.update_activity(begin);
+        assert!(events.lock().unwrap().is_empty());
+
+        poll.started = true;
+        poll.update_activity(begin);
+        poll.activated(false, begin);
+        assert_eq!(*events.lock().unwrap(), ["begin"]);
+        poll.activated(true, begin);
+        poll.activated(false, begin);
+        poll.stop();
+        assert_eq!(*events.lock().unwrap(), ["begin", "end", "begin", "end"]);
+    }
+
+    #[test]
     fn an_activation_checks_only_after_a_tick() {
         let mut poll = Poll {
             started: true,
             ..Poll::default()
         };
-        assert!(!poll.activated(true), "no tick since the last check");
+        assert!(!poll.activated(true, || None), "no tick since the last check");
         poll.ticks = 1;
-        assert!(!poll.activated(false));
-        assert!(poll.activated(true));
+        assert!(!poll.activated(false, || None));
+        assert!(poll.activated(true, || None));
         poll.checking = true;
-        assert!(!poll.activated(true), "a check runs");
+        assert!(!poll.activated(true, || None), "a check runs");
         assert!(
             !Poll {
                 ticks: 1,
                 ..Poll::default()
             }
-            .activated(true),
+            .activated(true, || None),
             "no loop runs"
         );
     }
