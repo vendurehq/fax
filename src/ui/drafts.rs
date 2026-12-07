@@ -86,6 +86,8 @@ pub(crate) struct DemoStore {
     drafts: Mutex<(Vec<(DraftRef, String)>, u64)>,
     /// A scene makes the saves fail with this error.
     fail: Mutex<Option<String>>,
+    /// A test or a scene makes the sends fail as without a network.
+    lost: Mutex<bool>,
 }
 
 impl DemoStore {
@@ -93,6 +95,7 @@ impl DemoStore {
         Self {
             drafts: Mutex::new((drafts, 0)),
             fail: Mutex::default(),
+            lost: Mutex::default(),
         }
     }
 
@@ -105,6 +108,16 @@ impl DemoStore {
 
     fn count(&self) -> usize {
         self.drafts.lock().unwrap().0.len()
+    }
+
+    /// The error of a send. With `lost`, the error of a request that did not leave the
+    /// Mac, as `net::call` gives it.
+    fn send_error(&self) -> anyhow::Error {
+        if *self.lost.lock().unwrap() {
+            anyhow::Error::from(ureq::Error::HostNotFound).context(crate::net::Unsure("host not found".into()))
+        } else {
+            anyhow!("Demo mode has no network")
+        }
     }
 }
 
@@ -149,7 +162,7 @@ impl Store for DemoStore {
         Ok(drafts.0.iter().find(|(_, raw)| raw.contains(&format!("token={token}"))).map(|(r, _)| r.clone()))
     }
     fn send(&self, _: Option<&str>, _: &Draft, _: Option<&str>) -> Result<()> {
-        Err(anyhow!("Demo mode has no network"))
+        Err(self.send_error())
     }
     fn delete(&self, id: &str) -> Result<()> {
         self.drafts.lock().unwrap().0.retain(|(r, _)| r.id != id);
@@ -169,7 +182,7 @@ impl Store for DemoStore {
         Ok(drafts.0.iter().find(|(r, _)| r.id == id).cloned())
     }
     fn send_raw(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
-        Err(anyhow!("Demo mode has no network"))
+        Err(self.send_error())
     }
 }
 
@@ -588,6 +601,8 @@ impl Fax {
             if created {
                 self.load_draft_count(cx);
             }
+            // A message of the outbox is safe in Drafts now.
+            self.edit_done(id);
         }
         // The content that came while the save ran saves next.
         let job = self.drafts.jobs.get_mut(&id).expect("the job is there");
@@ -832,19 +847,32 @@ impl Fax {
         job.saving = true;
         let known = job.autosave.known.clone();
         let token = job.marker.token.clone();
+        // The outbox finds the draft of the message again with this header.
+        job.marker.quote = message.quote;
+        let marker = job.marker.header();
         let (thread, original) = (job.thread.clone(), job.original.clone());
         let owner = job.owner.clone();
         self.record(&message, original.as_ref(), thread.as_deref());
         self.set_status("Sending…", cx);
         cx.spawn(async move |this, cx| {
             let session = store.clone();
-            let result = cx
+            let (result, unsent) = cx
                 .background_executor()
                 .spawn(async move {
                     // Local files are read now, and leave memory after the send.
-                    let files = crate::attach::load(&message.files, &message.inline)?;
-                    let draft = respond::draft(&message, original.as_ref(), &files);
-                    autosave::send(store.as_ref(), &known, &token, &draft, thread.as_deref())
+                    let files = match crate::attach::load(&message.files, &message.inline) {
+                        Ok(files) => files,
+                        Err(error) => return (Err(error), None),
+                    };
+                    let mut draft = respond::draft(&message, original.as_ref(), &files);
+                    let result = autosave::send(store.as_ref(), &known, &token, &draft, thread.as_deref());
+                    // Without a connection, the complete message goes into the outbox.
+                    let waits = result.as_ref().err().and_then(|e| super::outbox::waits(e, known.draft.is_some()));
+                    let unsent = waits.map(|sending| {
+                        draft.marker = Some(&marker);
+                        (draft.rfc822(), sending)
+                    });
+                    (result, unsent)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -858,6 +886,11 @@ impl Fax {
                 if let Some(job) = this.drafts.jobs.get_mut(&id) {
                     job.saving = false;
                 }
+                if let Some((raw, sending)) = unsent
+                    && this.queue_send(id, open, raw, sending, cx)
+                {
+                    return this.show_draft_state(cx);
+                }
                 let held = this.drafts.jobs.get(&id).is_some_and(|job| job.held.is_some());
                 if held {
                     return this.held_result(id, result, cx);
@@ -865,6 +898,7 @@ impl Fax {
                 match result {
                     Ok(Outcome::Done(_)) => {
                         this.drafts.jobs.remove(&id);
+                        this.edit_done(id);
                         if open {
                             this.compose = None;
                         }
@@ -896,6 +930,30 @@ impl Fax {
         .detach();
     }
 
+    /// A send did not reach Gmail: the message `raw` goes into the outbox, and the
+    /// composer or the reply box closes. `sending` says that Gmail may have sent it.
+    /// False when the outbox did not take it: then the send fails as before.
+    fn queue_send(&mut self, id: u64, open: bool, raw: String, sending: bool, cx: &mut Context<Self>) -> bool {
+        let Some(job) = self.drafts.jobs.get(&id) else {
+            return false;
+        };
+        let draft = job.autosave.known.draft.as_ref().map(|d| d.id.clone());
+        if !self.add_unsent(draft.clone(), job.thread.clone(), raw, sending) {
+            return false;
+        }
+        self.drafts.jobs.remove(&id);
+        self.edit_done(id);
+        if let Some(draft) = &draft {
+            self.drafts.held.remove(draft);
+        }
+        if open {
+            self.compose = None;
+        }
+        self.set_status("", cx);
+        self.show_notice("No connection. The message waits in the Outbox".into(), None, cx);
+        true
+    }
+
     /// A send did not go. The composer can send again.
     fn end_send(&mut self, owner: &Owner, _: &mut Context<Self>) {
         if let Some(compose) = self.compose.as_mut()
@@ -911,6 +969,8 @@ impl Fax {
         let Some(id) = self.compose_job() else {
             return;
         };
+        // The user discards a message of the outbox too.
+        self.edit_done(id);
         self.compose = None;
         cx.notify();
         let Some(job) = self.drafts.jobs.get_mut(&id) else {
@@ -1050,8 +1110,56 @@ impl Fax {
     }
 
     fn show_draft(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
+        let known = Known::of(opened.reference.clone());
+        self.show_opened(opened, known, true, window, cx);
+    }
+
+    /// A message of the outbox comes back into the composer: the raw message, and
+    /// the id of its Gmail draft when Fax knows it. Without an id, the token of the
+    /// message finds a draft that a create may have made. The message saves at once,
+    /// so that it is safe in Drafts. The result is the job of the composer, or `None`
+    /// when the composer did not open.
+    pub(super) fn open_unsent(
+        &mut self,
+        raw: &str,
+        draft: Option<String>,
+        thread: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let reference = DraftRef {
+            id: draft.clone().unwrap_or_default(),
+            message_id: String::new(),
+            thread_id: thread.unwrap_or_default(),
+        };
+        let known = Known {
+            unsure: draft.is_none(),
+            draft: draft.is_some().then(|| reference.clone()),
+            expect: None,
+        };
+        if !self.show_opened(open_raw(reference, raw), known, false, window, cx) {
+            return None;
+        }
+        self.compose_job()
+    }
+
+    /// The job `id` is there: its editor is open, or its last save or send runs.
+    pub(super) fn has_job(&self, id: u64) -> bool {
+        self.drafts.jobs.contains_key(&id)
+    }
+
+    /// Show an opened draft in the composer. `known` is what Fax knows about its Gmail
+    /// draft. With `baseline`, a close without a change saves nothing.
+    fn show_opened(
+        &mut self,
+        opened: Opened,
+        known: Known,
+        baseline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(view) = self.open_compose(window, cx) else {
-            return;
+            return false;
         };
         // A change of a scheduled message would stop its send. Gmail web also cancels
         // the schedule when the user opens the message.
@@ -1080,13 +1188,15 @@ impl Fax {
             });
         }
         if let Some(job) = self.drafts.jobs.get_mut(&id) {
-            job.autosave = Autosave::new(Known::of(opened.reference.clone()));
-            job.autosave.shown = Shown::Saved;
+            job.autosave = Autosave::new(known);
+            if baseline {
+                job.autosave.shown = Shown::Saved;
+            }
             job.marker = content.marker.clone();
             job.marker.kind = kind;
             job.thread = thread;
             job.original = original;
-            job.baseline = true;
+            job.baseline = baseline;
         }
         self.load_files(&files, &opened.message.attachments, cx);
         self.set_status("", cx);
@@ -1096,6 +1206,7 @@ impl Fax {
         }
         view.update(cx, |composer, cx| composer.snapshot(cx));
         self.show_draft_state(cx);
+        true
     }
 
     /// The draft link of a message in the mail view.
@@ -1310,6 +1421,13 @@ impl Fax {
         }
     }
 
+    /// The sends of demo mode fail as without a network, or with `false`, as before.
+    pub(super) fn demo_send_lost(&mut self, lost: bool) {
+        if let Some(demo) = &self.drafts.demo {
+            *demo.lost.lock().unwrap() = lost;
+        }
+    }
+
     /// The draft of the open composer changes in another app, or with `gone`, the
     /// other app sends or discards it.
     pub(super) fn demo_draft_elsewhere(&mut self, gone: bool) {
@@ -1418,6 +1536,7 @@ impl Fax {
         match result {
             Ok(Outcome::Done(_)) => {
                 self.drafts.jobs.remove(&id);
+                self.edit_done(id);
                 self.set_status("Sent", cx);
                 self.play(super::sound::Sound::Sent);
                 self.show_notice("Message sent".into(), None, cx);

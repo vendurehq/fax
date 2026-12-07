@@ -1140,6 +1140,48 @@ pub fn drafts() -> Vec<(crate::gmail::drafts::DraftRef, String)> {
     ]
 }
 
+/// The messages of the outbox in demo mode, as the send writes them: a new message
+/// with a file, and a reply in the thread `contract`. Each is a thread id and a raw
+/// message.
+pub fn outbox() -> Vec<(Option<&'static str>, String)> {
+    use crate::drafts::Marker;
+    use crate::gmail::Draft;
+
+    let marker = |n: u64| Marker { token: format!("{n:016x}"), kind: None, quote: None }.header();
+    let (first, second) = (marker(0x0b1), marker(0x0b2));
+    let to = ["Maya Okafor <maya.okafor@example.com>".to_string()];
+    let file = crate::mime::File {
+        name: "Halden budget.xlsx".into(),
+        mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+        content_id: None,
+        data: std::sync::Arc::new(file_bytes(48_000)),
+    };
+    let new = Draft {
+        from: None,
+        reply_address: None,
+        marker: Some(&first),
+        to: &to,
+        cc: &[],
+        bcc: &[],
+        subject: "Halden budget for Q3",
+        body: "Hi Maya,\n\nThe budget is attached.",
+        html: None,
+        reply_to: None,
+        inline: &[],
+        files: std::slice::from_ref(&file),
+    };
+    let reply_to = ["Theo Brandt <theo.brandt@example.com>".to_string()];
+    let reply = Draft {
+        marker: Some(&second),
+        to: &reply_to,
+        subject: "Re: Contract review before Friday",
+        body: "Thanks, Theo. I will sign it today.",
+        files: &[],
+        ..new
+    };
+    vec![(None, new.rfc822()), (Some("contract"), reply.rfc822())]
+}
+
 /// Three smart filters for the scenes. "Trips" is on and adds the label Travel. It has
 /// the flight as an example. "Money" is a preview. "Builds" is on, skips the inbox
 /// and marks as read. Its example is the mail of the build bot, so that mail hides.
