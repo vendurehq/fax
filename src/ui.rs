@@ -37,6 +37,7 @@ pub(crate) mod attach;
 mod attach_preview;
 mod bulk;
 mod drafts;
+mod edit_keys;
 mod external;
 mod feedback;
 mod files;
@@ -2499,7 +2500,8 @@ impl Fax {
         if modifiers.platform && key == "," && self.open_settings(window, cx) {
             return cx.stop_propagation();
         }
-        if modifiers.platform && key == "a" && self.focus.is_focused(window) && self.gmail.is_some() && self.settings.is_none() {
+        // While the mail view has the keys, `⌘A` goes to the Edit menu.
+        if modifiers.platform && key == "a" && self.focus.is_focused(window) && !self.mail_has_keys(cx) && self.gmail.is_some() && self.settings.is_none() {
             self.select_all(cx);
             return cx.stop_propagation();
         }

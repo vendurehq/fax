@@ -5,7 +5,7 @@
 | `j` / `k`, `↓` / `↑` | Next or previous thread |
 | `x` | Select or deselect the open row |
 | `⇧J` / `⇧K`, `⇧↓` / `⇧↑` | Extend the selection |
-| `⌘A` | Select each loaded row of the view |
+| `⌘A` | Select each loaded row of the view. In the mail view, after a click into the mail: select the text of the mail |
 | `e` | Archive |
 | `⇧E` | Move to inbox |
 | `#` | Delete. In Trash: move to inbox. In Drafts: discard |
@@ -61,6 +61,16 @@
 | `⌘⇧U` | Check for updates (also **Fax › Check for Updates…**). While the update notice shows: install, or open the release page when Fax cannot install. After the install: restart |
 | `⌘H` / `⌥⌘H` / `⌘Q` | Hide Fax, hide the other apps, quit Fax (menu **Fax**) |
 | `Esc` | Close the feedback dialog, then a dialog, the settings page, the smart filter editor, the action log of smart filters, the sync dialog of smart filters (first back to its first page), the "More like this" list, the label picker or the file list, then leave the search field. In the reply box: close it, and save its text as a draft. Then leave the text field. On the list: clear the selection, then, in the results of a search, go back to the view before |
+
+The menu **Edit** has the edit keys. They work in each text field, in the body of a new message, in the reply box and, for `⌘C` and `⌘A`, in the mail view after a click into the mail:
+
+| Key | Action |
+| --- | --- |
+| `⌘Z` / `⌘⇧Z` | Undo or redo the last edit |
+| `⌘X` / `⌘C` | Cut or copy the selected text |
+| `⌘V` | Paste. In a message or a reply, the paste loses its styles, its scripts and other unsafe parts |
+| `⌥⇧⌘V` | Paste and Match Style: paste the text without its format |
+| `⌘A` | Select all text. On the list: select each loaded row |
 
 In a new message:
 

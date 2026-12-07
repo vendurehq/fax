@@ -55,7 +55,7 @@ scripts/check-editor [<scene>...]
 
 The script prints `ok` or `FAIL` for each scene, and exits with status 1 if a check fails. It must run outside the agent sandbox. `scripts/screenshot` also exits with status 1 when a check of a scene fails.
 
-`⌘C`, `⌘X` and `⌘V` from the pasteboard have no check, because a check would change the pasteboard of the developer. `check-paste` calls the paste function of the script directly.
+A capture copies and pastes through a private pasteboard (`src/capture_pasteboard.rs`), never through the general pasteboard of the developer. A check that reads the pasteboard also makes sure that the general pasteboard did not change. A capture has no menu bar, so the `Native` step does what the Edit menu (`src/menu.rs`) does with `⌘A`, `⌘C`, `⌘X` and `⌘V`: it sends `selectAll:`, `copy:`, `cut:` or `paste:` along the responder chain from the first responder of the window. The `check-edit-keys` scenes use this. `check-paste` calls the paste function of the script directly.
 
 ## Limits of the capture
 

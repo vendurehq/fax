@@ -22,6 +22,7 @@ use crate::{demo, markdown, signature};
 mod attachments;
 mod compose;
 mod drafts;
+mod edit_keys;
 mod editor_checks;
 mod external;
 mod feedback;
@@ -54,6 +55,7 @@ const FEATURES: &[&[Scene]] = &[
     attachments::SCENES,
     compose::SCENES,
     drafts::SCENES,
+    edit_keys::SCENES,
     editor_checks::SCENES,
     external::SCENES,
     feedback::SCENES,
@@ -123,7 +125,9 @@ pub enum Step {
     /// sends `insertText:` with that character to the first responder,
     /// without a key event, as AppKit does with a key that it cannot
     /// interpret. It tests the key path from
-    /// AppKit through GPUI to the page. Captures only.
+    /// AppKit through GPUI to the page. A key of the Edit menu that GPUI
+    /// does not use goes to the action of the menu (`edit_action`), as in
+    /// the app. Captures only.
     Native(&'static str),
     /// The next message that the app sends must contain each of these
     /// texts: its headers, the thread id and the two parts, as
@@ -592,9 +596,13 @@ fn native_key(ns_window: *mut objc2::runtime::AnyObject, mods: &str, key: &str) 
         "down" => ("\u{f701}", 125, arrow),
         "left" => ("\u{f702}", 123, arrow),
         "right" => ("\u{f703}", 124, arrow),
+        "a" => ("a", 0, 0),
         "b" => ("b", 11, 0),
+        "c" => ("c", 8, 0),
         "i" => ("i", 34, 0),
         "k" => ("k", 40, 0),
+        "v" => ("v", 9, 0),
+        "x" => ("x", 7, 0),
         "," => (",", 43, 0),
         key => (key, 0, 0),
     };
@@ -627,17 +635,45 @@ fn native_key(ns_window: *mut objc2::runtime::AnyObject, mods: &str, key: &str) 
             // First offer a key with Command, Control or Function to the
             // window as a key equivalent. GPUI expects this path for a key
             // with Function, such as an arrow key.
-            let handled: Bool = if kind == KEY_DOWN && flags & (COMMAND | CONTROL | FUNCTION) != 0 {
+            let mut handled: Bool = if kind == KEY_DOWN && flags & (COMMAND | CONTROL | FUNCTION) != 0 {
                 msg_send![ns_window, performKeyEquivalent: event]
             } else {
                 Bool::NO
             };
+            // A capture has no menu bar. A key of the Edit menu (`menu.rs`)
+            // that the window does not use goes to the menu, and the menu
+            // sends its action along the responder chain of the key window.
+            // A capture window is never key, so the chain starts here at
+            // the first responder of the window.
+            if let (false, KEY_DOWN, Some(action)) = (handled.as_bool(), kind, edit_action(mods, key)) {
+                let responder: *mut AnyObject = msg_send![ns_window, firstResponder];
+                anyhow::ensure!(!responder.is_null(), "the window has no first responder");
+                let done: Bool = msg_send![responder, tryToPerform: action, with: std::ptr::null_mut::<AnyObject>()];
+                anyhow::ensure!(done.as_bool(), "no responder did {key} of the Edit menu");
+                handled = Bool::YES;
+            }
             if !handled.as_bool() {
                 let _: () = msg_send![ns_window, sendEvent: event];
             }
         }
     }
     Ok(())
+}
+
+/// The AppKit action of a key of the Edit menu that sends an action to the
+/// first responder: Cut, Copy, Paste and Select All.
+fn edit_action(mods: &str, key: &str) -> Option<objc2::runtime::Sel> {
+    use objc2::sel;
+    if mods != "cmd" {
+        return None;
+    }
+    Some(match key {
+        "a" => sel!(selectAll:),
+        "c" => sel!(copy:),
+        "x" => sel!(cut:),
+        "v" => sel!(paste:),
+        _ => return None,
+    })
 }
 
 /// Run `script` in the open editor and wait for its result. `None` without

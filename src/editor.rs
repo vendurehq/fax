@@ -25,13 +25,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Redo, Textarea, TextareaState, Undo};
 use gpui_kit::*;
 use gpui_webview::WebView;
 use serde::Deserialize;
 use wry::WebViewBuilder;
 
 use crate::markdown;
+use crate::menu::PasteAndMatchStyle;
 use crate::reply::{Quote, Respond};
 use crate::signature::{self, Signature};
 use crate::theme::{self, Palette, palette};
@@ -864,6 +865,21 @@ impl Editor {
         self.focused && self.focus.is_focused(window)
     }
 
+    /// Undo or redo in the page. The Edit menu sends these actions when no
+    /// GPUI text field has the focus. The text area does them itself.
+    fn command(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.eval(format!("document.execCommand('{command}')"), cx);
+    }
+
+    /// Paste and Match Style of the Edit menu: paste the plain text of the
+    /// pasteboard.
+    fn paste_text(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Web(_)) {
+            let text = pasteboard().1.unwrap_or_default();
+            self.eval(format!("fax.paste('', {})", js_string(&text)), cx);
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
@@ -890,6 +906,9 @@ impl Render for Editor {
             .id("editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.command("undo", cx)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.command("redo", cx)))
+            .on_action(cx.listener(|this, _: &PasteAndMatchStyle, _, cx| this.paste_text(cx)))
             .size_full();
         match &self.body {
             Body::Web(view) => editor.child(view.clone()),
