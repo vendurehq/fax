@@ -1457,10 +1457,7 @@ impl Gmail {
     /// One thread. With `full`, it has the bodies and costs three times as much quota.
     /// A thread that Gmail does not have (HTTP 404) gives `None`.
     pub fn thread(&self, id: &str, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
-        match self.fetch(id, Call::now(Self::thread_cost(full)), full, tally) {
-            Err(error) if error.is::<net::NotFound>() => Ok(None),
-            result => result,
-        }
+        self.fetch(id, Call::now(Self::thread_cost(full)), full, tally)
     }
 
     /// One thread with its bodies, for the local mail store. It waits for the quota as
@@ -1564,16 +1561,22 @@ impl Gmail {
         Ok(out)
     }
 
+    /// One thread. A thread that Gmail does not have (HTTP 404) gives `None`. For
+    /// example, a thread is gone when its only draft was sent or discarded after the list.
     fn fetch(&self, id: &str, call: Call, full: bool, tally: &Tally) -> Result<Option<Fetched>> {
         let path = format!("/threads/{id}");
-        let raw: RawThread = if full {
-            self.get_with(call, &path, &[("format", "full")], tally)?
+        let raw: Result<RawThread> = if full {
+            self.get_with(call, &path, &[("format", "full")], tally)
         } else {
             let mut query = vec![("format", "metadata")];
             query.extend(LIST_HEADERS.iter().map(|name| ("metadataHeaders", *name)));
             // For the paperclip of the list row.
             query.push(("metadataHeaders", "Content-Type"));
-            self.get_with(call, &path, &query, tally)?
+            self.get_with(call, &path, &query, tally)
+        };
+        let raw = match raw {
+            Err(error) if error.is::<net::NotFound>() => return Ok(None),
+            raw => raw?,
         };
         let history_id = raw.history_id.clone();
         Ok(parse_thread(raw).map(|thread| Fetched {
