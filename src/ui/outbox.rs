@@ -71,6 +71,8 @@ struct Report {
 pub(super) trait Post {
     /// The draft whose `X-Fax-Draft` header has `token`.
     fn find(&self, token: &str) -> anyhow::Result<Option<DraftRef>>;
+    /// The draft `id` with the id of its message now. `None` when it is gone.
+    fn current(&self, id: &str) -> anyhow::Result<Option<DraftRef>>;
     /// `drafts.create` with the raw message.
     fn create(&self, raw: &str, thread: Option<&str>) -> anyhow::Result<DraftRef>;
     /// `drafts.send` of the draft with the raw message.
@@ -80,6 +82,9 @@ pub(super) trait Post {
 impl Post for Gmail {
     fn find(&self, token: &str) -> anyhow::Result<Option<DraftRef>> {
         self.find_draft(token, false)
+    }
+    fn current(&self, id: &str) -> anyhow::Result<Option<DraftRef>> {
+        self.draft_ref(id, false)
     }
     fn create(&self, raw: &str, thread: Option<&str>) -> anyhow::Result<DraftRef> {
         self.create_raw_draft(raw, thread)
@@ -113,10 +118,16 @@ fn header(raw: &str, name: &str) -> String {
 }
 
 /// The id of the draft of a message. A message without a known draft gets one: the
-/// draft with its token, or else a new draft. It blocks, so run it on a background
-/// thread.
+/// draft with its token, or else a new draft. A known draft whose message changed in
+/// another app is an error: the send would replace that change. It blocks, so run it
+/// on a background thread.
 pub(super) fn draft_of(post: &dyn Post, unsent: &Unsent) -> anyhow::Result<String> {
     if let Some(id) = &unsent.draft {
+        if let Some(expect) = &unsent.expect
+            && post.current(id)?.is_some_and(|now| now.message_id != *expect)
+        {
+            anyhow::bail!(GONE);
+        }
         return Ok(id.clone());
     }
     let found = match token_of(&unsent.raw) {
@@ -199,9 +210,17 @@ impl Fax {
     }
 
     /// Put a message at the end of the outbox. `draft` is the id of its Gmail draft,
-    /// and `sending` says that Gmail may have sent it. False when the outbox did not
-    /// take it, such as without an account or when the store did not write it.
-    pub(super) fn add_unsent(&mut self, draft: Option<String>, thread: Option<String>, raw: String, sending: bool) -> bool {
+    /// `expect` the id of the message of the draft after the last save of Fax, and
+    /// `sending` says that Gmail may have sent it. False when the outbox did not take
+    /// it, such as without an account or when the store did not write it.
+    pub(super) fn add_unsent(
+        &mut self,
+        draft: Option<String>,
+        expect: Option<String>,
+        thread: Option<String>,
+        raw: String,
+        sending: bool,
+    ) -> bool {
         self.load_outbox();
         if self.queue_account().is_none_or(|account| account != self.unsent.account) {
             return false;
@@ -215,6 +234,7 @@ impl Fax {
             sending,
             refused: None,
             edited: false,
+            expect,
         };
         let account = self.unsent.account.clone();
         let Some(id) = self.local.store.put_unsent(&account, &unsent) else {
@@ -721,6 +741,8 @@ mod tests {
         calls: RefCell<Vec<String>>,
         /// The next create makes the draft and then fails, as a broken connection does.
         break_create: RefCell<bool>,
+        /// The drafts whose message changed in another app. The others have `m-1`.
+        changed: RefCell<Vec<String>>,
     }
 
     impl Post for Fake {
@@ -729,6 +751,12 @@ mod tests {
             let drafts = self.drafts.borrow();
             let found = drafts.iter().find(|(_, raw)| raw.contains(&format!("token={token}")));
             Ok(found.map(|(id, _)| DraftRef { id: id.clone(), message_id: String::new(), thread_id: String::new() }))
+        }
+        fn current(&self, id: &str) -> anyhow::Result<Option<DraftRef>> {
+            self.calls.borrow_mut().push(format!("get {id}"));
+            let message_id = if self.changed.borrow().iter().any(|c| c == id) { "m-2" } else { "m-1" };
+            let found = self.drafts.borrow().iter().any(|(d, _)| d == id);
+            Ok(found.then(|| DraftRef { id: id.into(), message_id: message_id.into(), thread_id: String::new() }))
         }
         fn create(&self, raw: &str, _: Option<&str>) -> anyhow::Result<DraftRef> {
             self.calls.borrow_mut().push("create".into());
@@ -770,6 +798,7 @@ mod tests {
             sending: false,
             refused: None,
             edited: false,
+            expect: None,
         }
     }
 
@@ -781,6 +810,20 @@ mod tests {
         assert!(done.result.is_ok());
         assert_eq!(done.draft.as_deref(), Some("r-7"));
         assert_eq!(*fake.calls.borrow(), ["send r-7"]);
+    }
+
+    #[test]
+    fn a_draft_that_changed_in_another_app_is_not_sent() {
+        let fake = Fake::default();
+        fake.drafts.borrow_mut().push(("r-7".into(), raw()));
+        let queued = Unsent { expect: Some("m-1".into()), ..unsent(Some("r-7")) };
+        // Unchanged: it goes.
+        assert!(attempt(&fake, &queued).result.is_ok());
+        fake.drafts.borrow_mut().push(("r-7".into(), raw()));
+        fake.changed.borrow_mut().push("r-7".into());
+        let done = attempt(&fake, &queued);
+        assert_eq!(done.result.unwrap_err().to_string(), super::GONE);
+        assert_eq!(*fake.calls.borrow(), ["get r-7", "send r-7", "get r-7"]);
     }
 
     #[test]
@@ -943,7 +986,7 @@ mod tests {
     }
 
     fn add(fax: &mut Fax, draft: Option<&str>, sending: bool) -> i64 {
-        assert!(fax.add_unsent(draft.map(str::to_string), None, raw(), sending));
+        assert!(fax.add_unsent(draft.map(str::to_string), None, None, raw(), sending));
         fax.unsent.list.last().unwrap().id
     }
 
@@ -1023,7 +1066,7 @@ mod tests {
     fn a_reply_from_the_outbox_gives_the_notice_of_a_direct_send(cx: &mut TestAppContext) {
         let (window, fax) = signed_in(cx);
         with(cx, window, &fax, |fax, _, cx| {
-            assert!(fax.add_unsent(Some("r-1".into()), Some("a".into()), raw(), false));
+            assert!(fax.add_unsent(Some("r-1".into()), None, Some("a".into()), raw(), false));
             let session = fax.gmail.clone().unwrap();
             let reply = fax.next_unsent(&session).unwrap();
             assert!(fax.attempted(&session, reply, Attempt { draft: Some("r-1".into()), result: Ok(()) }, cx));

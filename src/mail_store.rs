@@ -29,7 +29,7 @@ pub const LIMIT: u64 = 2_000_000_000;
 /// The version of the schema. A file with another version is deleted and built again,
 /// except a file of version 2 or 3: version 3 only adds the table `queue`, and
 /// version 4 only adds the table `outbox`.
-const VERSION: i32 = 4;
+const VERSION: i32 = 5;
 /// Eviction runs at most once in this many seconds, and at the start.
 const EVICT_EVERY: i64 = 24 * 60 * 60;
 const FILE: &str = "mail.sqlite";
@@ -112,7 +112,8 @@ const SCHEMA: &str = "
         queued INTEGER NOT NULL,
         sending INTEGER NOT NULL,
         refused TEXT,
-        edited INTEGER NOT NULL DEFAULT 0
+        edited INTEGER NOT NULL DEFAULT 0,
+        expect TEXT
     );
 ";
 
@@ -147,6 +148,9 @@ pub struct Unsent {
     /// The user took the message back to the composer. It is not sent until a draft
     /// save of the composer removes it.
     pub edited: bool,
+    /// The id of the message of `draft` after the last save of Fax. When the draft has
+    /// another message, it changed in another app, and the outbox does not send it.
+    pub expect: Option<String>,
 }
 
 /// The columns `message`, `method`, `add_labels` and `remove_labels` of `op`.
@@ -385,8 +389,12 @@ fn connect(path: &Path) -> Result<Connection> {
         .open(path)?;
     let conn = Connection::open(path)?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !matches!(version, 0 | 2 | 3 | VERSION) {
+    if !matches!(version, 0 | 2 | 3 | 4 | VERSION) {
         return Err(OtherVersion(version).into());
+    }
+    // Version 4 has the outbox without `expect`.
+    if version == 4 {
+        conn.execute_batch("ALTER TABLE outbox ADD COLUMN expect TEXT;")?;
     }
     setup(&conn)?;
     // A file from before can have another mode.
@@ -866,8 +874,8 @@ impl MailStore {
     pub fn put_unsent(&mut self, account: &str, unsent: &Unsent) -> Option<i64> {
         let id = (unsent.id != 0).then_some(unsent.id);
         let result = self.conn.execute(
-            "INSERT INTO outbox (id, account, draft, thread, raw, queued, sending, refused, edited)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO outbox (id, account, draft, thread, raw, queued, sending, refused, edited, expect)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 account,
@@ -877,7 +885,8 @@ impl MailStore {
                 unsent.at,
                 unsent.sending,
                 unsent.refused,
-                unsent.edited
+                unsent.edited,
+                unsent.expect
             ],
         );
         match result {
@@ -893,7 +902,7 @@ impl MailStore {
     pub fn unsent(&self, account: &str) -> Vec<Unsent> {
         self.conn
             .prepare(
-                "SELECT id, draft, thread, raw, queued, sending, refused, edited
+                "SELECT id, draft, thread, raw, queued, sending, refused, edited, expect
                  FROM outbox WHERE account = ?1 ORDER BY id",
             )
             .and_then(|mut query| {
@@ -908,6 +917,7 @@ impl MailStore {
                             sending: row.get(5)?,
                             refused: row.get(6)?,
                             edited: row.get(7)?,
+                            expect: row.get(8)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()
@@ -1336,6 +1346,7 @@ mod tests {
             sending: false,
             refused: None,
             edited: false,
+            expect: Some("m-1".into()),
         }
     }
 
@@ -1395,6 +1406,29 @@ mod tests {
         assert!(store.get(ME, "a").is_some(), "the mail stays");
         assert_eq!(store.queue(ME).len(), 1, "the queue stays");
         assert!(store.put_unsent(ME, &unsent("x")).is_some());
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+    }
+
+    #[test]
+    fn a_file_of_version_4_gets_the_expected_message_of_the_outbox() {
+        let dir = directory("version-4");
+        let path = dir.join(FILE);
+        {
+            let mut store = MailStore::at(path.clone());
+            store.put_unsent(ME, &unsent("x"));
+        }
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE outbox DROP COLUMN expect; PRAGMA user_version = 4;",
+            )
+            .unwrap();
+        let mut store = MailStore::at(path.clone());
+        assert_eq!(store.unsent(ME).len(), 1, "the outbox stays");
+        assert_eq!(store.unsent(ME)[0].expect, None);
+        assert!(store.put_unsent(ME, &unsent("y")).is_some());
+        assert_eq!(store.unsent(ME)[1].expect.as_deref(), Some("m-1"));
         let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(version, VERSION);
     }

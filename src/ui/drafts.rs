@@ -943,7 +943,8 @@ impl Fax {
             return false;
         };
         let draft = job.autosave.known.draft.as_ref().map(|d| d.id.clone());
-        if !self.add_unsent(draft.clone(), job.thread.clone(), raw, sending) {
+        let expect = job.autosave.known.expect.clone();
+        if !self.add_unsent(draft.clone(), expect, job.thread.clone(), raw, sending) {
             return false;
         }
         self.drafts.jobs.remove(&id);
