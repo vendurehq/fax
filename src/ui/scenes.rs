@@ -21,6 +21,7 @@ use crate::{demo, markdown, signature};
 
 mod attachments;
 mod compose;
+mod context_menu;
 mod drafts;
 mod edit_keys;
 mod editor_checks;
@@ -55,6 +56,7 @@ mod update;
 const FEATURES: &[&[Scene]] = &[
     attachments::SCENES,
     compose::SCENES,
+    context_menu::SCENES,
     drafts::SCENES,
     edit_keys::SCENES,
     editor_checks::SCENES,
