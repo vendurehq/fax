@@ -2316,16 +2316,18 @@ impl Fax {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Outgoing, Thread)> {
-        let (Some(thread), false) = (self.selected_thread().cloned(), parts.empty) else {
+        let (Some(thread), Some(original), false) =
+            (self.selected_thread().cloned(), self.reply_original(), parts.empty)
+        else {
             return None;
         };
         let quote = self.reply.read(cx).quote().cloned();
         self.end_chip_preview_of(attach_preview::Owner::Reply, cx);
         let files = self.reply_files.take();
         let reply = drafts::reply_message(
-            thread.last(),
+            &original,
             &self.my_addresses(),
-            self.reply_alias(thread.last()),
+            self.reply_alias(&original),
             parts,
             quote.as_ref(),
             files,
