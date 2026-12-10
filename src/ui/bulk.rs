@@ -11,7 +11,7 @@ use gpui_kit::*;
 
 use super::actions::{Done, Kind, kbd, plan};
 use super::{Fax, icon};
-use crate::gmail::{Gmail, Op, SPAM, TRASH, Thread};
+use crate::gmail::{Gmail, Op, SPAM, Thread};
 use crate::net::{self, Tally};
 use crate::theme::{self, Palette};
 
@@ -62,7 +62,7 @@ enum State {
 /// The threads of `selected` that `kind` changes. A star and a label go on the threads
 /// that do not have them. When each thread has them, the action removes them.
 pub(super) fn targets<'a>(kind: &Kind, selected: &[&'a Thread]) -> Vec<&'a Thread> {
-    let junk = |t: &Thread| t.has_label(TRASH) || t.has_label(SPAM);
+    let junk = |t: &Thread| t.in_trash() || t.has_label(SPAM);
     let filter = |keep: &dyn Fn(&Thread) -> bool| -> Vec<&'a Thread> {
         selected.iter().copied().filter(|t| keep(t)).collect()
     };
@@ -75,8 +75,8 @@ pub(super) fn targets<'a>(kind: &Kind, selected: &[&'a Thread]) -> Vec<&'a Threa
         Kind::Archive | Kind::MoveToInbox => {
             filter(&|t| !junk(t) && plan(kind, t, "").is_some())
         }
-        Kind::Delete => filter(&|t| !t.has_label(TRASH)),
-        Kind::Restore => filter(&|t| t.has_label(TRASH)),
+        Kind::Delete => filter(&|t| !t.in_trash()),
+        Kind::Restore => filter(&|t| t.in_trash()),
         Kind::Spam => filter(&|t| !t.has_label(SPAM)),
         Kind::NotSpam => filter(&|t| t.has_label(SPAM)),
         Kind::MarkRead | Kind::MarkUnread => filter(&|t| plan(kind, t, "").is_some()),
@@ -86,10 +86,10 @@ pub(super) fn targets<'a>(kind: &Kind, selected: &[&'a Thread]) -> Vec<&'a Threa
 /// The action of `#` and `!` on the selection: when each thread is in the trash, or in
 /// spam, they take the threads back out, as on one thread.
 fn move_kind(kind: Kind, selected: &[&Thread]) -> Kind {
-    let all = |label: &str| !selected.is_empty() && selected.iter().all(|t| t.has_label(label));
+    let all = |test: &dyn Fn(&Thread) -> bool| !selected.is_empty() && selected.iter().all(|t| test(t));
     match kind {
-        Kind::Delete if all(TRASH) => Kind::Restore,
-        Kind::Spam if all(SPAM) => Kind::NotSpam,
+        Kind::Delete if all(&Thread::in_trash) => Kind::Restore,
+        Kind::Spam if all(&|t| t.has_label(SPAM)) => Kind::NotSpam,
         kind => kind,
     }
 }

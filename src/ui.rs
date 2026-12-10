@@ -2656,7 +2656,7 @@ impl Fax {
         Some(match (key, shift) {
             ("e", false) => Kind::Archive,
             ("e", true) => Kind::MoveToInbox,
-            ("#", false) if thread.has_label(TRASH) => Kind::Restore,
+            ("#", false) if thread.in_trash() => Kind::Restore,
             ("#", false) => Kind::Delete,
             ("!", false) if thread.has_label(SPAM) => Kind::NotSpam,
             ("!", false) => Kind::Spam,
@@ -3029,7 +3029,7 @@ fn spec(kind: Kind, icon: &'static str, tip: &'static str, key: &'static str) ->
 /// Archive, spam and delete, as Gmail groups them. In Trash and in Spam, the
 /// delete and the spam button take the thread back to the inbox.
 fn move_actions(thread: &Thread) -> Vec<ActionSpec> {
-    let (trash, spam) = (thread.has_label(TRASH), thread.has_label(SPAM));
+    let (trash, spam) = (thread.in_trash(), thread.has_label(SPAM));
     let mut specs = Vec::new();
     if !trash && !spam {
         specs.push(if thread.has_label(INBOX) {

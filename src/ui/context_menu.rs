@@ -331,6 +331,26 @@ mod tests {
         });
     }
 
+    /// A reply to a message in the trash puts the thread back in the inbox. The
+    /// thread is not in the trash, so the menu deletes it.
+    #[gpui_kit::test]
+    fn the_menu_deletes_a_thread_with_one_message_in_the_trash(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| fax.update(cx, |fax, _| fax.threads[0].messages[0].label_ids = vec![TRASH.into()]));
+        right_click(cx, window, "a");
+        assert_eq!(
+            labels(cx, &fax),
+            ["Reply", "Reply all", "Forward", "Archive", "Report spam", "Delete", "Mark as unread", "Star", "Labels…"]
+        );
+        click(cx, window, "menu-Delete");
+        cx.read(|cx| {
+            let fax = fax.read(cx);
+            assert!(!ids(fax).contains(&"a".to_string()), "{:?}", ids(fax));
+            assert_eq!(fax.notice.as_ref().unwrap().text.to_string(), "Conversation moved to Trash");
+        });
+    }
+
     #[gpui_kit::test]
     fn the_keys_move_the_highlight_and_enter_does_the_item(cx: &mut TestAppContext) {
         let (window, fax) = inbox(cx, true);
