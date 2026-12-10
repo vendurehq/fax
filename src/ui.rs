@@ -2270,13 +2270,14 @@ impl Fax {
             return;
         };
         let id = id.to_string();
+        let session = gmail.clone();
         cx.spawn(async move |this, cx| {
             let job = (id.clone(), add.clone(), remove.clone());
             let result = cx
                 .background_executor()
                 .spawn(async move { gmail.modify_thread(&job.0, &job.1, &job.2) })
                 .await;
-            this.update(cx, |this, cx| this.modified(&id, &Change { add, remove }, result, cx))
+            this.update(cx, |this, cx| this.modified(&session, &id, &Change { add, remove }, result, cx))
                 .ok();
         })
         .detach();
