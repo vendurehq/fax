@@ -261,7 +261,7 @@ impl Fax {
         }
     }
 
-    fn is_current_draft_store(&self, store: &Arc<dyn Store + Send + Sync>) -> bool {
+    pub(super) fn is_current_draft_store(&self, store: &Arc<dyn Store + Send + Sync>) -> bool {
         self.draft_store().is_some_and(|current| Arc::ptr_eq(&current, store))
     }
 
