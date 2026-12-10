@@ -1161,7 +1161,7 @@ fn sent_plan(after: Option<u64>, complete: bool) -> (Option<u64>, usize) {
 /// the ids are the mail since that time (Unix seconds). When there are more than
 /// `limit`, it reads the oldest ones, and `until` is the time of the newest one it
 /// read, so that the next call can continue from there. Otherwise it reads the newest
-/// ones, and `until` is `None`.
+/// ones, and `until` is `None`. A message that Gmail no longer has (HTTP 404) is skipped.
 fn read_sent(
     ids: Vec<String>,
     after: Option<u64>,
@@ -1177,7 +1177,10 @@ fn read_sent(
     let mut headers = Vec::new();
     let mut newest = 0;
     for id in chosen {
-        let (found, sent) = get(id)?;
+        let (found, sent) = match get(id) {
+            Err(error) if error.is::<net::NotFound>() => continue,
+            result => result?,
+        };
         headers.extend(found);
         newest = newest.max(sent);
     }
@@ -2839,6 +2842,20 @@ mod tests {
         let sent = read_sent(sent_ids(), AFTER, 5, read(&mut order)).unwrap();
         assert_eq!(order.len(), 5);
         assert_eq!(sent.until, None);
+    }
+
+    #[test]
+    fn a_sent_message_that_went_away_is_skipped() {
+        let mut order = Vec::new();
+        let mut inner = read(&mut order);
+        let sent = read_sent(sent_ids(), None, 3, |id| {
+            if id == "m4" {
+                return Err(net::NotFound("HTTP 404 notFound".into()).into());
+            }
+            inner(id)
+        })
+        .unwrap();
+        assert_eq!(sent.headers, ["m5@example.com", "m3@example.com"]);
     }
 
     #[test]
