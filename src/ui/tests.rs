@@ -1013,3 +1013,24 @@ fn a_thread_that_gmail_deleted_leaves_the_list_and_closes(cx: &mut TestAppContex
         })
     });
 }
+
+/// More new threads than one sync lists: the new top has no thread of the old list.
+/// Threads can lie between them, so the list goes on from the new top and its token.
+#[gpui_kit::test]
+fn a_new_top_without_a_thread_of_the_old_list_replaces_it(cx: &mut TestAppContext) {
+    with_fax(cx, |fax, _| {
+        fax.listed = refs(&["o1", "o2", "o3", "o4", "o5"]);
+        fax.next_page = Some("old".into());
+        let merged = fax.merge_top(refs(&["n1", "n2", "n3"]), 3, Some("new".into()));
+        let merged: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(merged, ["n1", "n2", "n3"]);
+        assert_eq!(fax.next_page.as_deref(), Some("new"));
+        // With a thread of the old list, the old list goes on after it.
+        fax.listed = refs(&["o1", "o2", "o3", "o4", "o5"]);
+        fax.next_page = Some("old".into());
+        let merged = fax.merge_top(refs(&["n1", "o1", "o2"]), 3, Some("new".into()));
+        let merged: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(merged, ["n1", "o1", "o2", "o3", "o4", "o5"]);
+        assert_eq!(fax.next_page.as_deref(), Some("old"));
+    });
+}

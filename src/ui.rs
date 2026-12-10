@@ -1156,7 +1156,7 @@ impl Fax {
             self.next_page = next;
             return top;
         }
-        let tail: Vec<ThreadRef> = {
+        let tail: Option<Vec<ThreadRef>> = {
             let old: HashMap<&str, usize> = self
                 .listed
                 .iter()
@@ -1171,12 +1171,20 @@ impl Fax {
                 .iter()
                 .rev()
                 .find_map(|r| old.get(r.id.as_str()))
-                .map_or(0, |at| at + 1);
-            self.listed[start..]
-                .iter()
-                .filter(|r| !ids.contains(r.id.as_str()))
-                .cloned()
-                .collect()
+                .map(|at| at + 1);
+            start.map(|start| {
+                self.listed[start..]
+                    .iter()
+                    .filter(|r| !ids.contains(r.id.as_str()))
+                    .cloned()
+                    .collect()
+            })
+        };
+        // The new list has no thread of the old list, so threads can lie between them.
+        // The list goes on from the new list and its token.
+        let Some(tail) = tail else {
+            self.next_page = next;
+            return top;
         };
         let mut merged = top;
         merged.extend(tail);
