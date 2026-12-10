@@ -36,6 +36,7 @@ mod actions;
 pub(crate) mod attach;
 mod attach_preview;
 mod bulk;
+mod context_menu;
 mod drafts;
 mod edit_keys;
 mod external;
@@ -404,6 +405,8 @@ pub struct Fax {
     fixture: Option<Vec<Thread>>,
     /// A scene shows the hover actions of this row. A capture has no pointer.
     hovered: Option<String>,
+    /// The menu of a right click on a row. See `context_menu`.
+    context_menu: Option<context_menu::Menu>,
     /// Demo mode: the messages that the app would send. See `record`.
     outbox: Vec<String>,
     drafts: drafts::Drafts,
@@ -539,6 +542,7 @@ impl Fax {
             updates: update::Updates::default(),
             fixture: None,
             hovered: None,
+            context_menu: None,
             outbox: Vec::new(),
             drafts: drafts::Drafts::default(),
             scheduled: scheduled::Scheduled::default(),
@@ -2452,6 +2456,9 @@ impl Fax {
         if self.setup_file_key(event, window, cx) {
             return;
         }
+        if self.context_menu_key(key, window, cx) {
+            return cx.stop_propagation();
+        }
         // Stop the key, or AppKit also gives it to the app menu.
         if modifiers.platform && modifiers.shift && key == "i" && self.compose.is_none() {
             // The feedback dialog replaces the palette.
@@ -2642,6 +2649,9 @@ impl Fax {
     /// then closes the reply box, then leaves a text field. On the list, it clears the selection, and then, in the
     /// results of a search, it goes back to the view before the search.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_context_menu(cx) {
+            return;
+        }
         if self.palette.is_open() {
             return self.close_palette(window, cx);
         }
@@ -3655,6 +3665,12 @@ impl Fax {
             .when(marked, |row| row.bg(p.selected).child(selected_marker(p)))
             .when(!marked && (hovered || selected), |row| row.bg(p.hover))
             .hover(move |style| style.bg(if marked { p.selected } else { p.hover }))
+            .on_mouse_down(MouseButton::Right, {
+                let id = id.clone();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_context_menu(&id, event.position, window, cx)
+                })
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.click_row(&id, event.modifiers(), window, cx)
             }))
@@ -4241,6 +4257,7 @@ impl Render for Fax {
             .children(self.render_later(p, cx))
             .children(self.render_templates(p, cx))
             .children(self.render_feedback(p, cx))
+            .children(self.render_context_menu(window, p, cx))
             .children(self.compose.as_ref().map(|compose| compose.view.clone()))
     }
 }
