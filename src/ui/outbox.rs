@@ -112,30 +112,28 @@ fn header(raw: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Send one message through its draft. A message without a known draft gets one
-/// first: the draft with its token, or else a new draft. It blocks, so run it on a
-/// background thread.
-pub(super) fn attempt(post: &dyn Post, unsent: &Unsent) -> Attempt {
-    let thread = unsent.thread.as_deref();
-    let draft = match &unsent.draft {
-        Some(id) => id.clone(),
-        None => {
-            let found = match token_of(&unsent.raw) {
-                Some(token) => post.find(&token),
-                None => Ok(None),
-            };
-            let draft = found.and_then(|found| match found {
-                Some(draft) => Ok(draft),
-                None => post.create(&unsent.raw, thread),
-            });
-            match draft {
-                Ok(draft) => draft.id,
-                Err(error) => return Attempt { draft: None, result: Err(error) },
-            }
-        }
+/// The id of the draft of a message. A message without a known draft gets one: the
+/// draft with its token, or else a new draft. It blocks, so run it on a background
+/// thread.
+pub(super) fn draft_of(post: &dyn Post, unsent: &Unsent) -> anyhow::Result<String> {
+    if let Some(id) = &unsent.draft {
+        return Ok(id.clone());
+    }
+    let found = match token_of(&unsent.raw) {
+        Some(token) => post.find(&token)?,
+        None => None,
     };
+    match found {
+        Some(draft) => Ok(draft.id),
+        None => Ok(post.create(&unsent.raw, unsent.thread.as_deref())?.id),
+    }
+}
+
+/// Send a message through its draft `draft`. It blocks, so run it on a background
+/// thread.
+pub(super) fn send_draft(post: &dyn Post, unsent: &Unsent, draft: String) -> Attempt {
     // A sent mail has no `X-Fax-Draft` header.
-    let result = post.send(&draft, &without_marker(&unsent.raw), thread);
+    let result = post.send(&draft, &without_marker(&unsent.raw), unsent.thread.as_deref());
     Attempt { draft: Some(draft), result }
 }
 
@@ -279,10 +277,26 @@ impl Fax {
                     cx.background_executor().timer(wait).await;
                 }
                 let (post, message) = (gmail.clone(), unsent.clone());
-                let attempt = cx
+                let draft = cx
                     .background_executor()
-                    .spawn(async move { attempt(post.as_ref(), &message) })
+                    .spawn(async move { draft_of(post.as_ref(), &message) })
                     .await;
+                let attempt = match draft {
+                    Err(error) => Attempt { draft: None, result: Err(error) },
+                    Ok(draft) => {
+                        // The store has the draft before the send. After a quit during
+                        // the send, the next try sends this draft again, and Gmail
+                        // answers 404 when it sent it. It does not make a second draft.
+                        let kept = this.update(cx, |this, _| this.keep_draft(&session, unsent.id, &draft));
+                        if !kept.unwrap_or(false) {
+                            break;
+                        }
+                        let (post, message) = (gmail.clone(), unsent.clone());
+                        cx.background_executor()
+                            .spawn(async move { send_draft(post.as_ref(), &message, draft) })
+                            .await
+                    }
+                };
                 let go = this.update(cx, |this, cx| this.attempted(&session, unsent, attempt, cx));
                 if !go.unwrap_or(false) {
                     break;
@@ -306,6 +320,19 @@ impl Fax {
         self.unsent.flight = Some(before.id);
         self.write_unsent(before.id);
         Some(before)
+    }
+
+    /// Write the draft `draft` of the message `id` into the store, before its send.
+    /// False when the session is not the one of the send.
+    pub(super) fn keep_draft(&mut self, session: &Arc<Gmail>, id: i64, draft: &str) -> bool {
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return false;
+        }
+        if let Some(unsent) = self.unsent.list.iter_mut().find(|unsent| unsent.id == id) {
+            unsent.draft = Some(draft.to_string());
+            self.write_unsent(id);
+        }
+        true
     }
 
     /// Take the result of one try. `before` is the message before the try. True when
@@ -650,7 +677,7 @@ mod tests {
 
     use super::super::Fax;
     use super::super::test_support::{inbox, input, press};
-    use super::{Attempt, Post, attempt};
+    use super::{Attempt, Post, draft_of, send_draft};
     use crate::gmail::drafts::DraftRef;
     use crate::mail_store::Unsent;
     use crate::net;
@@ -722,6 +749,14 @@ mod tests {
                 return Err(net::NotFound("HTTP 404 notFound: Requested entity was not found.".into()).into());
             }
             Ok(())
+        }
+    }
+
+    /// One try of the outbox without the app: the draft, then its send.
+    fn attempt(post: &dyn Post, unsent: &Unsent) -> Attempt {
+        match draft_of(post, unsent) {
+            Ok(draft) => send_draft(post, unsent, draft),
+            Err(error) => Attempt { draft: None, result: Err(error) },
         }
     }
 
@@ -955,6 +990,33 @@ mod tests {
             assert_eq!(fax.status, "1 message refused by Gmail: HTTP 400 invalidArgument");
             assert!(fax.notice.as_ref().is_some_and(|n| n.text == "Sent"));
         });
+    }
+
+    /// Fax quits after Gmail sent the new draft of a message, before the result
+    /// came. The store has the draft, so the next try makes no second draft and
+    /// counts the message as sent.
+    #[gpui_kit::test]
+    fn a_quit_during_the_send_of_a_new_draft_sends_no_second_message(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx);
+        let fake = Fake::default();
+        with(cx, window, &fax, |fax, _, cx| {
+            let id = add(fax, None, false);
+            let session = fax.gmail.clone().unwrap();
+            let before = fax.next_unsent(&session).unwrap();
+            let draft = draft_of(&fake, &before).unwrap();
+            assert!(fax.keep_draft(&session, id, &draft));
+            assert!(send_draft(&fake, &before, draft).result.is_ok());
+            // The quit: the app loads the outbox from the store again.
+            let stored = fax.local.store.unsent(ME);
+            assert_eq!(stored[0].draft.as_deref(), Some("r-1"));
+            assert!(stored[0].sending);
+            fax.unsent.list = stored;
+            let before = fax.next_unsent(&session).unwrap();
+            let again = attempt(&fake, &before);
+            assert!(fax.attempted(&session, before, again, cx));
+            assert!(outbox(fax).is_empty(), "Gmail sent the draft");
+        });
+        assert_eq!(*fake.calls.borrow(), ["find", "create", "send r-1", "send r-1"]);
     }
 
     #[gpui_kit::test]
