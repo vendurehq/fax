@@ -112,10 +112,9 @@ impl Fax {
     /// reply: the recipients, the text, the signature, the quote and the files. The
     /// draft of the box goes with it.
     pub(super) fn move_reply(&mut self, parts: Parts, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.selected_thread().cloned() else {
+        let (Some(thread), Some(original)) = (self.selected_thread().cloned(), self.reply_original()) else {
             return;
         };
-        let original = thread.last().clone();
         let quote = self.reply.read(cx).quote().cloned();
         let files = self.reply_files.take();
         let from = self.reply_alias(&original);

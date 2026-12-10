@@ -8,6 +8,7 @@
 //! next check sees the time of the clock. Fax has no helper that runs after it quits.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder;
@@ -16,6 +17,7 @@ use gpui_kit::*;
 use super::actions::{Reopen, key_hint};
 use super::later::{self, Picker};
 use super::{Fax, View, drafts, empty_state, icon};
+use crate::autosave::Store;
 use crate::compose::Outgoing;
 use crate::gmail::drafts::{DraftRef, without_marker};
 use crate::reply;
@@ -155,19 +157,24 @@ impl Fax {
             return self.scheduled.schedule.unread(&draft);
         };
         cx.spawn(async move |this, cx| {
-            let id = draft.clone();
+            let (id, session) = (draft.clone(), store.clone());
             let result = cx.background_executor().spawn(async move { store.raw(&id) }).await;
-            this.update(cx, |this, cx| this.scheduled_read(draft, result, cx)).ok();
+            this.update(cx, |this, cx| this.scheduled_read(&session, draft, result, cx)).ok();
         })
         .detach();
     }
 
     fn scheduled_read(
         &mut self,
+        session: &Arc<dyn Store + Send + Sync>,
         draft: String,
         result: anyhow::Result<Option<(DraftRef, String)>>,
         cx: &mut Context<Self>,
     ) {
+        // After a sign-out, the answer belongs to the old account.
+        if !self.is_current_draft_store(session) {
+            return;
+        }
         let found = match result {
             Ok(found) => found,
             Err(error) => {
@@ -214,12 +221,16 @@ impl Fax {
         }
         self.scheduled.schedule.sending(&draft);
         cx.spawn(async move |this, cx| {
-            let id = draft.clone();
+            let (id, session) = (draft.clone(), store.clone());
             let result = cx
                 .background_executor()
                 .spawn(async move { store.send_raw(&id, &raw, thread.as_deref()) })
                 .await;
             this.update(cx, |this, cx| {
+                // After a sign-out, the answer belongs to the old account.
+                if !this.is_current_draft_store(&session) {
+                    return;
+                }
                 let schedule = &mut this.scheduled.schedule;
                 match result {
                     Ok(()) => {
@@ -474,9 +485,13 @@ impl Fax {
             self.scheduled.loading.insert(draft.clone());
             let store = store.clone();
             cx.spawn(async move |this, cx| {
-                let id = draft.clone();
+                let (id, session) = (draft.clone(), store.clone());
                 let result = cx.background_executor().spawn(async move { store.open(&id) }).await;
                 this.update(cx, |this, cx| {
+                    // After a sign-out, the answer belongs to the old account.
+                    if !this.is_current_draft_store(&session) {
+                        return;
+                    }
                     this.scheduled.loading.remove(&draft);
                     if let Ok(opened) = result {
                         let summary = Summary {
@@ -964,6 +979,31 @@ mod tests {
             assert_eq!(left, ["r-later-2"]);
         });
         assert!(waiting(cx, &fax).is_none());
+    }
+
+    /// The check of a scheduled message of an account ends after a switch of the
+    /// account. It changes nothing in the account of now.
+    #[gpui_kit::test]
+    fn a_scheduled_check_of_an_old_session_does_nothing(cx: &mut TestAppContext) {
+        let (_, fax) = inbox(cx, true);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.fixture = Some(Vec::new());
+                fax.demo_drafts(false, cx);
+            })
+        });
+        clock(cx, &fax, 0);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_scheduled(cx);
+                let old: std::sync::Arc<dyn crate::autosave::Store + Send + Sync> =
+                    std::sync::Arc::new(crate::gmail::Gmail::offline());
+                // Gmail has no such draft: for the account of the check, it was sent.
+                fax.scheduled_read(&old, "r-later-1".into(), Ok(None), cx);
+                assert!(fax.notice.is_none());
+                assert!(fax.scheduled.schedule.get("r-later-1").is_some());
+            })
+        });
     }
 
     #[gpui_kit::test]

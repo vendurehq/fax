@@ -18,7 +18,7 @@ struct Waiting;
 impl Act for Waiting {
     fn play(&self, fax: &mut Fax, _: &mut Window, cx: &mut Context<Fax>) {
         for (thread, raw) in crate::demo::outbox() {
-            fax.add_unsent(None, thread.map(str::to_string), raw, false);
+            fax.add_unsent(None, None, thread.map(str::to_string), raw, false);
         }
         cx.notify();
     }

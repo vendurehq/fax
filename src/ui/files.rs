@@ -6,7 +6,7 @@
 //! navigation, which `mail_web_view` gives to `file_link`. The bytes load on a
 //! background thread and go to a file at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +36,9 @@ pub(super) struct Files {
     pub(super) inline: HashMap<(String, String), String>,
     /// The thread whose inline images `inline` has or loads.
     thread: Option<String>,
+    /// The inline images of `thread` that loaded or load now, by message id and
+    /// Content-ID. An image whose load failed is not in it, so it loads again.
+    asked: HashSet<(String, String)>,
     /// The attachments whose bytes load, by message id and part id.
     pub(super) busy: HashMap<(String, String), FileAction>,
     pub(super) picker: Option<Picker>,
@@ -220,15 +223,15 @@ impl Fax {
 
     // ---- inline images ----
 
-    /// Load the inline images of the open thread once, when its bodies are
-    /// there. Images with their bytes in the message go in at once. The others
-    /// load in one background job, one `messages.attachments.get` each, and the
-    /// page loads again when all are there.
+    /// Load the inline images of the open thread that did not load yet, when its
+    /// bodies are there. Images with their bytes in the message go in at once.
+    /// The others load in one background job, one `messages.attachments.get`
+    /// each, and the page loads again when all are there.
     pub(super) fn load_images(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.selected_thread() else {
             return;
         };
-        if self.partial(&thread.id) || self.files.thread.as_ref() == Some(&thread.id) {
+        if self.partial(&thread.id) {
             return;
         }
         let id = thread.id.clone();
@@ -245,8 +248,13 @@ impl Fax {
                 }
             }
         }
-        self.files.thread = Some(id.clone());
-        self.files.inline.clear();
+        if self.files.thread.as_ref() != Some(&id) {
+            self.files.thread = Some(id.clone());
+            self.files.inline.clear();
+            self.files.asked.clear();
+        }
+        let asked = &mut self.files.asked;
+        wanted.retain(|(message, content_id, _)| asked.insert((message.clone(), content_id.clone())));
         let mut remote = Vec::new();
         for (message, content_id, image) in wanted {
             match &image.body {
@@ -261,6 +269,8 @@ impl Fax {
         let Some(gmail) = self.gmail.clone().filter(|_| !remote.is_empty()) else {
             return;
         };
+        let keys: HashSet<(String, String)> =
+            remote.iter().map(|(message, content_id, _)| (message.clone(), content_id.clone())).collect();
         cx.spawn(async move |this, cx| {
             let (urls, error) = cx
                 .background_executor()
@@ -289,6 +299,9 @@ impl Fax {
                 }
                 if let Some(error) = error {
                     this.set_status(format!("Images not loaded: {error}"), cx);
+                    // The next load of the thread tries the others again.
+                    let loaded: HashSet<&(String, String)> = urls.iter().map(|(key, _)| key).collect();
+                    this.files.asked.retain(|key| loaded.contains(key) || !keys.contains(key));
                 }
                 if !urls.is_empty() {
                     this.files.inline.extend(urls);
@@ -790,6 +803,47 @@ mod tests {
             file("2", "tool.command", "application/octet-stream"),
         ];
         message.has_attachment = true;
+    }
+
+    /// A message with the inline image `cid`, with its bytes in the message.
+    fn with_image(message: &mut crate::gmail::Message, cid: &str) {
+        use crate::gmail::{Attachment, AttachmentBody};
+        message.html = Some(format!("<img src=\"cid:{cid}\">"));
+        message.attachments = vec![Attachment {
+            part_id: "1".into(),
+            name: format!("{cid}.png"),
+            mime_type: "image/png".into(),
+            size: 8,
+            content_id: Some(cid.into()),
+            inline: true,
+            body: AttachmentBody::Data(b"\x89PNG\r\n\x1a\n".to_vec()),
+        }];
+    }
+
+    /// A message with an inline image arrives while its thread is open. Its image
+    /// shows too.
+    #[gpui_kit::test]
+    fn the_image_of_a_new_message_of_the_open_thread_loads(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        cx.update(|cx| fax.update(cx, |fax, _| with_image(&mut fax.threads[1].messages[0], "first")));
+        open(cx, window, "b");
+        let loaded = |cx: &mut TestAppContext| {
+            let mut keys: Vec<String> = cx.read(|cx| fax.read(cx).files.inline.keys().map(|(_, cid)| cid.clone()).collect());
+            keys.sort();
+            keys
+        };
+        assert_eq!(loaded(cx), ["first"]);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                let thread = &mut fax.threads[1];
+                let mut new = thread.messages[0].clone();
+                new.id = "b-2".into();
+                with_image(&mut new, "second");
+                thread.messages.push(new);
+                fax.load_images(cx);
+            })
+        });
+        assert_eq!(loaded(cx), ["first", "second"]);
     }
 
     #[gpui_kit::test]

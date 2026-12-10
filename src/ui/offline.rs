@@ -233,7 +233,18 @@ impl Fax {
 
     /// The result of the request of `modify`. A change that did not reach Gmail waits in
     /// the queue and shows at once.
-    pub(super) fn modified(&mut self, id: &str, change: &super::Change, result: anyhow::Result<()>, cx: &mut Context<Self>) {
+    pub(super) fn modified(
+        &mut self,
+        session: &Arc<Gmail>,
+        id: &str,
+        change: &super::Change,
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        // After a sign-out, the answer belongs to the old account.
+        if !self.gmail.as_ref().is_some_and(|g| Arc::ptr_eq(g, session)) {
+            return;
+        }
         let error = match result {
             Ok(()) => {
                 self.changed(id, change);
@@ -770,13 +781,28 @@ mod tests {
         let (window, fax) = signed_in(cx, true);
         with(cx, window, &fax, |fax, _, cx| {
             let read = super::super::Change { add: Vec::new(), remove: vec![UNREAD.into()] };
-            fax.modified("b", &read, Err(lost()), cx);
+            let session = fax.gmail.clone().unwrap();
+            fax.modified(&session, "b", &read, Err(lost()), cx);
             assert_eq!(queued(fax), [("b".to_string(), vec![Op::labels(&[], &[UNREAD])])]);
             assert!(fax.status.is_empty(), "{}", fax.status);
             // The next change of a thread that waits goes to the end of the queue.
             fax.modify("b", vec!["L1".into()], Vec::new(), cx);
             assert_eq!(queued(fax).len(), 2);
             assert!(fax.threads[1].has_label("L1"));
+        });
+    }
+
+    /// The read mark of a thread of another account fails after a switch of the
+    /// account. It does not go into the queue of the account of now.
+    #[gpui_kit::test]
+    fn a_read_mark_of_an_old_session_does_not_wait_in_the_queue(cx: &mut TestAppContext) {
+        let (window, fax) = signed_in(cx, true);
+        with(cx, window, &fax, |fax, _, cx| {
+            let read = super::super::Change { add: Vec::new(), remove: vec![UNREAD.into()] };
+            let old = Arc::new(Gmail::offline());
+            fax.modified(&old, "b", &read, Err(lost()), cx);
+            assert!(queued(fax).is_empty(), "{:?}", queued(fax));
+            assert!(fax.status.is_empty(), "{}", fax.status);
         });
     }
 

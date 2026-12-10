@@ -275,12 +275,17 @@ impl Gmail {
             &Tally::default(),
         )?;
         for reference in parse_list(&list).0 {
-            let draft: Value = self.get_with(
+            let got: Result<Value> = self.get_with(
                 call(DRAFT_GET, background),
                 &format!("/drafts/{}", reference.id),
                 &[("format", "metadata")],
                 &Tally::default(),
-            )?;
+            );
+            // A draft that was sent or discarded after the list is not the one.
+            let draft = match got {
+                Err(error) if not_found(&error) => continue,
+                draft => draft?,
+            };
             let raw: RawMessage = serde_json::from_value(draft["message"].clone())?;
             if crate::drafts::Marker::token_of(&header(&raw.payload.headers, MARKER)) == Some(token) {
                 return Ok(Some(reference));

@@ -261,7 +261,7 @@ impl Fax {
         }
     }
 
-    fn is_current_draft_store(&self, store: &Arc<dyn Store + Send + Sync>) -> bool {
+    pub(super) fn is_current_draft_store(&self, store: &Arc<dyn Store + Send + Sync>) -> bool {
         self.draft_store().is_some_and(|current| Arc::ptr_eq(&current, store))
     }
 
@@ -770,7 +770,7 @@ impl Fax {
         if let Some(job) = self.drafts.jobs.get_mut(&id) {
             job.owner = Owner::Closed;
             job.thread = Some(thread.id.clone());
-            job.original = Some(thread.last().clone());
+            job.original.get_or_insert_with(|| thread.last().clone());
             job.reply = true;
         }
         match at {
@@ -943,7 +943,8 @@ impl Fax {
             return false;
         };
         let draft = job.autosave.known.draft.as_ref().map(|d| d.id.clone());
-        if !self.add_unsent(draft.clone(), job.thread.clone(), raw, sending) {
+        let expect = job.autosave.known.expect.clone();
+        if !self.add_unsent(draft.clone(), expect, job.thread.clone(), raw, sending) {
             return false;
         }
         self.drafts.jobs.remove(&id);
@@ -1644,6 +1645,14 @@ impl Fax {
         job.autosave.known.draft.as_ref().map(|draft| draft.message_id.clone())
     }
 
+    /// The message that the reply box answers: the newest message of the thread when
+    /// the job of the box started. A message that arrives later does not change it.
+    pub(super) fn reply_original(&self) -> Option<Message> {
+        let job = self.drafts.reply.and_then(|id| self.drafts.jobs.get(&id));
+        job.and_then(|job| job.original.clone())
+            .or_else(|| self.selected_thread().map(|thread| thread.last().clone()))
+    }
+
     /// "Edit draft" in the mail view: a reply draft that the reply box can hold
     /// opens in the box. Other drafts open in the composer.
     fn edit_draft(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2112,6 +2121,41 @@ mod reply_box_tests {
             })
         });
         assert_eq!(notice(cx, &fax), "Sent");
+    }
+
+    /// A message that arrives while the user writes in the reply box changes
+    /// neither the recipient nor the message that the reply answers.
+    #[gpui_kit::test]
+    fn the_reply_box_answers_the_message_of_its_first_text(cx: &mut TestAppContext) {
+        let (window, fax) = inbox(cx, true);
+        conversation(cx, &fax);
+        cx.update(|cx| {
+            fax.update(cx, |fax, cx| {
+                fax.demo_drafts(false, cx);
+                fax.drafts.undo_send = 10;
+            })
+        });
+        open(cx, window, "a");
+        press(cx, window, "r");
+        input(cx, window, "For Ann only");
+        // Bob answers the thread, and the sync gives the new message.
+        cx.update(|cx| {
+            fax.update(cx, |fax, _| {
+                let thread = &mut fax.threads[0];
+                let mut bob = thread.messages[0].clone();
+                bob.id = "a-3".into();
+                (bob.from_name, bob.from_email) = ("Bob".into(), "bob@example.com".into());
+                bob.rfc_id = "<a3@example.com>".into();
+                thread.messages.push(bob);
+            })
+        });
+        press(cx, window, "cmd-enter");
+        let drafts = demo_drafts(cx, &fax);
+        assert_eq!(drafts.len(), 1);
+        let opened = crate::gmail::drafts::open_raw(drafts[0].0.clone(), &drafts[0].1);
+        assert_eq!(opened.in_reply_to, "<a2@example.com>");
+        assert!(opened.message.to.contains("ann@example.com"), "{}", opened.message.to);
+        assert!(!opened.message.to.contains("bob@example.com"), "{}", opened.message.to);
     }
 
     #[gpui_kit::test]

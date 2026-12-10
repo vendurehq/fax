@@ -1160,7 +1160,7 @@ impl Fax {
             self.next_page = next;
             return top;
         }
-        let tail: Vec<ThreadRef> = {
+        let tail: Option<Vec<ThreadRef>> = {
             let old: HashMap<&str, usize> = self
                 .listed
                 .iter()
@@ -1175,12 +1175,20 @@ impl Fax {
                 .iter()
                 .rev()
                 .find_map(|r| old.get(r.id.as_str()))
-                .map_or(0, |at| at + 1);
-            self.listed[start..]
-                .iter()
-                .filter(|r| !ids.contains(r.id.as_str()))
-                .cloned()
-                .collect()
+                .map(|at| at + 1);
+            start.map(|start| {
+                self.listed[start..]
+                    .iter()
+                    .filter(|r| !ids.contains(r.id.as_str()))
+                    .cloned()
+                    .collect()
+            })
+        };
+        // The new list has no thread of the old list, so threads can lie between them.
+        // The list goes on from the new list and its token.
+        let Some(tail) = tail else {
+            self.next_page = next;
+            return top;
         };
         let mut merged = top;
         merged.extend(tail);
@@ -1337,10 +1345,7 @@ impl Fax {
         if let Some(plan) = self.run.as_mut().and_then(|run| run.history.plan.as_mut()) {
             plan.gone.extend(gone.iter().cloned());
         }
-        if !gone.is_empty() {
-            self.listed.retain(|r| !gone.contains(&r.id));
-            self.forget_on_disk(&gone);
-        }
+        self.drop_gone(&gone);
         // A body fetch that runs can hold older data than the piece.
         if fetched.iter().any(|f| self.loading.contains(&f.thread.id)) {
             self.epoch += 1;
@@ -1512,6 +1517,19 @@ impl Fax {
             let thread = self.threads.remove(index);
             let meta = self.meta.remove(id);
             self.stow(thread, meta);
+        }
+    }
+
+    /// Gmail no longer has these threads. They leave the list, the memory and the
+    /// local store, and a fetch that began before cannot put one back on disk. The
+    /// caller calls `set_threads`, which closes an open one.
+    fn drop_gone(&mut self, ids: &[String]) {
+        self.listed.retain(|r| !ids.contains(&r.id));
+        self.threads.retain(|t| !ids.contains(&t.id));
+        for id in ids {
+            self.meta.remove(id);
+            self.store.remove(id);
+            self.thrown_on_disk(id);
         }
     }
 
@@ -2115,7 +2133,9 @@ impl Fax {
             }
             Ok(None) => {
                 self.loading.remove(&id);
-                self.forget_on_disk(&[id]);
+                self.drop_gone(&[id]);
+                let threads = std::mem::take(&mut self.threads);
+                self.set_threads(threads, cx);
             }
             Err(error) => {
                 self.loading.remove(&id);
@@ -2274,13 +2294,14 @@ impl Fax {
             return;
         };
         let id = id.to_string();
+        let session = gmail.clone();
         cx.spawn(async move |this, cx| {
             let job = (id.clone(), add.clone(), remove.clone());
             let result = cx
                 .background_executor()
                 .spawn(async move { gmail.modify_thread(&job.0, &job.1, &job.2) })
                 .await;
-            this.update(cx, |this, cx| this.modified(&id, &Change { add, remove }, result, cx))
+            this.update(cx, |this, cx| this.modified(&session, &id, &Change { add, remove }, result, cx))
                 .ok();
         })
         .detach();
@@ -2320,16 +2341,18 @@ impl Fax {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Outgoing, Thread)> {
-        let (Some(thread), false) = (self.selected_thread().cloned(), parts.empty) else {
+        let (Some(thread), Some(original), false) =
+            (self.selected_thread().cloned(), self.reply_original(), parts.empty)
+        else {
             return None;
         };
         let quote = self.reply.read(cx).quote().cloned();
         self.end_chip_preview_of(attach_preview::Owner::Reply, cx);
         let files = self.reply_files.take();
         let reply = drafts::reply_message(
-            thread.last(),
+            &original,
             &self.my_addresses(),
-            self.reply_alias(thread.last()),
+            self.reply_alias(&original),
             parts,
             quote.as_ref(),
             files,
