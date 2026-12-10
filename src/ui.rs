@@ -1333,10 +1333,7 @@ impl Fax {
         if let Some(plan) = self.run.as_mut().and_then(|run| run.history.plan.as_mut()) {
             plan.gone.extend(gone.iter().cloned());
         }
-        if !gone.is_empty() {
-            self.listed.retain(|r| !gone.contains(&r.id));
-            self.forget_on_disk(&gone);
-        }
+        self.drop_gone(&gone);
         // A body fetch that runs can hold older data than the piece.
         if fetched.iter().any(|f| self.loading.contains(&f.thread.id)) {
             self.epoch += 1;
@@ -1508,6 +1505,19 @@ impl Fax {
             let thread = self.threads.remove(index);
             let meta = self.meta.remove(id);
             self.stow(thread, meta);
+        }
+    }
+
+    /// Gmail no longer has these threads. They leave the list, the memory and the
+    /// local store, and a fetch that began before cannot put one back on disk. The
+    /// caller calls `set_threads`, which closes an open one.
+    fn drop_gone(&mut self, ids: &[String]) {
+        self.listed.retain(|r| !ids.contains(&r.id));
+        self.threads.retain(|t| !ids.contains(&t.id));
+        for id in ids {
+            self.meta.remove(id);
+            self.store.remove(id);
+            self.thrown_on_disk(id);
         }
     }
 
@@ -2111,7 +2121,9 @@ impl Fax {
             }
             Ok(None) => {
                 self.loading.remove(&id);
-                self.forget_on_disk(&[id]);
+                self.drop_gone(&[id]);
+                let threads = std::mem::take(&mut self.threads);
+                self.set_threads(threads, cx);
             }
             Err(error) => {
                 self.loading.remove(&id);

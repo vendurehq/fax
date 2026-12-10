@@ -983,3 +983,33 @@ fn the_mail_row_has_the_edges_of_the_mail_page(cx: &mut TestAppContext) {
             .unwrap();
     }
 }
+
+/// Gmail answers 404 for the bodies of the open thread: it was deleted in another
+/// app. It leaves the list and closes. A sync piece that finds a thread gone does the
+/// same.
+#[gpui_kit::test]
+fn a_thread_that_gmail_deleted_leaves_the_list_and_closes(cx: &mut TestAppContext) {
+    let (window, fax) = inbox(cx, false);
+    open(cx, window, "a");
+    cx.update(|cx| {
+        fax.update(cx, |fax, cx| {
+            assert_eq!(fax.selected.as_deref(), Some("a"));
+            let session = fax.gmail.clone().unwrap();
+            let (ticket, epoch) = (fax.ticket(), fax.epoch);
+            fax.take_thread(&session, ticket, "a".into(), epoch, Ok(None), cx);
+            assert_eq!(fax.selected, None);
+            assert_eq!(ids(fax), ["b", "c"]);
+            assert_eq!(listed_ids(fax), ["b", "c"]);
+            // A sync piece without data for the open thread.
+            fax.selected = Some("b".into());
+            fax.sync(cx);
+            // Both changed since the list before.
+            fax.take_list(run(fax), &session, Ok(vec![listed("b", "2"), listed("c", "2")]), cx);
+            let piece = fax.piece().len();
+            assert_eq!(piece, 2);
+            fax.take_piece(run(fax), &session, piece, vec![fetched("c", "2", false)], Ok(()), cx);
+            assert_eq!(ids(fax), ["c"]);
+            assert!(fax.selected.as_deref() != Some("b"));
+        })
+    });
+}
