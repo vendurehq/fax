@@ -159,7 +159,7 @@ pub(super) fn plan(kind: &Kind, thread: &Thread, label_name: &str) -> Option<Pla
 /// next sync, except when it goes to spam or trash, or a simple query with `in:inbox`
 /// loses its inbox.
 pub(super) fn in_view(thread: &Thread, source: &Source) -> bool {
-    let junk = thread.has_label(SPAM) || thread.has_label(TRASH);
+    let junk = thread.has_label(SPAM) || thread.in_trash();
     match source {
         Source::Label(id) => {
             thread.has_label(id) && ([SPAM, TRASH].contains(&id.as_str()) || !junk)

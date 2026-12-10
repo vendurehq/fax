@@ -215,6 +215,14 @@ impl Thread {
             .any(|m| m.label_ids.iter().any(|l| l == id))
     }
 
+    /// Each message is in the trash. A reply to a message in the trash puts the
+    /// thread back in the inbox, and the message stays in the trash.
+    pub fn in_trash(&self) -> bool {
+        self.messages
+            .iter()
+            .all(|m| m.label_ids.iter().any(|l| l == TRASH))
+    }
+
     /// Gmail shows a thread as starred when one of its messages has the star.
     pub fn starred(&self) -> bool {
         self.has_label(STARRED)

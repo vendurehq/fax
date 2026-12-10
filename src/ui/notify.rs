@@ -10,7 +10,7 @@ use gpui_kit::*;
 use super::sound::{Sound, Sounds};
 use super::{Fax, INBOX, View, icon};
 use crate::config;
-use crate::gmail::{SPAM, TRASH, Thread};
+use crate::gmail::{SPAM, Thread};
 use crate::jev::Triage;
 use crate::notifications::{self, MORE, Note};
 use crate::theme::{self, Palette};
@@ -101,7 +101,7 @@ fn fresh<'a>(
 ) -> Vec<&'a Thread> {
     threads
         .iter()
-        .filter(|t| open != Some(t.id.as_str()) && !t.has_label(SPAM) && !t.has_label(TRASH))
+        .filter(|t| open != Some(t.id.as_str()) && !t.has_label(SPAM) && !t.in_trash())
         .filter(|t| {
             let last = t.last();
             let has = |label: &str| last.label_ids.iter().any(|l| l == label);
